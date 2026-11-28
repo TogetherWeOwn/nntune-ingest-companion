@@ -1,0 +1,66 @@
+# NNTune Music Ingest Kit (Picard + beets + Drop-Folder Pipeline)
+
+Everything here matches NNTune's exact FLAC parser and album-matching rules so your music imports cleanly on the first try.
+
+> **Why this kit matters:** NNTune drops any tag field that appears **more than once** in a FLAC file (for example, multi-value `ARTIST` or `MUSICBRAINZ_ARTISTID` tags on collaborations), requires clean `1..N` contiguous track numbering per disc, and caps metadata blocks at 8 MiB. Every config and validator script below enforces those exact rules automatically.
+
+---
+
+## Option A: Manual GUI Prep with MusicBrainz Picard
+
+1. **Install MusicBrainz Picard** (Windows, macOS, or Linux) from picard.musicbrainz.org.
+2. **Enable AcoustID fingerprinting** (identifies untagged files by sound):
+   - Open **Options → Fingerprinting**
+   - Select **Use AcoustID** and follow the one-click link to sign in / get your free AcoustID API key.
+3. **Configure clean FLAC / Vorbis tags**:
+   - Open **Options → Tags**
+   - Keep **Write tags to files** checked.
+   - Under **Before Tagging**, uncheck **Preserve embedded images** if old files contain oversized 10+ MB scans.
+4. **Cap embedded cover art size**:
+   - Open **Options → Cover Art → Cover Art Archive**
+   - Set max image size to **1200px or 1000px** (keeps metadata blocks compact and well under NNTune's 8 MiB metadata prefix limit).
+5. **Install the NNTune Tagger Script**:
+   - Open **Options → Scripting**
+   - Click **Add new script**, name it `NNTune Clean Tags`, check the box to enable it, and paste the full contents of `picard-nntune-tagger.pts`.
+   - Click **Make It So!** / **Save**.
+6. **Workflow per album batch**:
+   - **Add Folder** (drag albums into the left pane) → **Cluster** → **Lookup** (if already partially tagged) or **Scan** (AcoustID fingerprint for untagged files).
+   - Confirm each album turns **gold** on the right pane with complete green/musical-note track slots (`1..N` on each disc).
+   - Press **Ctrl+S** (**Save**) to write clean NNTune-ready tags.
+
+---
+
+## Option B: Automated Drop-Folder Pipeline (`beets` + AcoustID + Validator + API Uploader)
+
+### 1. Get your free AcoustID API key
+Sign in at https://acoustid.org/new-application, copy your application key, and paste it into `beets-config.yaml` under `acoustid: apikey:`.
+
+### 2. Run via Docker (recommended — bundles `beets`, `fpcalc`, `flac`, `metaflac`)
+```bash
+mkdir -p music/inbox music/ready music/needs-review music/uploaded music/logs
+touch music/beets-library.db
+docker compose up -d
+```
+Drop any raw or untagged FLAC album folder into `music/inbox/`:
+- **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
+- **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
+
+### 3. Run directly without Docker (Linux/macOS with `flac`, `metaflac`, `fpcalc`, and `beets` installed)
+One-off validation + duplicate-tag repair on an already tagged album folder:
+```bash
+python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
+```
+
+One-pass drop-folder run (`prep-only` mode works immediately today):
+```bash
+python3 nntune-watch-and-upload.py \
+  --data-dir ./music \
+  --beets-config ./beets-config.yaml \
+  --mode prep-only \
+  --once
+```
+
+### 4. Turning on automatic upload when NNTune's S3 ingest API goes live
+1. Generate your scoped admin ingest token in NNTune.
+2. Export `NNTUNE_API_URL` and `NNTUNE_INGEST_TOKEN`.
+3. Switch `--mode prep-only` to `--mode upload` in `docker-compose.yml` (or CLI). Every validated album in `music/ready/` uploads encrypted to NNTune and moves to `music/uploaded/`.

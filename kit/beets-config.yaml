@@ -1,0 +1,93 @@
+# NNTune automated beets configuration
+# Designed for raw/untagged FLAC -> AcoustID fingerprint + MusicBrainz tag + verify -> ready/
+
+directory: /data/ready
+library: /data/beets-library.db
+
+# Get a free AcoustID API key at https://acoustid.org/api-key and paste it below
+acoustid:
+  apikey: "YOUR_FREE_ACOUSTID_API_KEY"
+
+# Keep NNTune's per-disc 1..N track numbering intact on multi-disc albums
+per_disc_numbering: yes
+
+# Standard clean folder/file layout under /data/ready
+paths:
+  default: $albumartist/$album%aunique{} [$year]/$disc-$track $title
+  singleton: Non-Album/$artist/$title
+  comp: Compilations/$album%aunique{} [$year]/$disc-$track $title
+
+import:
+  write: yes
+  copy: no
+  move: yes
+  autotag: yes
+  timid: no
+  quiet: yes
+  # Skip uncertain/ambiguous matches so the watcher moves them to needs-review/ instead of guessing
+  quiet_fallback: skip
+  incremental: yes
+  incremental_skip_later: yes
+  log: /data/logs/beets-import.log
+
+plugins:
+  - chroma
+  - fetchart
+  - embedart
+  - scrub
+  - badfiles
+  - duplicates
+  - zero
+  - hook
+
+# Audio fingerprinting via Chromaprint (fpcalc) for untagged or poorly tagged FLACs
+chroma:
+  auto: yes
+
+match:
+  strong_rec_thresh: 0.10
+  medium_rec_thresh: 0.25
+  preferred:
+    media: ['Digital Media|File', 'CD']
+    original_year: yes
+  ignored_media:
+    - Data CD
+    - DVD
+    - DVD-Video
+    - Blu-ray
+    - HD-DVD
+    - VCD
+    - SVCD
+    - UMD
+    - VHS
+
+# Strip stale/conflicting tag blocks before writing clean Vorbis comments
+scrub:
+  auto: yes
+
+# Verify FLAC audio integrity (runs flac -t) during import
+badfiles:
+  check_on_import: yes
+
+# Keep embedded cover art compact so metadata stays well below NNTune's 8 MiB prefix cap
+fetchart:
+  auto: yes
+  maxwidth: 1000
+  cautious: true
+  sources: coverart itunes amazon albumart
+
+embedart:
+  auto: yes
+  maxwidth: 1000
+  ifempty: no
+
+# Remove clutter tags without touching MusicBrainz IDs
+zero:
+  fields: comments encoder
+  update_database: true
+
+# Run NNTune's exact FLAC tag/sequence validator & duplicate-key cleaner on each ready album
+hook:
+  hooks:
+    - event: album_imported
+      command: python3 /app/nntune-validate-flac.py --fix-multivalue "{album.path}"

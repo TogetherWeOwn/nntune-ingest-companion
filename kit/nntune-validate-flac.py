@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Validate and optionally repair FLAC tags & album structure against NNTune rules.
+
+Mirrors NNTune's exact Rust parser (`workers/ingest/src/audio_tags.rs`) and
+positional sequence checks (`workers/ingest/src/matching/admin_policy.rs`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+MAX_TAG_PREFIX_BYTES = 8 * 1024 * 1024
+MAX_BLOCKS_AND_COMMENTS = 4096
+MAX_TEXT_BYTES = 4096
+
+NNTUNE_FIELDS = (
+    "TITLE",
+    "ALBUM",
+    "ALBUMARTIST",
+    "ARTIST",
+    "MUSICBRAINZ_ARTISTID",
+    "MUSICBRAINZ_ALBUMARTISTID",
+    "MUSICBRAINZ_ALBUMID",
+    "MUSICBRAINZ_TRACKID",
+    "DISCNUMBER",
+    "TRACKNUMBER",
+)
+MBID_FIELDS = {
+    "MUSICBRAINZ_ARTISTID",
+    "MUSICBRAINZ_ALBUMARTISTID",
+    "MUSICBRAINZ_ALBUMID",
+    "MUSICBRAINZ_TRACKID",
+}
+JOIN_COLLAPSE_FIELDS = {"ARTIST", "ALBUMARTIST"}
+FIRST_ONLY_FIELDS = {"MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_ALBUMARTISTID"}
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+@dataclass
+class TrackReport:
+    path: Path
+    file_bytes: int
+    content_sha256: str
+    duration_ms: Optional[int]
+    raw_fields: Dict[str, List[str]] = field(default_factory=dict)
+    clean_fields: Dict[str, str] = field(default_factory=dict)
+    track_no: Optional[int] = None
+    disc_no: Optional[int] = None
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+def has_control_char(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or (0x80 <= ord(ch) <= 0x9F) for ch in text)
+
+
+def parse_position(raw: str) -> Optional[int]:
+    """Parse positive integer N or N/T (1 <= N <= T), matching NNTune's position()."""
+    parts = raw.split("/")
+    if len(parts) > 2:
+        return None
+    if not parts[0].isdigit():
+        return None
+    num = int(parts[0])
+    if num <= 0:
+        return None
+    if len(parts) == 2:
+        if not parts[1].isdigit():
+            return None
+        total = int(parts[1])
+        if total < num:
+            return None
+    return num
+
+
+def compute_sha256_and_size(path: Path) -> Tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
+    """Decode a FLAC VORBIS_COMMENT block strictly like NNTune's comments()."""
+    pos = 0
+    if len(body) < 8:
+        raise ValueError("Truncated Vorbis comment header")
+    vendor_len = struct.unpack_from("<I", body, pos)[0]
+    pos += 4
+    if pos + vendor_len + 4 > len(body):
+        raise ValueError("Truncated Vorbis vendor string")
+    pos += vendor_len
+    count = struct.unpack_from("<I", body, pos)[0]
+    pos += 4
+    if count > MAX_BLOCKS_AND_COMMENTS:
+        raise ValueError(f"Vorbis comment count {count} exceeds limit {MAX_BLOCKS_AND_COMMENTS}")
+
+    found: Dict[str, List[str]] = {}
+    field_lookup = {name: name for name in NNTUNE_FIELDS}
+    for _ in range(count):
+        if pos + 4 > len(body):
+            raise ValueError("Truncated comment length")
+        item_len = struct.unpack_from("<I", body, pos)[0]
+        pos += 4
+        if pos + item_len > len(body):
+            raise ValueError("Truncated comment payload")
+        raw = body[pos : pos + item_len].decode("utf-8")
+        pos += item_len
+        if "=" not in raw:
+            raise ValueError("Comment missing '=' delimiter")
+        name, value = raw.split("=", 1)
+        if not name or any(not (0x20 <= ord(ch) <= 0x7D) for ch in name):
+            raise ValueError(f"Invalid Vorbis comment key: {name!r}")
+        canonical = field_lookup.get(name.upper())
+        if canonical:
+            found.setdefault(canonical, []).append(value)
+
+    if pos != len(body):
+        raise ValueError("Trailing bytes in VORBIS_COMMENT block")
+    return found
+
+
+def read_flac_metadata(path: Path) -> Tuple[Optional[int], Dict[str, List[str]]]:
+    """Read FLAC metadata prefix, validating size <= 8 MiB, STREAMINFO, and single VORBIS_COMMENT."""
+    with path.open("rb") as fh:
+        prefix = fh.read(MAX_TAG_PREFIX_BYTES + 1)
+    if len(prefix) > MAX_TAG_PREFIX_BYTES:
+        raise ValueError(f"Metadata/file prefix exceeds {MAX_TAG_PREFIX_BYTES} byte limit")
+    if len(prefix) < 4 or prefix[:4] != b"fLaC":
+        raise ValueError("Not a valid FLAC file (missing fLaC header)")
+
+    pos = 4
+    seen_comments = False
+    duration_ms: Optional[int] = None
+    fields: Dict[str, List[str]] = {}
+
+    for index in range(MAX_BLOCKS_AND_COMMENTS):
+        if pos + 4 > len(prefix):
+            raise ValueError("Incomplete FLAC metadata block header within 8 MiB prefix")
+        header0, b1, b2, b3 = prefix[pos : pos + 4]
+        pos += 4
+        is_last = bool(header0 & 0x80)
+        kind = header0 & 0x7F
+        length = (b1 << 16) | (b2 << 8) | b3
+        if pos + length > len(prefix) or pos + length > MAX_TAG_PREFIX_BYTES:
+            raise ValueError(f"Metadata block exceeds 8 MiB prefix limit (offset {pos + length})")
+        body = prefix[pos : pos + length]
+        pos += length
+
+        if (index == 0 and kind != 0) or (index != 0 and kind == 0) or kind == 127:
+            raise ValueError("Malformed FLAC metadata block order/type")
+        if kind == 0:
+            if len(body) != 34:
+                raise ValueError("Malformed FLAC STREAMINFO block")
+            packed = struct.unpack_from(">Q", body, 10)[0]
+            rate = packed >> 44
+            samples = packed & ((1 << 36) - 1)
+            if rate == 0:
+                raise ValueError("FLAC STREAMINFO sample rate is zero")
+            duration_ms = (samples * 1000 // rate) if samples > 0 else None
+        elif kind == 4:
+            if seen_comments:
+                raise ValueError("Multiple VORBIS_COMMENT blocks present (NNTune refuses)")
+            fields = parse_vorbis_comments(body)
+            seen_comments = True
+
+        if is_last:
+            if not seen_comments:
+                raise ValueError("Missing VORBIS_COMMENT metadata block")
+            return duration_ms, fields
+
+    raise ValueError("Exceeded maximum FLAC metadata block count")
+
+
+def verify_flac_audio(path: Path) -> Optional[str]:
+    """Run flac -t to confirm audio stream & MD5 integrity."""
+    proc = subprocess.run(
+        ["flac", "-t", "--totally-silent", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        return f"FLAC integrity test failed: {detail}"
+    return None
+
+
+def collapse_duplicate_tags(path: Path, raw_fields: Dict[str, List[str]]) -> List[str]:
+    """Collapse multi-value NNTune fields in-place with metaflac so NNTune doesn't drop them."""
+    fixed: List[str] = []
+    cmd = ["metaflac"]
+    for key, values in raw_fields.items():
+        if len(values) <= 1:
+            continue
+        cleaned = [v.strip() for v in values if v.strip() and not has_control_char(v)]
+        if not cleaned:
+            continue
+        if key in JOIN_COLLAPSE_FIELDS:
+            replacement = ", ".join(dict.fromkeys(cleaned))
+        elif key in FIRST_ONLY_FIELDS:
+            replacement = cleaned[0]
+        elif len(set(cleaned)) == 1:
+            replacement = cleaned[0]
+        else:
+            continue
+        cmd.extend([f"--remove-tag={key}", f"--set-tag={key}={replacement}"])
+        fixed.append(f"{key} ({len(values)} -> 1)")
+
+    if fixed:
+        cmd.append(str(path))
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"metaflac update failed for {path.name}: {proc.stderr.strip()}")
+    return fixed
+
+
+def validate_track(path: Path, fix_multivalue: bool, skip_audio_test: bool) -> TrackReport:
+    sha256, size = compute_sha256_and_size(path)
+    report = TrackReport(path=path, file_bytes=size, content_sha256=sha256, duration_ms=None)
+
+    if not skip_audio_test:
+        audio_err = verify_flac_audio(path)
+        if audio_err:
+            report.errors.append(audio_err)
+            return report
+
+    try:
+        duration_ms, raw_fields = read_flac_metadata(path)
+    except ValueError as exc:
+        report.errors.append(str(exc))
+        return report
+
+    if fix_multivalue:
+        try:
+            repaired = collapse_duplicate_tags(path, raw_fields)
+            if repaired:
+                report.warnings.append(f"Collapsed duplicate tag(s): {', '.join(repaired)}")
+                sha256, size = compute_sha256_and_size(path)
+                report.content_sha256 = sha256
+                report.file_bytes = size
+                duration_ms, raw_fields = read_flac_metadata(path)
+        except (RuntimeError, ValueError) as exc:
+            report.errors.append(str(exc))
+            return report
+
+    report.duration_ms = duration_ms
+    report.raw_fields = raw_fields
+
+    for key in NNTUNE_FIELDS:
+        values = raw_fields.get(key, [])
+        if not values:
+            continue
+        if len(values) > 1:
+            report.errors.append(
+                f"Duplicate tag '{key}' ({len(values)} copies) — NNTune treats repeated keys as ambiguous and drops them"
+            )
+            continue
+        raw = values[0]
+        val = raw.strip()
+        if not val:
+            report.errors.append(f"Tag '{key}' is empty")
+            continue
+        if len(val.encode("utf-8")) > MAX_TEXT_BYTES or has_control_char(raw):
+            report.errors.append(f"Tag '{key}' exceeds {MAX_TEXT_BYTES}B or contains control characters")
+            continue
+        if key in MBID_FIELDS and not UUID_RE.match(val):
+            report.errors.append(f"Tag '{key}' is not a valid UUID: {val!r}")
+            continue
+        report.clean_fields[key] = val
+
+    for required in ("TITLE", "ALBUM", "ARTIST"):
+        if required not in report.clean_fields:
+            report.errors.append(f"Missing required tag '{required}'")
+
+    if "ALBUMARTIST" not in report.clean_fields:
+        report.warnings.append("ALBUMARTIST absent (recommended for compilations and consistent album grouping)")
+
+    for mb_req in ("MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_TRACKID"):
+        if mb_req not in report.clean_fields:
+            report.warnings.append(f"Missing {mb_req} (auto-publish matching works best with MusicBrainz IDs)")
+
+    if "TRACKNUMBER" not in report.clean_fields:
+        report.errors.append("Missing TRACKNUMBER")
+    else:
+        tno = parse_position(report.clean_fields["TRACKNUMBER"])
+        if tno is None:
+            report.errors.append(f"Invalid TRACKNUMBER: {report.clean_fields['TRACKNUMBER']!r}")
+        else:
+            report.track_no = tno
+
+    if "DISCNUMBER" in report.clean_fields:
+        dno = parse_position(report.clean_fields["DISCNUMBER"])
+        if dno is None:
+            report.errors.append(f"Invalid DISCNUMBER: {report.clean_fields['DISCNUMBER']!r}")
+        else:
+            report.disc_no = dno
+
+    return report
+
+
+def validate_album_directory(album_dir: Path, fix_multivalue: bool, skip_audio_test: bool) -> Tuple[List[TrackReport], List[str]]:
+    flacs = sorted(p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac")
+    if not flacs:
+        return [], [f"No .flac files found under {album_dir}"]
+
+    reports = [validate_track(p, fix_multivalue=fix_multivalue, skip_audio_test=skip_audio_test) for p in flacs]
+    album_errors: List[str] = []
+
+    disc_values = [r.disc_no for r in reports]
+    any_disc = any(d is not None for d in disc_values)
+    all_disc = all(d is not None for d in disc_values)
+    if any_disc and not all_disc:
+        album_errors.append(
+            "Inconsistent DISCNUMBER tags: either set DISCNUMBER on every track or omit it on all tracks of a single-disc album"
+        )
+
+    album_mbids = {r.clean_fields["MUSICBRAINZ_ALBUMID"].lower() for r in reports if "MUSICBRAINZ_ALBUMID" in r.clean_fields}
+    if len(album_mbids) > 1:
+        album_errors.append(f"Multiple distinct MUSICBRAINZ_ALBUMID values in one folder: {sorted(album_mbids)}")
+
+    # Group by disc (implicit 1 when no track carries DISCNUMBER) and verify contiguous 1..D and 1..N
+    if all(r.track_no is not None for r in reports) and not (any_disc and not all_disc):
+        by_disc: Dict[int, List[TrackReport]] = {}
+        for r in reports:
+            by_disc.setdefault(r.disc_no if r.disc_no is not None else 1, []).append(r)
+
+        discs = sorted(by_disc)
+        if discs != list(range(1, len(discs) + 1)):
+            album_errors.append(f"Disc numbers must be contiguous starting at 1; found {discs}")
+
+        for disc, tracks in sorted(by_disc.items()):
+            nums = sorted(t.track_no for t in tracks if t.track_no is not None)
+            expected = list(range(1, len(tracks) + 1))
+            if nums != expected:
+                album_errors.append(
+                    f"Disc {disc} track numbers must be contiguous 1..{len(tracks)} with no gaps/duplicates; found {nums}"
+                )
+
+    return reports, album_errors
+
+
+def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, object]:
+    """Produce a deterministic manifest matching NNTune's ingest session & metadata contract."""
+    ordered = sorted(reports, key=lambda r: (r.disc_no or 1, r.track_no or 0, str(r.path)))
+    album_id = next((r.clean_fields.get("MUSICBRAINZ_ALBUMID") for r in ordered if "MUSICBRAINZ_ALBUMID" in r.clean_fields), None)
+    album_title = next((r.clean_fields.get("ALBUM") for r in ordered if "ALBUM" in r.clean_fields), album_dir.name)
+    album_artist = next(
+        (r.clean_fields.get("ALBUMARTIST") or r.clean_fields.get("ARTIST") for r in ordered),
+        None,
+    )
+
+    tracks_payload = []
+    for r in ordered:
+        idem_seed = f"nntune-ingest-v1|{r.content_sha256}|{r.file_bytes}".encode("utf-8")
+        tracks_payload.append(
+            {
+                "filename": str(r.path.relative_to(album_dir)),
+                "file_bytes": r.file_bytes,
+                "content_sha256": r.content_sha256,
+                "duration_ms": r.duration_ms,
+                "idempotency_key": hashlib.sha256(idem_seed).hexdigest()[:32],
+                "disc_number": r.disc_no or 1,
+                "track_number": r.track_no,
+                "tags": r.clean_fields,
+            }
+        )
+
+    return {
+        "schema_version": 1,
+        "album_dir": str(album_dir),
+        "album": album_title,
+        "album_artist": album_artist,
+        "musicbrainz_albumid": album_id,
+        "track_count": len(tracks_payload),
+        "tracks": tracks_payload,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate FLAC album tags and numbering for NNTune.")
+    parser.add_argument("album_dir", type=Path, help="Path to an album folder containing .flac files")
+    parser.add_argument("--fix-multivalue", action="store_true", help="Collapse duplicate tag keys cleanly via metaflac")
+    parser.add_argument("--skip-audio-test", action="store_true", help="Skip `flac -t` integrity check (metadata-only)")
+    parser.add_argument("--manifest", type=Path, help="Optional output path for nntune-manifest.json")
+    args = parser.parse_args()
+
+    album_dir = args.album_dir.resolve()
+    if not album_dir.is_dir():
+        print(f"ERROR: Not a directory: {album_dir}", file=sys.stderr)
+        return 1
+
+    reports, album_errors = validate_album_directory(
+        album_dir, fix_multivalue=args.fix_multivalue, skip_audio_test=args.skip_audio_test
+    )
+
+    had_errors = bool(album_errors)
+    for r in reports:
+        rel = r.path.relative_to(album_dir)
+        for w in r.warnings:
+            print(f"[WARN] {rel}: {w}")
+        for e in r.errors:
+            had_errors = True
+            print(f"[FAIL] {rel}: {e}", file=sys.stderr)
+
+    for e in album_errors:
+        print(f"[FAIL] Album: {e}", file=sys.stderr)
+
+    if had_errors:
+        return 1
+
+    manifest_path = args.manifest or (album_dir / "nntune-manifest.json")
+    manifest = build_manifest(album_dir, reports)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[OK] {len(reports)} FLAC tracks validated for NNTune -> {manifest_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
