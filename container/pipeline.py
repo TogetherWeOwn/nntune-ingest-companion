@@ -162,7 +162,7 @@ def prepare(path, release_id, acoustid_key):
     reason = review_reason(proposal, release_id)
     if reason:
         return {"status": "needs-review", "reason": reason, "candidates": [
-            describe(match) for match in proposal.candidates[:8] if UUID_RE.fullmatch(match.info.album_id or "")
+            describe(match) for match in proposal.candidates if UUID_RE.fullmatch(match.info.album_id or "")
         ]}
 
     match = proposal.candidates[0]

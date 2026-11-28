@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createLocalJWKSet } from "jose";
-import { createFrontDoor, isInitialChunk } from "../worker/front-door.js";
-import { accessFixture, audience, issuer } from "./access-fixture.js";
+import { createFrontDoor, isContainerProbe, isInitialChunk } from "../worker/front-door.js";
+import { accessFixture, audience, issuer, serviceClientId } from "./access-fixture.js";
 
 const origin = "https://drop.example";
 const chunk = "/api/batches/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/tracks/0";
-const { keys, sign } = await accessFixture();
+const { keys, sign, signService } = await accessFixture();
 const valid = await sign();
+const service = await signService();
+const chunkHeaders = {
+  "Content-Length": "3", "X-Chunk-Offset": "0", "X-Track-Size": "3",
+  "X-Chunk-SHA256": "f".repeat(64), "X-Dropbox-Subject": "spoofed",
+};
+const put = { method: "PUT", body: "abc" };
 
-function setup() {
+function setup(upstream = async (req) => {
+  assert.equal(req.headers.get("X-Dropbox-Subject"), "fixture-user");
+  assert.equal(req.headers.get("Content-Length"), "3");
+  assert.equal(await req.text(), "abc");
+  return Response.json({ received: 3 });
+}) {
   const calls = { assets: 0, container: 0 };
   const env = {
     ACCESS_ISSUER: issuer,
@@ -24,10 +35,10 @@ function setup() {
       return { fetch: async (req) => {
         assert.equal(req.headers.get("Cookie"), null);
         assert.equal(req.headers.get("Cf-Access-Jwt-Assertion"), null);
-        assert.equal(req.headers.get("X-Dropbox-Subject"), "fixture-user");
-        assert.equal(req.headers.get("Content-Length"), "3");
-        assert.equal(await req.text(), "abc");
-        return Response.json({ received: 3 });
+        assert.equal(req.headers.get("CF-Access-Client-Id"), null);
+        assert.equal(req.headers.get("CF-Access-Client-Secret"), null);
+        assert.equal(req.headers.get("Origin"), null);
+        return upstream(req);
       } };
     } },
   };
@@ -45,6 +56,13 @@ test("Access rejects missing, forged and wrong-scope assertions on assets and up
   const assertions = [
     null, await other.sign(), await sign({ iss: "https://other.cloudflareaccess.com" }),
     await sign({ aud: "another-app" }), await sign({ exp: 1 }), await sign({ type: "org" }),
+    await signService({ iat: undefined }), await signService({ iat: "today" }),
+    await signService({ iat: Math.floor(Date.now() / 1000) + 60 }),
+    await signService({ common_name: undefined }), await signService({ common_name: "" }),
+    await signService({ common_name: "a:b" }), await signService({ common_name: "abc\r\nX-Bad: yes" }),
+    await signService({ common_name: "a".repeat(129) }), await signService({ common_name: [serviceClientId] }),
+    await signService({ sub: undefined }), await signService({ sub: ["fixture-user"] }),
+    await other.signService(),
   ];
   for (const assertion of assertions) {
     const headers = assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {};
@@ -68,10 +86,8 @@ test("Upload routing rejects oversized, malformed and cross-origin chunks", asyn
   const { calls, send } = setup();
   const headers = {
     "Cf-Access-Jwt-Assertion": valid, Cookie: "CF_Authorization=fixture",
-    Origin: origin, "Content-Length": "3", "X-Chunk-Offset": "0", "X-Track-Size": "3",
-    "X-Chunk-SHA256": "f".repeat(64), "X-Dropbox-Subject": "spoofed",
+    Origin: origin, ...chunkHeaders,
   };
-  const put = { method: "PUT", body: "abc" };
   assert.equal((await send(chunk, { ...headers, Origin: "https://elsewhere.example" }, put)).status, 403);
   assert.equal((await send(chunk, { ...headers, "Content-Length": "33554433" }, put)).status, 413);
   assert.equal((await send(chunk, { ...headers, "X-Chunk-SHA256": "bad" }, put)).status, 400);
@@ -80,6 +96,94 @@ test("Upload routing rejects oversized, malformed and cross-origin chunks", asyn
   assert.equal(calls.container, 0);
   assert.deepEqual(await (await send(chunk, headers, put)).json(), { received: 3 });
   assert.equal(calls.container, 1);
+});
+
+test("Verified service assertions without an Access cookie can script the API without Origin", async () => {
+  const { calls, send } = setup(async (request) => {
+    assert.equal(request.headers.get("X-Dropbox-Subject"), `service:${serviceClientId}`);
+    assert.equal(await request.text(), "abc");
+    return Response.json({ received: 3 });
+  });
+  const raw = { ...chunkHeaders, "CF-Access-Client-Id": serviceClientId, "CF-Access-Client-Secret": "fixture-secret" };
+  const headers = { ...raw, "Cf-Access-Jwt-Assertion": service };
+  assert.equal((await send(chunk, raw, put)).status, 403);
+  assert.equal((await send(chunk, { ...raw, "Cf-Access-Jwt-Assertion": valid }, put)).status, 403);
+  for (const Cookie of ["CF_Authorization=fixture", "a=1; CF_Authorization =", "a=1, CF_Authorization=x"]) {
+    for (const originHeader of [{}, { Origin: "null" }, { Origin: "https://elsewhere.example" }]) {
+      const response = await send(chunk, { ...headers, Cookie, ...originHeader }, put);
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).code, "origin_required");
+    }
+  }
+  assert.equal(calls.container, 0);
+  for (const auth of [headers, { ...chunkHeaders, "Cf-Access-Jwt-Assertion": service },
+    { ...headers, Cookie: "CF_Authorization=fixture", Origin: origin }]) {
+    assert.deepEqual(await (await send(chunk, auth, put)).json(), { received: 3 });
+  }
+  assert.equal(calls.container, 3);
+});
+
+test("Info stays at the edge unless an authorized caller explicitly wakes the container", async () => {
+  const { calls, send } = setup(async (request) => {
+    assert.equal(isContainerProbe(request), true);
+    assert.equal(new URL(request.url).search, "");
+    assert.equal(request.body, null);
+    return Response.json({ status: "ready" });
+  });
+  const headers = { "Cf-Access-Jwt-Assertion": valid, Cookie: "CF_Authorization=fixture" };
+  assert.equal((await send("/api/info")).status, 403);
+  assert.equal((await send("/api/info", headers, { method: "POST" })).status, 405);
+  const edge = await send("/api/info", headers);
+  assert.equal(edge.headers.get("Cache-Control"), "private, no-store");
+  const capabilities = await edge.json();
+  assert.equal(capabilities.apiVersion, 1);
+  assert.equal(capabilities.limits.chunkBytes, 32 * 1024 * 1024);
+  assert.equal(capabilities.container, undefined);
+  assert.equal((await send("/api/info?wake=1", headers)).status, 403);
+  assert.equal(calls.container, 0);
+  const ready = { ...capabilities, container: "ready" };
+  assert.deepEqual(await (await send("/api/info?wake=1", { "Cf-Access-Jwt-Assertion": service })).json(), ready);
+  assert.deepEqual(await (await send("/api/info?wake=1", { ...headers, Origin: origin })).json(), ready);
+  assert.equal(calls.container, 2);
+});
+
+test("Prepare forwards only negotiated JSON and the validated protocol", async () => {
+  const expected = [null, "application/json", "application/json", null];
+  const { send } = setup(async (request) => {
+    assert.equal(request.headers.get("Accept"), expected.shift());
+    assert.equal(new URL(request.url).search, "");
+    assert.deepEqual(await request.json(), { trackCount: 1 });
+    return Response.json({ status: "prepared" });
+  });
+  const path = chunk.replace(/tracks\/0$/, "prepare");
+  const headers = { "Cf-Access-Jwt-Assertion": service, "Content-Length": "16" };
+  const post = { method: "POST", body: '{"trackCount":1}' };
+  for (const [suffix, extra] of [["", {}], ["?format=json", {}], ["", { Accept: "text/plain, application/json; q=0.8" }],
+    ["", { Accept: "application/json;q=0.0" }]]) {
+    assert.equal((await send(path + suffix, { ...headers, ...extra }, post)).status, 200);
+  }
+  assert.equal(expected.length, 0);
+});
+
+test("Container startup, proxy and capacity failures have a stable retry response", async () => {
+  const headers = { ...chunkHeaders, "Cf-Access-Jwt-Assertion": service };
+  for (const fail of [() => { throw new Error("internal details"); }, ...[429, 500, 503].map((status) =>
+    () => new Response("internal details", { status }))]) {
+    const { send } = setup(fail);
+    const response = await send(chunk, headers, put);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("Retry-After"), "5");
+    const result = await response.json();
+    assert.equal(result.code, "container_unavailable");
+    assert.doesNotMatch(result.reason, /internal details/);
+  }
+  const { send } = setup(() => Response.json({ code: "batch_active", reason: "Another batch is active" }, {
+    status: 409, headers: { "Retry-After": "5" },
+  }));
+  const busy = await send(chunk, headers, put);
+  assert.equal(busy.status, 409);
+  assert.equal(busy.headers.get("Retry-After"), "5");
+  assert.equal((await busy.json()).code, "batch_active");
 });
 
 test("Only the first chunk of the first track qualifies for a cold start", () => {
