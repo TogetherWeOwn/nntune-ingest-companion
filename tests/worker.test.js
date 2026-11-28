@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createLocalJWKSet } from "jose";
-import { createFrontDoor } from "../worker/front-door.js";
+import { createFrontDoor, isInitialChunk } from "../worker/front-door.js";
 import { accessFixture, audience, issuer } from "./access-fixture.js";
 
 const origin = "https://drop.example";
@@ -80,4 +80,14 @@ test("Upload routing rejects oversized, malformed and cross-origin chunks", asyn
   assert.equal(calls.container, 0);
   assert.deepEqual(await (await send(chunk, headers, put)).json(), { received: 3 });
   assert.equal(calls.container, 1);
+});
+
+test("Only the first chunk of the first track qualifies for a cold start", () => {
+  const makeRequest = (path, offset, method = "PUT") => new Request(origin + path, {
+    method, headers: { "X-Chunk-Offset": offset },
+  });
+  assert.equal(isInitialChunk(makeRequest(chunk, "0")), true);
+  assert.equal(isInitialChunk(makeRequest(chunk, "33554432")), false);
+  assert.equal(isInitialChunk(makeRequest(chunk.replace(/0$/, "1"), "0")), false);
+  assert.equal(isInitialChunk(makeRequest(chunk, "0", "DELETE")), false);
 });

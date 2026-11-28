@@ -88,11 +88,11 @@ async function dropNestedFolder(page, file) {
   await page.locator("#fixture-file").setInputFiles(file);
   await page.evaluate(() => {
     const input = document.getElementById("fixture-file");
-    const leaf = { isFile: true, fullPath: "/Album/Disc 1/noise.flac", file: (get) => get(input.files[0]) };
-    const directory = (child) => ({
+    const leaf = (fullPath) => ({ isFile: true, fullPath, file: (get) => get(input.files[0]) });
+    const directory = (...children) => ({
       isDirectory: true,
       createReader: () => {
-        let pending = [child];
+        let pending = children;
         return { readEntries: (read) => {
           read(pending);
           pending = [];
@@ -101,7 +101,10 @@ async function dropNestedFolder(page, file) {
     });
     const drop = new Event("drop", { bubbles: true, cancelable: true });
     Object.defineProperty(drop, "dataTransfer", {
-      value: { files: [], items: [{ webkitGetAsEntry: () => directory(directory(leaf)) }] },
+      value: { files: [], items: [{ webkitGetAsEntry: () => directory(
+        directory(leaf("/Album/Disc 1/noise.flac"), leaf("/Album/Disc 1/._noise.flac")),
+        directory(leaf("/Album/__MACOSX/noise.flac")),
+      ) }] },
     });
     document.getElementById("drop").dispatchEvent(drop);
   });

@@ -44,8 +44,7 @@ def describe(match):
     }
 
 
-def find_matches(items, release_id):
-    key = os.environ.get("ACOUSTID_API_KEY")
+def find_matches(items, release_id, key):
     config["plugins"] = ["musicbrainz", "chroma"] if key and not release_id else ["musicbrainz"]
     config["per_disc_numbering"] = True
     config["artist_credit"] = True
@@ -143,7 +142,7 @@ def write_flac(item, picture):
     audio.save(padding=lambda _: 0)
 
 
-def prepare(path, release_id):
+def prepare(path, release_id, acoustid_key):
     files = sorted(path.glob("*.flac"))
     if not files:
         raise BadAlbum("The album has no uploaded FLAC tracks.")
@@ -159,7 +158,7 @@ def prepare(path, release_id):
             raise BadAlbum(f"Track {track}: {errors[0]}.")
 
     items = [Item.from_path(file) for file in files]
-    proposal = find_matches(items, release_id)
+    proposal = find_matches(items, release_id, acoustid_key)
     reason = review_reason(proposal, release_id)
     if reason:
         return {"status": "needs-review", "reason": reason, "candidates": [
@@ -182,6 +181,8 @@ def prepare(path, release_id):
     errors.extend(f"Track {int(report.path.stem) + 1}: {error}" for report in reports for error in report.errors)
     if errors:
         raise BadAlbum(f"Prepared tags failed validation: {errors[0]}")
+    if any(report.clean_fields.get("MUSICBRAINZ_ALBUMID") != match.info.album_id.lower() for report in reports):
+        raise BadAlbum("Prepared tags do not contain the selected MusicBrainz release ID on every track.")
     return {
         "status": "prepared", "mode": "prep-only", "trackCount": len(reports),
         "release": describe(match), "coverEmbedded": picture is not None,
@@ -191,8 +192,9 @@ def prepare(path, release_id):
 def main():
     path = Path(sys.argv[1])
     release = sys.argv[2] if len(sys.argv) > 2 else None
+    acoustid_key = os.environ.pop("ACOUSTID_API_KEY", None)
     try:
-        result = prepare(path, release)
+        result = prepare(path, release, acoustid_key)
     except BadAlbum as exc:
         result = {"status": "failed", "reason": str(exc)}
     except requests.RequestException:

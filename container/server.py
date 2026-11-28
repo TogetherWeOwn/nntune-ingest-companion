@@ -125,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(404, reason="Unknown API route.")
             return
         scratch = self.server.scratch
-        if not scratch.lock.acquire(blocking=False):
+        if not scratch.lock.acquire(timeout=0.5):
             self.json_response(409, reason="Another request is active. Retry the album.")
             return
         try:
@@ -291,7 +291,12 @@ class Handler(BaseHTTPRequestHandler):
         if release:
             command.append(release)
         # Redirect per-session state and temporary files from all pipeline tools to scratch.
-        env = {**os.environ, "HOME": str(path), "TMPDIR": str(path), "BEETSDIR": str(path)}
+        env = {
+            name: os.environ[name]
+            for name in ("PATH", "LANG", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "ACOUSTID_API_KEY")
+            if name in os.environ
+        }
+        env.update(HOME=str(path), TMPDIR=str(path), BEETSDIR=str(path))
         proc = subprocess.Popen(command, cwd=path, env=env, start_new_session=True)
         deadline = time.monotonic() + PREP_SECONDS
         try:

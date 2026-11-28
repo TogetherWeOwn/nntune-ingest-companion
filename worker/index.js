@@ -1,5 +1,5 @@
 import { Container } from "@cloudflare/containers";
-import { createFrontDoor } from "./front-door.js";
+import { createFrontDoor, isInitialChunk } from "./front-door.js";
 
 export class DropBoxContainer extends Container {
   defaultPort = 8080;
@@ -13,7 +13,7 @@ export class DropBoxContainer extends Container {
   }
 
   async fetch(request) {
-    if (request.method !== "PUT" && !this.ctx.container.running) {
+    if (!this.ctx.container.running && !isInitialChunk(request)) {
       return Response.json({ reason: "The upload session expired. Upload the album again." }, { status: 410 });
     }
     // Every uploaded chunk renews activity. A live preparation stream also

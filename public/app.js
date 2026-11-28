@@ -43,7 +43,8 @@ async function select(read) {
   try {
     const entries = await read();
     controller = undefined;
-    selection = entries.filter(({ path }) => /\.flac$/i.test(path))
+    selection = entries.filter(({ path }) => /\.flac$/i.test(path)
+      && !path.split("/").some((part) => part === "__MACOSX" || part.startsWith("._")))
       .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     clearTimeout(reviewTimer);
     review.hidden = true;

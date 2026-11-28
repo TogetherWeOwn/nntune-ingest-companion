@@ -10,9 +10,11 @@ The drop box prepares one FLAC album at a time. Open the Access-gated page, then
 - Preparation runs inside a streaming request with heartbeats. The container wipes its temporary album directory and beets DB before returning a result, including `needs-review`. Failed uploads, cancellation, expiry, and process restart also clear scratch. Cloudflare stops the container after five idle minutes.
 - `prep-only` displays the validated release and track count. Phase B will add Scheme-2 AEAD and ciphertext upload through `POST /v1/ingest/sessions` after Rank 158. The companion has no NNTune DB, KV or KEK bindings.
 
-## Deployment hold
+## Deployment
 
-Cloudflare deployment is on hold until the Operator confirms Containers entitlement and a $0 added base fee for the Workers Paid account. The config targets `drop-staging.nntune.com` and `drop.nntune.com` with workers.dev and preview URLs disabled. Configure an owner-only Cloudflare Access application for each hostname and provide that environment's `ACCESS_ISSUER` (the HTTPS team origin) and `ACCESS_AUD` (the application audience). Set the optional `ACOUSTID_API_KEY` as a Worker secret to enable fingerprint lookup.
+The Operator confirmed Containers entitlement at a $0 added base fee on the primary Workers Paid account. Both environments inherit that account from `wrangler.toml`. The config targets `drop-staging.nntune.com` and `drop.nntune.com` with workers.dev and preview URLs disabled.
+
+A live rollout requires a protected release workflow and an owner-only Cloudflare Access application for each hostname. Provide each environment's `ACCESS_ISSUER` (the HTTPS team origin) and `ACCESS_AUD` (the application audience). Set the optional `ACOUSTID_API_KEY` as a Worker secret to enable fingerprint lookup.
 
 ## Local verification
 
@@ -26,6 +28,6 @@ python3 tests/validator_test.py
 node --test tests/integration.test.js
 ```
 
-The integration test runs the local Worker and Chromium against the Docker image over a test HTTP binding. It uses generated FLACs, signed Access test tokens and fixture responses for AcoustID, MusicBrainz and Cover Art Archive. The Cloudflare-managed container lifecycle and live Access policy require staging verification after the deployment hold clears.
+The integration test runs the local Worker and Chromium against the Docker image over a test HTTP binding. It uses generated FLACs, signed Access test tokens and fixture responses for AcoustID, MusicBrainz and Cover Art Archive. The Cloudflare-managed container lifecycle and live Access policy require staging verification.
 
 The original local drop-folder workflow is under [kit/](kit/).

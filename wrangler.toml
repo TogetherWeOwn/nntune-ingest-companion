@@ -1,4 +1,5 @@
 name = "nntune-dropbox"
+account_id = "209cf7dd678adfb683947dd7874d05af"
 main = "worker/index.js"
 compatibility_date = "2026-11-28"
 workers_dev = false

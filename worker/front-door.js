@@ -4,6 +4,11 @@ const maxChunk = 32 * 1024 * 1024;
 const batchRoute = /^\/api\/batches\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:\/(tracks)\/([0-9]{1,3})|\/(prepare))?$/;
 let accessKeys;
 
+export function isInitialChunk(request) {
+  const route = new URL(request.url).pathname.match(batchRoute);
+  return request.method === "PUT" && route?.[2] === "0" && request.headers.get("X-Chunk-Offset") === "0";
+}
+
 function protect(response) {
   const headers = new Headers(response.headers);
   headers.set("Cache-Control", "private, no-store");
