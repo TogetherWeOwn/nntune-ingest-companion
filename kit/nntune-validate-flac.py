@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -40,8 +41,7 @@ MBID_FIELDS = {
     "MUSICBRAINZ_ALBUMID",
     "MUSICBRAINZ_TRACKID",
 }
-JOIN_COLLAPSE_FIELDS = {"ARTIST", "ALBUMARTIST"}
-FIRST_ONLY_FIELDS = {"MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_ALBUMARTISTID"}
+MULTI_VALUE_FIELDS = {"ARTIST", "ALBUMARTIST", "MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_ALBUMARTISTID"}
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -53,6 +53,7 @@ class TrackReport:
     duration_ms: Optional[int]
     raw_fields: Dict[str, List[str]] = field(default_factory=dict)
     clean_fields: Dict[str, str] = field(default_factory=dict)
+    multi_value_fields: Dict[str, List[str]] = field(default_factory=dict)
     track_no: Optional[int] = None
     disc_no: Optional[int] = None
     errors: List[str] = field(default_factory=list)
@@ -66,20 +67,16 @@ def has_control_char(text: str) -> bool:
 def parse_position(raw: str) -> Optional[int]:
     """Parse positive integer N or N/T (1 <= N <= T), matching NNTune's position()."""
     parts = raw.split("/")
-    if len(parts) > 2:
+    if len(parts) > 2 or any(not part.isascii() or not part.isdecimal() for part in parts):
         return None
-    if not parts[0].isdigit():
+    # Strip leading zeros before converting and enforce the parser's i32 range.
+    digits = [part.lstrip("0") or "0" for part in parts]
+    if any(len(part) > 10 for part in digits):
         return None
-    num = int(parts[0])
-    if num <= 0:
+    numbers = [int(part) for part in digits]
+    if not 0 < numbers[0] <= numbers[-1] <= 2_147_483_647:
         return None
-    if len(parts) == 2:
-        if not parts[1].isdigit():
-            return None
-        total = int(parts[1])
-        if total < num:
-            return None
-    return num
+    return numbers[0]
 
 
 def compute_sha256_and_size(path: Path) -> Tuple[str, int]:
@@ -101,6 +98,7 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     pos += 4
     if pos + vendor_len + 4 > len(body):
         raise ValueError("Truncated Vorbis vendor string")
+    body[pos : pos + vendor_len].decode("utf-8")
     pos += vendor_len
     count = struct.unpack_from("<I", body, pos)[0]
     pos += 4
@@ -132,12 +130,10 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     return found
 
 
-def read_flac_metadata(path: Path) -> Tuple[Optional[int], Dict[str, List[str]]]:
-    """Read FLAC metadata prefix, validating size <= 8 MiB, STREAMINFO, and single VORBIS_COMMENT."""
+def read_flac_metadata(path: Path, *, require_comments: bool = True) -> Tuple[Optional[int], Dict[str, List[str]]]:
+    """Read the bounded FLAC prefix and reject malformed metadata blocks."""
     with path.open("rb") as fh:
-        prefix = fh.read(MAX_TAG_PREFIX_BYTES + 1)
-    if len(prefix) > MAX_TAG_PREFIX_BYTES:
-        raise ValueError(f"Metadata/file prefix exceeds {MAX_TAG_PREFIX_BYTES} byte limit")
+        prefix = fh.read(MAX_TAG_PREFIX_BYTES)
     if len(prefix) < 4 or prefix[:4] != b"fLaC":
         raise ValueError("Not a valid FLAC file (missing fLaC header)")
 
@@ -177,7 +173,7 @@ def read_flac_metadata(path: Path) -> Tuple[Optional[int], Dict[str, List[str]]]
             seen_comments = True
 
         if is_last:
-            if not seen_comments:
+            if require_comments and not seen_comments:
                 raise ValueError("Missing VORBIS_COMMENT metadata block")
             return duration_ms, fields
 
@@ -197,33 +193,45 @@ def verify_flac_audio(path: Path) -> Optional[str]:
     return None
 
 
-def collapse_duplicate_tags(path: Path, raw_fields: Dict[str, List[str]]) -> List[str]:
-    """Collapse multi-value NNTune fields in-place with metaflac so NNTune doesn't drop them."""
-    fixed: List[str] = []
-    cmd = ["metaflac"]
+def normalize_fields(raw_fields: Dict[str, List[str]]) -> Tuple[Dict[str, List[str]], List[str]]:
+    """Keep valid artist frames in order and reject ambiguous singular claims."""
+    normalized = {}
+    errors = []
     for key, values in raw_fields.items():
-        if len(values) <= 1:
-            continue
-        cleaned = [v.strip() for v in values if v.strip() and not has_control_char(v)]
-        if not cleaned:
-            continue
-        if key in JOIN_COLLAPSE_FIELDS:
-            replacement = ", ".join(dict.fromkeys(cleaned))
-        elif key in FIRST_ONLY_FIELDS:
-            replacement = cleaned[0]
-        elif len(set(cleaned)) == 1:
-            replacement = cleaned[0]
-        else:
-            continue
-        cmd.extend([f"--remove-tag={key}", f"--set-tag={key}={replacement}"])
-        fixed.append(f"{key} ({len(values)} -> 1)")
+        cleaned = []
+        invalid = False
+        for raw in values:
+            value = raw.strip()
+            if (not value or len(value.encode("utf-8")) > MAX_TEXT_BYTES or has_control_char(raw)
+                    or (key in MBID_FIELDS and not UUID_RE.fullmatch(value))):
+                invalid = True
+                continue
+            cleaned.append(value.lower() if key in MBID_FIELDS else value)
 
-    if fixed:
-        cmd.append(str(path))
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"metaflac update failed for {path.name}: {proc.stderr.strip()}")
-    return fixed
+        unique = list(dict.fromkeys(cleaned))
+        if key not in MULTI_VALUE_FIELDS and invalid:
+            errors.append(f"Invalid value for singular tag '{key}'")
+        elif key not in MULTI_VALUE_FIELDS and len(unique) > 1:
+            errors.append(f"Conflicting values for singular tag '{key}'")
+        elif unique:
+            normalized[key] = unique
+    return normalized, errors
+
+
+def deduplicate_tags(path: Path, raw_fields: Dict[str, List[str]], normalized: Dict[str, List[str]]) -> List[str]:
+    """Rewrite repeated frames without joining distinct values or dropping valid credits."""
+    updated = {
+        key: normalized.get(key, []) for key, values in raw_fields.items()
+        if len(values) > 1 and values != normalized.get(key, [])
+    }
+    if updated:
+        lines = "".join(f"{key}={value}\n" for key, values in updated.items() for value in values)
+        subprocess.run(
+            ["metaflac", *(f"--remove-tag={key}" for key in updated), "--import-tags-from=-", str(path)],
+            input=lines.encode("utf-8"), capture_output=True, check=True,
+            env={**os.environ, "LC_ALL": "C.UTF-8"},
+        )
+    return list(updated)
 
 
 def validate_track(path: Path, fix_multivalue: bool, skip_audio_test: bool) -> TrackReport:
@@ -242,43 +250,23 @@ def validate_track(path: Path, fix_multivalue: bool, skip_audio_test: bool) -> T
         report.errors.append(str(exc))
         return report
 
-    if fix_multivalue:
+    normalized, errors = normalize_fields(raw_fields)
+    report.errors.extend(errors)
+    if fix_multivalue and not errors:
         try:
-            repaired = collapse_duplicate_tags(path, raw_fields)
+            repaired = deduplicate_tags(path, raw_fields, normalized)
             if repaired:
-                report.warnings.append(f"Collapsed duplicate tag(s): {', '.join(repaired)}")
-                sha256, size = compute_sha256_and_size(path)
-                report.content_sha256 = sha256
-                report.file_bytes = size
+                report.warnings.append(f"Deduplicated tag(s): {', '.join(repaired)}")
+                report.content_sha256, report.file_bytes = compute_sha256_and_size(path)
                 duration_ms, raw_fields = read_flac_metadata(path)
-        except (RuntimeError, ValueError) as exc:
-            report.errors.append(str(exc))
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            report.errors.append(f"Could not deduplicate tags: {exc}")
             return report
 
     report.duration_ms = duration_ms
     report.raw_fields = raw_fields
-
-    for key in NNTUNE_FIELDS:
-        values = raw_fields.get(key, [])
-        if not values:
-            continue
-        if len(values) > 1:
-            report.errors.append(
-                f"Duplicate tag '{key}' ({len(values)} copies) — NNTune treats repeated keys as ambiguous and drops them"
-            )
-            continue
-        raw = values[0]
-        val = raw.strip()
-        if not val:
-            report.errors.append(f"Tag '{key}' is empty")
-            continue
-        if len(val.encode("utf-8")) > MAX_TEXT_BYTES or has_control_char(raw):
-            report.errors.append(f"Tag '{key}' exceeds {MAX_TEXT_BYTES}B or contains control characters")
-            continue
-        if key in MBID_FIELDS and not UUID_RE.match(val):
-            report.errors.append(f"Tag '{key}' is not a valid UUID: {val!r}")
-            continue
-        report.clean_fields[key] = val
+    report.clean_fields = {key: values[0] for key, values in normalized.items()}
+    report.multi_value_fields = {key: values for key, values in normalized.items() if key in MULTI_VALUE_FIELDS}
 
     for required in ("TITLE", "ALBUM", "ARTIST"):
         if required not in report.clean_fields:
@@ -374,6 +362,7 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
                 "disc_number": r.disc_no or 1,
                 "track_number": r.track_no,
                 "tags": r.clean_fields,
+                "multi_value_tags": r.multi_value_fields,
             }
         )
 
@@ -391,7 +380,7 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate FLAC album tags and numbering for NNTune.")
     parser.add_argument("album_dir", type=Path, help="Path to an album folder containing .flac files")
-    parser.add_argument("--fix-multivalue", action="store_true", help="Collapse duplicate tag keys cleanly via metaflac")
+    parser.add_argument("--fix-multivalue", action="store_true", help="Deduplicate repeated tag values with metaflac")
     parser.add_argument("--skip-audio-test", action="store_true", help="Skip `flac -t` integrity check (metadata-only)")
     parser.add_argument("--manifest", type=Path, help="Optional output path for nntune-manifest.json")
     args = parser.parse_args()

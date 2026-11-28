@@ -1,0 +1,50 @@
+name = "nntune-dropbox"
+main = "worker/index.js"
+compatibility_date = "2026-11-28"
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[env.staging]
+name = "nntune-dropbox-staging"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "drop-staging.nntune.com", custom_domain = true }]
+
+[[env.staging.containers]]
+class_name = "DropBoxContainer"
+image = "./Dockerfile"
+instance_type = "basic"
+max_instances = 1
+
+[[env.staging.durable_objects.bindings]]
+name = "DROPBOX"
+class_name = "DropBoxContainer"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["DropBoxContainer"]
+
+[env.production]
+name = "nntune-dropbox-production"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "drop.nntune.com", custom_domain = true }]
+
+[[env.production.containers]]
+class_name = "DropBoxContainer"
+image = "./Dockerfile"
+instance_type = "basic"
+max_instances = 1
+
+[[env.production.durable_objects.bindings]]
+name = "DROPBOX"
+class_name = "DropBoxContainer"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["DropBoxContainer"]

@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
+import { join } from "node:path";
+import test from "node:test";
+import { chromium } from "playwright";
+import { unstable_startWorker } from "wrangler";
+import { accessFixture, audience, issuer } from "./access-fixture.js";
+
+const chunkBytes = 32 * 1024 * 1024;
+const containerCommand = (...args) => execFileSync("docker", args, { encoding: "utf8" }).trim();
+
+async function fixtureFiles(directory) {
+  for (const name of ["worker", "public", "container", "kit", ".dockerignore"]) {
+    await cp(name, join(directory, name), { recursive: true });
+  }
+  await symlink(join(process.cwd(), "node_modules"), join(directory, "node_modules"));
+  await cp("tests/fixture", join(directory, "fixture"), { recursive: true });
+  const dockerfile = await readFile("Dockerfile", "utf8");
+  await writeFile(join(directory, "Dockerfile"), dockerfile + `
+COPY fixture/sitecustomize.py /fixture/sitecustomize.py
+ENV PYTHONPATH=/fixture
+`);
+  const ignore = await readFile(".dockerignore", "utf8");
+  await writeFile(join(directory, ".dockerignore"), ignore + "!fixture/\n!fixture/sitecustomize.py\n");
+}
+
+async function fixtureWorker(directory, keys, backend) {
+  const config = await readFile("wrangler.toml", "utf8");
+  await writeFile(join(directory, "wrangler.toml"), config.replace('main = "worker/index.js"', 'main = "worker/fixture.js"') + `
+
+[env.staging.vars]
+ACCESS_ISSUER = "${issuer}"
+ACCESS_AUD = "${audience}"
+FIXTURE_BACKEND = "${backend}"
+`);
+  await writeFile(join(directory, "worker/fixture.js"), `
+import { DurableObject } from "cloudflare:workers";
+import { createLocalJWKSet } from "jose";
+import { createFrontDoor } from "./front-door.js";
+export class DropBoxContainer extends DurableObject {
+  fetch(request) {
+    return fetch(this.env.FIXTURE_BACKEND + new URL(request.url).pathname, request);
+  }
+}
+export default { fetch: createFrontDoor(() => createLocalJWKSet(${JSON.stringify({ keys })})) };
+`);
+  return unstable_startWorker({
+    config: join(directory, "wrangler.toml"), env: "staging",
+    dev: { remote: false, enableContainers: false, persist: false, server: { hostname: "127.0.0.1", port: 0 } },
+    sendMetrics: false,
+  });
+}
+
+async function startContainer(id) {
+  const child = spawn("docker", ["start", "-a", id], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const lines = createInterface({ input: child.stdout });
+    const timer = setTimeout(() => {
+      lines.close();
+      reject(new Error("Timed out starting the Docker fixture."));
+    }, 45_000);
+    lines.once("line", (line) => {
+      clearTimeout(timer);
+      lines.close();
+      if (line === "Drop box ready.") resolve();
+      else reject(new Error(line));
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Docker fixture stopped with exit code ${code}.`));
+    });
+  });
+}
+
+async function dropNestedFolder(page, file) {
+  await page.evaluate(() => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.id = "fixture-file";
+    document.body.append(input);
+  });
+  await page.locator("#fixture-file").setInputFiles(file);
+  await page.evaluate(() => {
+    const input = document.getElementById("fixture-file");
+    const leaf = { isFile: true, fullPath: "/Album/Disc 1/noise.flac", file: (get) => get(input.files[0]) };
+    const directory = (child) => ({
+      isDirectory: true,
+      createReader: () => {
+        let pending = [child];
+        return { readEntries: (read) => {
+          read(pending);
+          pending = [];
+        } };
+      },
+    });
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", {
+      value: { files: [], items: [{ webkitGetAsEntry: () => directory(directory(leaf)) }] },
+    });
+    document.getElementById("drop").dispatchEvent(drop);
+  });
+}
+
+test("Local Workers, browser and Docker prepare a chunked album, retry a candidate and wipe scratch", { timeout: 180_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "nntune-dropbox-test-"));
+  let worker;
+  let browser;
+  let dockerId;
+  const image = "nntune-dropbox-fixture:" + randomUUID();
+  try {
+    const { keys, sign } = await accessFixture();
+    await fixtureFiles(root);
+    await promisify(execFile)("docker", ["build", "-q", "-t", image, root], { timeout: 90_000 });
+    dockerId = containerCommand("create", "-p", "127.0.0.1::8080", "-e", "ACOUSTID_API_KEY=fixture-app", image);
+    await startContainer(dockerId);
+    const backend = "http://" + containerCommand("port", dockerId, "8080/tcp");
+    worker = await fixtureWorker(root, keys, backend);
+    const origin = (await worker.url).origin;
+    assert.equal((await fetch(origin + "/app.js")).status, 403);
+    const token = await sign();
+    browser = await chromium.launch();
+    const page = await browser.newPage({ extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": token } });
+    await page.goto(origin);
+    await page.getByRole("heading", { name: "NNTune Drop Box" }).waitFor();
+
+    const synthetic = join(root, "synthetic");
+    await mkdir(synthetic);
+    const file = join(synthetic, "noise.flac");
+    execFileSync("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "anoisesrc=a=0.99:r=96000:d=132:s=123",
+      "-c:a", "flac", "-compression_level", "0", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", file,
+    ]);
+    execFileSync("metaflac", [
+      "--set-tag=ALBUM=Synthetic Signals", "--set-tag=TITLE=Noise Study",
+      "--set-tag=ARTIST=Alice", "--set-tag=artist=Bob", "--set-tag=ARTIST=Alice",
+      "--set-tag=ALBUMARTIST=Alice", "--set-tag=ALBUMARTIST=Bob",
+      "--set-tag=TRACKNUMBER=1", "--set-tag=TRACKNUMBER=1", file,
+    ]);
+    const size = (await stat(file)).size;
+    assert.ok(size > chunkBytes && size < 2 * chunkBytes);
+
+    const chunkRequests = [];
+    page.on("request", (request) => {
+      if (request.method() === "PUT") chunkRequests.push(request);
+    });
+    const status = page.getByRole("status");
+    await dropNestedFolder(page, file);
+    await status.getByText("This album needs review.").waitFor({ timeout: 60_000 })
+      .catch(async (error) => { throw new Error(await status.textContent(), { cause: error }); });
+    assert.match(await page.locator("#review-reason").textContent(), /similar match scores/);
+    const bar = page.getByRole("progressbar", { name: "Album/Disc 1/noise.flac" });
+    assert.equal(await bar.getAttribute("value"), String(size));
+    const scratch = () => containerCommand("exec", dockerId, "ls", "-A", "/scratch");
+    assert.equal(scratch(), "", "review result follows scratch wipe");
+
+    await page.getByRole("button", { name: /Use Synthetic Signals/ }).nth(1).click();
+    await status.getByText(/Prepared 1 track.*Cover art embedded.*Prep-only mode/).waitFor({ timeout: 45_000 });
+    assert.equal(scratch(), "", "successful retry wipes staged FLAC and beets.db");
+    const bytes = await readFile(file);
+    assert.equal(chunkRequests.length, 4);
+    for (const [index, request] of chunkRequests.entries()) {
+      const offset = index % 2 * chunkBytes;
+      const body = bytes.subarray(offset, offset + chunkBytes);
+      const headers = await request.allHeaders();
+      assert.equal(+headers["content-length"], body.length);
+      assert.equal(+headers["x-chunk-offset"], offset);
+      assert.equal(headers["x-chunk-sha256"], createHash("sha256").update(body).digest("hex"));
+    }
+    const logs = containerCommand("logs", dockerId);
+    assert.match(logs, /Synthetic fpcalc fingerprint/);
+    assert.match(logs, /Prepared FLAC retained artist frames, MBIDs and cover art/);
+
+    const wrong = await page.request.put(origin + "/api/batches/" + randomUUID() + "/tracks/0", {
+      data: Buffer.from("bad"), headers: {
+        Origin: origin, "X-Chunk-Offset": "0", "X-Track-Size": "3", "X-Chunk-SHA256": "0".repeat(64),
+      },
+    });
+    assert.equal(wrong.status(), 422);
+    assert.equal(scratch(), "", "a bad checksum wipes the partial album");
+    await page.locator("#files").setInputFiles({ name: "broken.flac", mimeType: "audio/flac", buffer: Buffer.from("fLaCbroken") });
+    await status.getByText(/failed flac -t integrity verification/).waitFor();
+    assert.equal(scratch(), "", "failed integrity check wipes scratch");
+  } finally {
+    await browser?.close();
+    await worker?.dispose();
+    if (dockerId) containerCommand("rm", "-f", dockerId);
+    await promisify(execFile)("docker", ["image", "rm", image]).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
