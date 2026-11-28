@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NNTune Drop Box</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <h1>NNTune Drop Box</h1>
+    <p>Upload one FLAC album to check its audio and MusicBrainz tags.</p>
+    <section id="drop" aria-label="Album upload">
+      <p>Drop an album folder here, including any disc subfolders.</p>
+      <div class="pickers">
+        <label for="folder">Choose folder</label>
+        <input id="folder" type="file" webkitdirectory multiple>
+        <label for="files">Choose tracks</label>
+        <input id="files" type="file" accept=".flac,audio/flac" multiple>
+      </div>
+    </section>
+    <p id="status" role="status"></p>
+    <button id="cancel" type="button" hidden>Cancel</button>
+    <ul id="tracks" aria-label="Track upload progress"></ul>
+    <section id="review" aria-labelledby="review-title" hidden>
+      <h2 id="review-title">Review MusicBrainz match</h2>
+      <p id="review-reason"></p>
+      <ul id="candidates"></ul>
+      <form id="override">
+        <label for="release-id">MusicBrainz release ID</label>
+        <input id="release-id" name="releaseId" required
+          pattern="[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+          autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+        <button>Retry with release ID</button>
+      </form>
+      <p>Retry within five minutes. Keep this tab open so it can send the original files again.</p>
+    </section>
+  </main>
+</body>
+</html>

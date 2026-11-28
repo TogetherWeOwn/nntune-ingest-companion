@@ -1,0 +1,75 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.55;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-inline-size: 42rem;
+  margin-inline: auto;
+  padding: clamp(1rem, 5vw, 3rem);
+}
+
+h1, h2 {
+  line-height: 1.2;
+}
+
+#drop, #review {
+  border: 1px solid GrayText;
+  border-radius: .75rem;
+  padding: 1rem;
+}
+
+#drop {
+  border-style: dashed;
+}
+
+#drop[data-dragging] {
+  outline: 2px solid LinkText;
+  outline-offset: 3px;
+}
+
+.pickers, form {
+  display: grid;
+  gap: .5rem;
+  justify-items: start;
+}
+
+.pickers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.pickers label {
+  font-weight: 600;
+}
+
+button, input {
+  font: inherit;
+  max-inline-size: 100%;
+}
+
+#release-id {
+  box-sizing: border-box;
+  inline-size: 27rem;
+}
+
+ul {
+  padding-inline-start: 1.5rem;
+}
+
+li {
+  margin-block: .5rem;
+  overflow-wrap: anywhere;
+}
+
+progress {
+  display: block;
+  inline-size: 100%;
+  accent-color: #26756c;
+}

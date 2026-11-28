@@ -1,17 +1,33 @@
-# NNTune Ingest Companion (`nntune-dropbox-*`)
+# NNTune Ingest Companion
 
-Private auto-sleeping Cloudflare Containers + Cloudflare Access Web UI FLAC drop-box companion for NNTune (`nntune-dropbox-staging` / `nntune-dropbox-production`).
+The drop box prepares one FLAC album at a time. Open the Access-gated page, then drop an album folder with any disc subfolders or select the FLAC files. Each track has a progress bar. If beets finds an ambiguous match, the page explains why and shows candidate MusicBrainz releases. Pick a release or enter its ID within five minutes. Keep the tab open so the browser can resend the original files after the first attempt's scratch space has been wiped.
 
-## Architecture
+## Phase A
 
-- **Edge Auth:** Cloudflare Access owner-only policy (`workers_dev = false`) + Worker-level `Cf-Access-Jwt-Assertion` verification.
-- **Front-Door Worker + Static Assets (`[assets]`):** Serves the private drag-and-drop Web UI (recursive album folder drop, per-track progress, `needs-review` inspection) without waking the Container until files are uploaded.
-- **Chunked / Per-Track Upload:** Sends one FLAC file at a time; files `>32 MiB` are sliced into `<=32 MiB` HTTP chunks with per-chunk SHA-256 to stay safely under Cloudflare's 100 MB request cap.
-- **Auto-Waking / Auto-Sleeping Container Durable Object (`DropBoxContainer`):**
-  - `sleepAfter = "5m"`, `max_instances = 1` (`$0` idle cost within the existing `$5/mo` Workers Paid plan, pending pre-deploy Cloudflare Containers billing/entitlement verification).
-  - Ephemeral per-batch pipeline: stage chunks → `flac -t` → `beets` + `fpcalc` (AcoustID + MusicBrainz + cover art `<=1000px` / `<8 MiB` metadata) → Rank-156-parity FLAC tag/sequence validator → 1-click MusicBrainz Release ID override UI for `needs-review` matches → ADR 0015 Scheme-2 AEAD client-side encryption (`nntune-seal` / `media_envelope_vectors.txt`) → `POST /v1/ingest/sessions` + ciphertext part PUTs + completion → strict `finally:` wipe of temp batch directory and ephemeral beets DB.
-- **Zero-KEK-Exposure Boundary:** Never holds NNTune's Worker KEK and never shares internal DB/KV bindings with `TogetherWeOwn/nntunev2`.
+- The Worker verifies the Access application JWT on every request, including static assets. Page loads come from Worker assets. The first upload chunk starts the shared `DropBoxContainer`.
+- Tracks upload in order using SHA-256-verified chunks of at most 32 MiB. The `basic` container accepts up to 256 tracks, 1 GiB per track and 2 GiB per album, leaving scratch space for metadata rewrites.
+- The container runs `flac -t`, uses the beets autotagger with MusicBrainz and optional fpcalc/AcoustID, embeds a verified Cover Art Archive thumbnail up to 1000 pixels on either axis, and validates the final tags and album numbering. It retains distinct artist credits and artist MBIDs as separate Vorbis frames. The complete metadata prefix must fit within 8 MiB.
+- Preparation runs inside a streaming request with heartbeats. The container wipes its temporary album directory and beets DB before returning a result, including `needs-review`. Failed uploads, cancellation, expiry, and process restart also clear scratch. Cloudflare stops the container after five idle minutes.
+- `prep-only` displays the validated release and track count. Phase B will add Scheme-2 AEAD and ciphertext upload through `POST /v1/ingest/sessions` after Rank 158. The companion has no NNTune DB, KV or KEK bindings.
 
-## Baseline Kit
+## Deployment
 
-Tested local scripts, `beets` config, Picard tagger script, and baseline `Dockerfile` are preserved under [`kit/`](kit/).
+The Operator confirmed Containers entitlement at a $0 added base fee on the primary Workers Paid account. Both environments inherit that account from `wrangler.toml`. The config targets `drop-staging.nntune.com` and `drop.nntune.com` with workers.dev and preview URLs disabled.
+
+A live rollout requires a protected release workflow and an owner-only Cloudflare Access application for each hostname. Provide each environment's `ACCESS_ISSUER` (the HTTPS team origin) and `ACCESS_AUD` (the application audience). Set the optional `ACOUSTID_API_KEY` as a Worker secret to enable fingerprint lookup.
+
+## Local verification
+
+Use Node 24, Docker, `ffmpeg`, `flac` and `metaflac`.
+
+```sh
+npm ci
+npx playwright install chromium
+node --test tests/worker.test.js
+python3 tests/validator_test.py
+node --test tests/integration.test.js
+```
+
+The integration test runs the local Worker and Chromium against the Docker image over a test HTTP binding. It uses generated FLACs, signed Access test tokens and fixture responses for AcoustID, MusicBrainz and Cover Art Archive. The Cloudflare-managed container lifecycle and live Access policy require staging verification.
+
+The original local drop-folder workflow is under [kit/](kit/).

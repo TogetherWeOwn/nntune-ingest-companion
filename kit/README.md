@@ -2,7 +2,7 @@
 
 Everything here matches NNTune's exact FLAC parser and album-matching rules so your music imports cleanly on the first try.
 
-> **Why this kit matters:** NNTune drops any tag field that appears **more than once** in a FLAC file (for example, multi-value `ARTIST` or `MUSICBRAINZ_ARTISTID` tags on collaborations), requires clean `1..N` contiguous track numbering per disc, and caps metadata blocks at 8 MiB. Every config and validator script below enforces those exact rules automatically.
+The validator preserves individual artist credits and MusicBrainz artist IDs, deduplicates identical values, and rejects conflicting singular tags. It checks the 8 MiB metadata prefix and requires contiguous disc numbers and track numbers starting at 1. The manifest keeps the first valid artist value in `tags` for existing consumers and all valid values in `multi_value_tags`.
 
 ---
 
