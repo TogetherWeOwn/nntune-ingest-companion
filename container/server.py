@@ -26,13 +26,17 @@ PREP_SECONDS = 20 * 60
 UPLOAD_SECONDS = 10 * 60
 UUID = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
 BATCH_ROUTE = rf"/api/batches/(?P<batch>{UUID})"
+SUBJECT = re.compile(r"(?:[a-zA-Z0-9_-]{1,128}|service:[a-zA-Z0-9._-]{1,128})")
 PIPELINE = Path(__file__).with_name("pipeline.py")
 
 
 class ApiError(Exception):
-    def __init__(self, status, reason):
+    def __init__(self, status, code, reason, retry_after=None):
+        super().__init__(reason)
         self.status = status
+        self.code = code
         self.reason = reason
+        self.retry_after = retry_after
 
 
 @dataclass
@@ -70,9 +74,9 @@ class Scratch:
             path = Path(tempfile.mkdtemp(prefix="batch-", dir=self.root))
             self.batch = Batch(key, path)
         if not self.batch or self.batch.key != key:
-            status = 409 if create else 410
-            reason = "Another album is active." if create else "Upload session expired. Upload the album again."
-            raise ApiError(status, reason)
+            if create:
+                raise ApiError(409, "batch_active", "Another album is active. Retry shortly.", 5)
+            raise ApiError(410, "batch_expired", "Upload session expired. Upload the album again.")
         return self.batch
 
     def refresh(self):
@@ -108,49 +112,85 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def json_response(self, status, **payload):
+    def json_response(self, http_status, *, retry_after=None, **payload):
         body = json.dumps(payload).encode()
-        self.send_response(status)
+        self.send_response(http_status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
+    def reject(self, error):
+        upload_pending = self.command == "PUT" and error.status in (409, 410, 503)
+        prepare_pending = self.command == "POST" and error.code in ("request_busy", "batch_expired", "container_unavailable")
+        if upload_pending or prepare_pending:
+            # These errors can arrive before reading the body. Drain it without
+            # holding the scratch lock so closing TCP does not reset a large upload.
+            raw = self.headers.get("Content-Length", "")
+            limit = CHUNK_BYTES if self.command == "PUT" else 1024
+            if re.fullmatch(r"[0-9]{1,8}", raw) and 0 < int(raw) <= limit:
+                length = int(raw)
+                deadline = time.monotonic() + UPLOAD_SECONDS
+                try:
+                    while length and time.monotonic() < deadline:
+                        data = self.rfile.read1(min(length, 1024 * 1024))
+                        if not data:
+                            break
+                        length -= len(data)
+                except (ConnectionError, TimeoutError):
+                    return
+        self.json_response(error.status, code=error.code, reason=error.reason, retry_after=error.retry_after)
+
     def dispatch(self, suffix, handle):
         route = re.fullmatch(BATCH_ROUTE + suffix, self.path)
         subject = self.headers.get("X-Dropbox-Subject", "")
-        if not route or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", subject):
-            self.json_response(404, reason="Unknown API route.")
+        if not route:
+            self.json_response(404, code="unknown_route", reason="Unknown API route.")
+            return
+        if not SUBJECT.fullmatch(subject):
+            self.json_response(403, code="invalid_subject", reason="Invalid drop-box identity.")
             return
         scratch = self.server.scratch
         if not scratch.lock.acquire(timeout=0.5):
-            self.json_response(409, reason="Another request is active. Retry the album.")
+            self.reject(ApiError(409, "request_busy", "Another request is active. Retry shortly.", 1))
             return
+        rejected = None
         try:
             if scratch.stopping.is_set():
-                raise ApiError(503, "The drop box is stopping.")
+                raise ApiError(503, "container_unavailable", "The drop box is stopping. Retry shortly.", 5)
             handle((subject, route["batch"]), route)
         except ApiError as exc:
             if scratch.batch and scratch.batch.key == (subject, route["batch"]):
                 scratch.wipe()
-            self.json_response(exc.status, reason=exc.reason)
+            rejected = exc
         except (ConnectionError, TimeoutError):
             self.close_connection = True
         except Exception:
             logging.exception("Drop-box request failed")
             if not self.started_stream:
-                self.json_response(500, reason="The drop box could not finish the request.")
+                self.json_response(500, code="internal_error", reason="The drop box could not finish the request.")
         finally:
             scratch.lock.release()
+        if rejected:
+            self.reject(rejected)
 
     def do_GET(self):
         # The Container SDK uses a direct GET to check port readiness.
         if self.path == "/":
             self.json_response(200, status="ready")
+        elif self.path == "/api/info":
+            if not SUBJECT.fullmatch(self.headers.get("X-Dropbox-Subject", "")):
+                self.json_response(403, code="invalid_subject", reason="Invalid drop-box identity.")
+            elif self.server.scratch.stopping.is_set():
+                self.json_response(503, code="container_unavailable", reason="The drop box is stopping. Retry shortly.", retry_after=5)
+            else:
+                self.json_response(200, status="ready")
         else:
-            self.json_response(404, reason="Unknown route.")
+            self.json_response(404, code="unknown_route", reason="Unknown route.")
 
     def do_PUT(self):
         self.close_connection = True
@@ -167,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
     def number_header(self, name, minimum, maximum):
         raw = self.headers.get(name, "")
         if not re.fullmatch(r"[0-9]{1,10}", raw) or not minimum <= int(raw) <= maximum:
-            raise ApiError(400, f"Invalid {name} header.")
+            raise ApiError(400, "invalid_header", f"Invalid {name} header.")
         return int(raw)
 
     def upload(self, key, route):
@@ -180,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
         if (index >= MAX_TRACKS or offset >= size or offset % CHUNK_BYTES
                 or length != min(size - offset, CHUNK_BYTES)
                 or not re.fullmatch(r"[a-f0-9]{64}", expected)):
-            raise ApiError(400, "Invalid chunk number, size or SHA-256.")
+            raise ApiError(400, "invalid_chunk", "Invalid chunk number, size or SHA-256.")
         batch = scratch.get(key, create=index == 0 and offset == 0)
         ready = False
         try:
@@ -188,17 +228,17 @@ class Handler(BaseHTTPRequestHandler):
             if track is None:
                 if (index != len(batch.tracks) or offset != 0
                         or any(t.received != t.size for t in batch.tracks.values())):
-                    raise ApiError(409, "Upload each track and chunk in order.")
+                    raise ApiError(409, "upload_order", "Upload each track and chunk in order.")
                 if batch.total + size > BATCH_BYTES:
-                    raise ApiError(413, "Album exceeds the 2 GiB scratch limit.")
+                    raise ApiError(413, "album_too_large", "Album exceeds the 2 GiB scratch limit.")
                 track = batch.tracks[index] = Track(size)
                 batch.total += size
             if size != track.size or offset > track.received:
-                raise ApiError(409, "The chunk does not match the staged track.")
+                raise ApiError(409, "chunk_conflict", "The chunk does not match the staged track.")
 
             duplicate = offset < track.received
             if duplicate and track.chunks.get(offset) != expected:
-                raise ApiError(409, "The retried chunk differs from the staged chunk.")
+                raise ApiError(409, "chunk_conflict", "The retried chunk differs from the staged chunk.")
             path = batch.path / f"{index:03}.flac"
             with path.open("ab") as output:
                 self.read_chunk(length, expected, None if duplicate else output)
@@ -217,16 +257,16 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + UPLOAD_SECONDS
         while length:
             if time.monotonic() >= deadline or self.server.scratch.stopping.is_set():
-                raise ApiError(408, "Upload timed out.")
+                raise ApiError(408, "upload_timeout", "Upload timed out.")
             data = self.rfile.read1(min(length, 1024 * 1024))
             if not data:
-                raise ApiError(400, "Chunk ended before its declared length.")
+                raise ApiError(400, "incomplete_body", "Chunk ended before its declared length.")
             length -= len(data)
             digest.update(data)
             if output:
                 output.write(data)
         if digest.hexdigest() != expected:
-            raise ApiError(422, "Chunk SHA-256 mismatch. Upload the album again.")
+            raise ApiError(422, "checksum_mismatch", "Chunk SHA-256 mismatch. Upload the album again.")
 
     def cancel(self, key, _route):
         self.server.scratch.get(key)
@@ -241,28 +281,31 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 request = json.loads(self.read_prepare(length))
             except (ValueError, RecursionError):
-                raise ApiError(400, "Invalid preparation request.") from None
+                raise ApiError(400, "invalid_prepare", "Invalid preparation request.") from None
             if not isinstance(request, dict):
-                raise ApiError(400, "Invalid preparation request.")
-            count, release = request.get("trackCount"), request.get("releaseId")
+                raise ApiError(400, "invalid_prepare", "Invalid preparation request.")
+            count = request.get("trackCount")
+            release = request.get("mb_release_id", request.get("releaseId"))
             if (type(count) is not int or count != len(batch.tracks)
                     or any(t.size != t.received for t in batch.tracks.values())):
-                raise ApiError(409, "The album upload is incomplete.")
-            if release is not None and (not isinstance(release, str) or not re.fullmatch(UUID, release)):
-                raise ApiError(400, "Enter a MusicBrainz release UUID.")
+                raise ApiError(409, "upload_incomplete", "The album upload is incomplete.")
+            if ("mb_release_id" in request and "releaseId" in request and release != request["releaseId"]
+                    or release is not None and (not isinstance(release, str) or not re.fullmatch(UUID, release))):
+                raise ApiError(400, "invalid_release_id", "Provide one unambiguous MusicBrainz release UUID.")
 
+            as_json = self.headers.get("Accept") == "application/json"
             self.started_stream = True
             self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Type", "application/json" if as_json else "application/x-ndjson")
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                result = self.run_pipeline(batch.path, release)
+                result = self.run_pipeline(batch.path, release, as_json)
             except (ConnectionError, TimeoutError):
                 raise
             except Exception:
                 logging.exception("Album preparation failed")
-                result = {"status": "failed", "reason": "The album preparation process failed."}
+                result = {"status": "failed", "code": "prepare_failed", "reason": "The album preparation process failed."}
         finally:
             # The final frame acknowledges that the audio and the beets DB are gone.
             scratch.wipe()
@@ -273,10 +316,10 @@ class Handler(BaseHTTPRequestHandler):
         data = bytearray()
         while len(data) < length:
             if time.monotonic() >= deadline or self.server.scratch.stopping.is_set():
-                raise ApiError(408, "Preparation request timed out.")
+                raise ApiError(408, "prepare_timeout", "Preparation request timed out.")
             part = self.rfile.read1(length - len(data))
             if not part:
-                raise ApiError(400, "Preparation request ended before its declared length.")
+                raise ApiError(400, "incomplete_body", "Preparation request ended before its declared length.")
             data.extend(part)
         return data
 
@@ -284,8 +327,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(payload).encode() + b"\n")
         self.wfile.flush()
 
-    def run_pipeline(self, path, release):
-        self.frame({"status": "working"})
+    def heartbeat(self, as_json):
+        if as_json:
+            # JSON parsers ignore leading whitespace. Keep both formats active during preparation.
+            self.wfile.write(b"\n")
+            self.wfile.flush()
+        else:
+            self.frame({"status": "working"})
+
+    def run_pipeline(self, path, release, as_json):
+        self.heartbeat(as_json)
         result_path = path / "result.json"
         command = [sys.executable, str(PIPELINE), str(path)]
         if release:
@@ -304,12 +355,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     code = proc.wait(timeout=HEARTBEAT_SECONDS)
                 except subprocess.TimeoutExpired:
-                    self.frame({"status": "working"})
+                    self.heartbeat(as_json)
                     continue
                 if code == 0:
                     return json.loads(result_path.read_text())
-                return {"status": "failed", "reason": "The album preparation process failed."}
-            return {"status": "failed", "reason": "Album preparation was interrupted or exceeded 20 minutes."}
+                return {"status": "failed", "code": "prepare_failed", "reason": "The album preparation process failed."}
+            return {"status": "failed", "code": "prepare_interrupted", "reason": "Album preparation was interrupted or exceeded 20 minutes."}
         finally:
             if proc.returncode is None:
                 try:

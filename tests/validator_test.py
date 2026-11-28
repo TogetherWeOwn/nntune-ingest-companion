@@ -1,17 +1,81 @@
 """Rank 156 tag semantics exercised against synthetic FLAC files."""
 
 import importlib.util
+import hashlib
+import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import wave
+from http.client import HTTPConnection
 from pathlib import Path
 
-validator = Path(__file__).resolve().parents[1] / "kit" / "nntune-validate-flac.py"
+root = Path(__file__).resolve().parents[1]
+validator = root / "kit" / "nntune-validate-flac.py"
 spec = importlib.util.spec_from_file_location("validate_flac", validator)
 flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(flac)
+
+spec = importlib.util.spec_from_file_location("dropbox_server", root / "container" / "server.py")
+dropbox = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dropbox)
+
+
+class DropboxProtocolTests(unittest.TestCase):
+    batch = "/api/batches/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    subject = "service:fixture.access"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.server = dropbox.ThreadingHTTPServer(("127.0.0.1", 0), dropbox.Handler)
+        self.server.scratch = dropbox.Scratch(Path(scratch.name))
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.scratch.wipe)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def request(self, method, path, subject=None, body=None, headers=None):
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request(method, path, body, {"X-Dropbox-Subject": subject or self.subject, **(headers or {})})
+            response = connection.getresponse()
+            return response.status, response.getheader("Retry-After"), json.loads(response.read())
+        finally:
+            connection.close()
+
+    def stage(self, subject=None):
+        return self.request("PUT", self.batch + "/tracks/0", subject, b"abc", {
+            "X-Chunk-Offset": "0", "X-Track-Size": "3", "X-Chunk-SHA256": hashlib.sha256(b"abc").hexdigest(),
+        })
+
+    def test_service_identity_and_batch_ownership(self):
+        for subject in ("service:", "service:bad:name", "service:" + "x" * 129, "browser.with.dot"):
+            status, _, body = self.stage(subject)
+            self.assertEqual((status, body["code"]), (403, "invalid_subject"))
+        self.assertEqual(self.stage(), (200, None, {"received": 3}))
+        self.assertEqual(self.stage(), (200, None, {"received": 3}))
+        status, retry, body = self.stage("fixture")
+        self.assertEqual((status, retry, body["code"]), (409, "5", "batch_active"))
+        status, _, body = self.request("DELETE", self.batch, "fixture")
+        self.assertEqual((status, body["code"]), (410, "batch_expired"))
+        self.assertEqual(self.request("DELETE", self.batch), (200, None, {"status": "cancelled"}))
+        self.assertIsNone(self.server.scratch.batch)
+
+    def test_retry_hints_and_terminal_conflicts(self):
+        self.stage()
+        with self.server.scratch.lock:
+            status, retry, body = self.request("DELETE", self.batch)
+        self.assertEqual((status, retry, body["code"]), (409, "1", "request_busy"))
+        status, retry, body = self.request("POST", self.batch + "/prepare", body=b'{"trackCount":2}')
+        self.assertEqual((status, retry, body["code"]), (409, None, "upload_incomplete"))
+        self.assertIsNone(self.server.scratch.batch)
+        self.server.scratch.stopping.set()
+        for result in (self.stage(), self.request("GET", "/api/info")):
+            status, retry, body = result
+            self.assertEqual((status, retry, body["code"]), (503, "5", "container_unavailable"))
 
 
 class ValidatorTests(unittest.TestCase):

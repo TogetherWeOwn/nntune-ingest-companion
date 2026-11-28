@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { chromium } from "playwright";
 import { unstable_startWorker } from "wrangler";
-import { accessFixture, audience, issuer } from "./access-fixture.js";
+import { accessFixture, audience, issuer, serviceClientId } from "./access-fixture.js";
 
 const chunkBytes = 32 * 1024 * 1024;
 const containerCommand = (...args) => execFileSync("docker", args, { encoding: "utf8" }).trim();
@@ -110,14 +110,14 @@ async function dropNestedFolder(page, file) {
   });
 }
 
-test("Local Workers, browser and Docker prepare a chunked album, retry a candidate and wipe scratch", { timeout: 180_000 }, async () => {
+test("Browser and service-token clients can prepare, review, retry and wipe a chunked album", { timeout: 240_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "nntune-dropbox-test-"));
   let worker;
   let browser;
   let dockerId;
   const image = "nntune-dropbox-fixture:" + randomUUID();
   try {
-    const { keys, sign } = await accessFixture();
+    const { keys, sign, signService } = await accessFixture();
     await fixtureFiles(root);
     await promisify(execFile)("docker", ["build", "-q", "-t", image, root], { timeout: 90_000 });
     dockerId = containerCommand("create", "-p", "127.0.0.1::8080", "-e", "ACOUSTID_API_KEY=fixture-app", image);
@@ -129,6 +129,7 @@ test("Local Workers, browser and Docker prepare a chunked album, retry a candida
     const token = await sign();
     browser = await chromium.launch();
     const page = await browser.newPage({ extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": token } });
+    await page.context().addCookies([{ name: "CF_Authorization", value: "fixture", url: origin }]);
     await page.goto(origin);
     await page.getByRole("heading", { name: "NNTune Drop Box" }).waitFor();
 
@@ -179,12 +180,76 @@ test("Local Workers, browser and Docker prepare a chunked album, retry a candida
     assert.match(logs, /Synthetic fpcalc fingerprint/);
     assert.match(logs, /Prepared FLAC retained artist frames, MBIDs and cover art/);
 
+    const assertion = await signService();
+    const scriptHeaders = {
+      "Cf-Access-Jwt-Assertion": assertion, "CF-Access-Client-Id": serviceClientId,
+      "CF-Access-Client-Secret": "test-fixture-secret",
+    };
+    const script = (path, method = "GET", body, headers = {}) => fetch(origin + path, {
+      method, body, headers: { ...scriptHeaders, ...headers },
+    });
+    const statusInfo = await script("/api/info");
+    assert.equal(statusInfo.status, 200);
+    assert.equal((await statusInfo.json()).container, undefined);
+    assert.equal((await (await script("/api/info?wake=1")).json()).container, "ready");
+
+    const put = (batch, offset) => {
+      const body = bytes.subarray(offset, offset + chunkBytes);
+      return script(`${batch}/tracks/0`, "PUT", body, {
+        "X-Chunk-Offset": String(offset), "X-Track-Size": String(size),
+        "X-Chunk-SHA256": createHash("sha256").update(body).digest("hex"),
+      });
+    };
+    const scriptBatch = () => "/api/batches/" + randomUUID();
+    const cancelled = scriptBatch();
+    const denied = await script(`${cancelled}/tracks/0`, "PUT", Buffer.from("abc"), {
+      Cookie: "CF_Authorization=fixture", "X-Chunk-Offset": "0", "X-Track-Size": "3",
+      "X-Chunk-SHA256": createHash("sha256").update("abc").digest("hex"),
+    });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).code, "origin_required");
+    assert.deepEqual(await (await put(cancelled, 0)).json(), { received: chunkBytes });
+    const busy = await put(scriptBatch(), 0);
+    assert.equal(busy.status, 409);
+    assert.equal(busy.headers.get("Retry-After"), "5");
+    assert.equal((await busy.json()).code, "batch_active");
+    assert.deepEqual(await (await script(cancelled, "DELETE")).json(), { status: "cancelled" });
+    assert.equal(scratch(), "");
+
+    async function scriptPrepare(release) {
+      const batch = scriptBatch();
+      for (const offset of [0, chunkBytes]) {
+        assert.deepEqual(await (await put(batch, offset)).json(), { received: Math.min(offset + chunkBytes, size) });
+      }
+      const prepare = await script(`${batch}/prepare${release ? "?format=json" : ""}`, "POST",
+        JSON.stringify({ trackCount: 1, mb_release_id: release }), release ? {} : { Accept: "application/json" });
+      assert.equal(prepare.status, 200);
+      assert.equal(prepare.headers.get("Content-Type"), "application/json");
+      const result = await prepare.json();
+      assert.equal(scratch(), "", "JSON result follows scratch wipe");
+      return result;
+    }
+    const review = await scriptPrepare();
+    assert.equal(review.status, "needs-review");
+    assert.match(review.reason, /similar match scores/);
+    assert.equal(review.candidates.length, 2);
+    for (const candidate of review.candidates) {
+      assert.deepEqual(Object.keys(candidate).sort(), ["artist", "edition", "id", "title", "tracks"]);
+    }
+    const chosen = review.candidates[1].id;
+    const prepared = await scriptPrepare(chosen);
+    assert.equal(prepared.status, "prepared");
+    assert.equal(prepared.release.id, chosen);
+    assert.equal(prepared.trackCount, 1);
+    assert.equal(prepared.coverEmbedded, true);
+
     const wrong = await page.request.put(origin + "/api/batches/" + randomUUID() + "/tracks/0", {
       data: Buffer.from("bad"), headers: {
         Origin: origin, "X-Chunk-Offset": "0", "X-Track-Size": "3", "X-Chunk-SHA256": "0".repeat(64),
       },
     });
     assert.equal(wrong.status(), 422);
+    assert.equal((await wrong.json()).code, "checksum_mismatch");
     assert.equal(scratch(), "", "a bad checksum wipes the partial album");
     await page.locator("#files").setInputFiles({ name: "broken.flac", mimeType: "audio/flac", buffer: Buffer.from("fLaCbroken") });
     await status.getByText(/failed flac -t integrity verification/).waitFor();
