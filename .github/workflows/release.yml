@@ -1,0 +1,117 @@
+name: Release drop box
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment environment
+        required: true
+        type: choice
+        options: [staging, production]
+      staging_run:
+        description: Successful staging run ID (required for production)
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: dropbox-release
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'staging' || inputs.target == 'production')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.target }}
+    env:
+      TARGET: ${{ inputs.target }}
+      CLOUDFLARE_ACCOUNT_ID: 209cf7dd678adfb683947dd7874d05af
+      WRANGLER_LOG: error
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Check environment configuration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCESS_ISSUER: ${{ secrets.ACCESS_ISSUER }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CF_ACCESS_CLIENT_ID" || -z "$CF_ACCESS_CLIENT_SECRET" ]]; then
+            echo 'Configure CLOUDFLARE_API_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET in the deployment environment.'
+            exit 1
+          fi
+          [[ "$ACCESS_ISSUER" =~ ^https://[a-z0-9-]+\.cloudflareaccess\.com$ && "$ACCESS_AUD" =~ ^[a-f0-9]{64}$ ]] || {
+            echo 'Configure the Access application ACCESS_ISSUER and ACCESS_AUD in the deployment environment.'
+            exit 1
+          }
+          test "$(sed -n 's/^account_id = "\([^"]*\)"$/\1/p' wrangler.toml)" = "$CLOUDFLARE_ACCOUNT_ID"
+      - name: Build and push candidate
+        if: inputs.target == 'staging'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          tag="nntune-dropbox:$GITHUB_SHA"
+          docker build --platform linux/amd64 -t "$tag" .
+          DOCKER_CONFIG=$(mktemp -d /dev/shm/dropbox-docker.XXXXXX)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          npx --no-install wrangler containers push "$tag" --env staging
+          registry_image="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/$tag"
+          docker image inspect "$registry_image" --format '{{index .RepoDigests 0}}' > "$RUNNER_TEMP/dropbox-image"
+      - name: Read the tested staging image
+        if: inputs.target == 'production'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_RUN: ${{ inputs.staging_run }}
+        run: |
+          [[ "$STAGING_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .path == ".github/workflows/release.yml" and .head_sha == $sha and
+              .head_branch == "main" and .event == "workflow_dispatch" and .conclusion == "success"
+            ' > /dev/null
+          gh run download "$STAGING_RUN" --name dropbox-staging-image --dir "$RUNNER_TEMP"
+      - name: Deploy the pinned image
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCESS_ISSUER: ${{ secrets.ACCESS_ISSUER }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+          ACOUSTID_API_KEY: ${{ secrets.ACOUSTID_API_KEY }}
+        run: |
+          image=$(<"$RUNNER_TEMP/dropbox-image")
+          [[ "$image" =~ ^registry\.cloudflare\.com/${CLOUDFLARE_ACCOUNT_ID}/nntune-dropbox@sha256:[a-f0-9]{64}$ ]]
+          sed -i "s|^image = \"./Dockerfile\"$|image = \"$image\"|" wrangler.toml
+          jq -n '{ACCESS_ISSUER: env.ACCESS_ISSUER, ACCESS_AUD: env.ACCESS_AUD}
+            + (if env.ACOUSTID_API_KEY == "" then {} else {ACOUSTID_API_KEY: env.ACOUSTID_API_KEY} end)' |
+            npx --no-install wrangler deploy --env "$TARGET" --tag "$GITHUB_SHA" --secrets-file /dev/stdin
+      - name: Check the Access gate and passive API
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          export DROPBOX_URL=https://drop.nntune.com
+          if [[ "$TARGET" == staging ]]; then export DROPBOX_URL=https://drop-staging.nntune.com; fi
+          for path in / /app.js /api/info; do
+            http=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$DROPBOX_URL$path")
+            [[ "$http" == 302 || "$http" == 401 || "$http" == 403 ]]
+          done
+          python3 scripts/dropbox-client.py --json info |
+            jq -e '.status == "ok" and .mode == "prep-only" and (has("container") | not)'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.target == 'staging'
+        with:
+          name: dropbox-staging-image
+          path: ${{ runner.temp }}/dropbox-image
+          if-no-files-found: error
