@@ -55,7 +55,8 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(request.get_header("Cf-access-client-id"), "fixture.access")
             self.assertEqual(request.get_header("Cf-access-client-secret"), "fixture-secret")
             self.assertEqual(request.get_header("Accept"), "application/json")
-            self.assertFalse(request.has_header("Origin"))
+            self.assertEqual(request.get_header("Origin"), ORIGIN)
+            self.assertEqual(request.get_header("User-agent"), "nntune-dropbox-client/1.0")
             if method == "POST":
                 self.assertTrue(request.selector.endswith("/prepare"))
                 self.assertEqual(json.loads(request.data), {"trackCount": 2, "mb_release_id": RELEASE_ID})
@@ -162,7 +163,19 @@ class ClientTests(unittest.TestCase):
             factory.assert_called_once_with(ORIGIN, "fixture.access", "fixture-secret", 8)
             request = self.client.opener.open.call_args.args[0]
             self.assertEqual((request.get_method(), request.selector), (method, path))
+            self.assertEqual(request.get_header("User-agent"), "nntune-dropbox-client/1.0")
+            self.assertEqual(request.get_header("Origin"), ORIGIN)
             self.assertEqual(json.loads(stdout.getvalue()), payload)
+
+    def test_origin_matches_the_workers_url_origin(self):
+        for url, origin in [
+            ("https://DROP.example:443/", ORIGIN),
+            ("https://DROP.example:0444/", "https://drop.example:444"),
+            ("https://[::1]:444/", "https://[::1]:444"),
+        ]:
+            with self.subTest(url=url):
+                client = cli.Client(url, "fixture.access", "fixture-secret", 0)
+                self.assertEqual(client.headers["Origin"], origin)
 
 
 if __name__ == "__main__":

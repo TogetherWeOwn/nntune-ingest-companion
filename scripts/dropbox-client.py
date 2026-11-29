@@ -49,7 +49,20 @@ class Client:
         if any(not re.fullmatch(r"[!-~]+", value) for value in (client_id, secret)):
             raise ClientError("missing_credentials", "Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.")
         self.url = url.rstrip("/")
-        self.headers = {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": secret, "Accept": "application/json"}
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        origin = f"https://{host}"
+        if port not in (None, 443):
+            origin += f":{port}"
+        self.headers = {
+            "CF-Access-Client-Id": client_id,
+            "CF-Access-Client-Secret": secret,
+            "Accept": "application/json",
+            "User-Agent": "nntune-dropbox-client/1.0",
+            # Access service tokens can reach the Worker with a subject that requires Origin.
+            "Origin": origin,
+        }
         self.opener = build_opener(NoRedirect())
         self.retries = retries
 
