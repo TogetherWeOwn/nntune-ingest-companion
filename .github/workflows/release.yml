@@ -68,8 +68,10 @@ jobs:
           export DOCKER_CONFIG
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           npx --no-install wrangler containers push "$tag" --env staging
-          registry_image="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/$tag"
-          docker image inspect "$registry_image" --format '{{index .RepoDigests 0}}' > "$RUNNER_TEMP/dropbox-image"
+          repository="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/nntune-dropbox"
+          digest=$(docker buildx imagetools inspect "$repository:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s@%s\n' "$repository" "$digest" > "$RUNNER_TEMP/dropbox-image"
       - name: Read the tested staging image
         if: inputs.target == 'production'
         env:
