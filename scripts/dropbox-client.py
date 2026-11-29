@@ -49,7 +49,12 @@ class Client:
         if any(not re.fullmatch(r"[!-~]+", value) for value in (client_id, secret)):
             raise ClientError("missing_credentials", "Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.")
         self.url = url.rstrip("/")
-        self.headers = {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": secret, "Accept": "application/json"}
+        self.headers = {
+            "CF-Access-Client-Id": client_id,
+            "CF-Access-Client-Secret": secret,
+            "Accept": "application/json",
+            "User-Agent": "nntune-dropbox-client/1.0",
+        }
         self.opener = build_opener(NoRedirect())
         self.retries = retries
 

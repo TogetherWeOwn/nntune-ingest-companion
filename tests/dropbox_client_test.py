@@ -162,6 +162,7 @@ class ClientTests(unittest.TestCase):
             factory.assert_called_once_with(ORIGIN, "fixture.access", "fixture-secret", 8)
             request = self.client.opener.open.call_args.args[0]
             self.assertEqual((request.get_method(), request.selector), (method, path))
+            self.assertEqual(request.get_header("User-agent"), "nntune-dropbox-client/1.0")
             self.assertEqual(json.loads(stdout.getvalue()), payload)
 
 
