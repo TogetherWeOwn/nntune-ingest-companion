@@ -154,7 +154,12 @@ test("Browser and service-token clients can prepare, review, retry and wipe a ch
       if (request.method() === "PUT") chunkRequests.push(request);
     });
     const status = page.getByRole("status");
+    const prepareAlbum = page.getByRole("button", { name: "Prepare album" });
     await dropNestedFolder(page, file);
+    await status.getByText(/1 track selected/).waitFor();
+    assert.equal(chunkRequests.length, 0, "selecting files does not start an upload");
+    await prepareAlbum.focus();
+    await page.keyboard.press("Enter");
     await status.getByText("This album needs review.").waitFor({ timeout: 60_000 })
       .catch(async (error) => { throw new Error(await status.textContent(), { cause: error }); });
     assert.match(await page.locator("#review-reason").textContent(), /similar match scores/);
@@ -164,7 +169,9 @@ test("Browser and service-token clients can prepare, review, retry and wipe a ch
     assert.equal(scratch(), "", "review result follows scratch wipe");
 
     await page.getByRole("button", { name: /Use Synthetic Signals/ }).nth(1).click();
-    await status.getByText(/Prepared 1 track.*Cover art embedded.*Prep-only mode/).waitFor({ timeout: 45_000 });
+    await status.getByText("Prepared 1 track.").waitFor({ timeout: 45_000 });
+    await page.getByRole("heading", { name: "Synthetic Signals" }).waitFor();
+    await page.getByText(/Cover art embedded/).waitFor();
     assert.equal(scratch(), "", "successful retry wipes staged FLAC and beets.db");
     const bytes = await readFile(file);
     assert.equal(chunkRequests.length, 4);
@@ -252,6 +259,7 @@ test("Browser and service-token clients can prepare, review, retry and wipe a ch
     assert.equal((await wrong.json()).code, "checksum_mismatch");
     assert.equal(scratch(), "", "a bad checksum wipes the partial album");
     await page.locator("#files").setInputFiles({ name: "broken.flac", mimeType: "audio/flac", buffer: Buffer.from("fLaCbroken") });
+    await prepareAlbum.click();
     await status.getByText(/failed flac -t integrity verification/).waitFor();
     assert.equal(scratch(), "", "failed integrity check wipes scratch");
   } finally {

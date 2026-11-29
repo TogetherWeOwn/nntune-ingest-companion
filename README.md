@@ -1,6 +1,6 @@
 # NNTune Ingest Companion
 
-The drop box prepares one FLAC album at a time. Open the Access-gated page, then drop an album folder with any disc subfolders or select the FLAC files. Each track has a progress bar. If beets finds an ambiguous match, the page explains why and shows candidate MusicBrainz releases. Pick a release or enter its ID within five minutes. Keep the tab open so the browser can resend the original files after the first attempt's scratch space has been wiped.
+The drop box prepares one FLAC album at a time. Open the Access-gated page, then drop an album folder with any disc subfolders or select the FLAC files. Select **Prepare album** to upload the selection and see each track’s progress. If beets finds an ambiguous match, the page explains why and shows candidate MusicBrainz releases. Pick a release or enter its ID within five minutes. Keep the tab open so the browser can resend the original files after the first attempt's scratch space has been wiped.
 
 ## Phase A
 
@@ -8,7 +8,7 @@ The drop box prepares one FLAC album at a time. Open the Access-gated page, then
 - Tracks upload in order using SHA-256-verified chunks of at most 32 MiB. The `basic` container accepts up to 256 tracks, 1 GiB per track and 2 GiB per album, leaving scratch space for metadata rewrites.
 - The container runs `flac -t`, uses the beets autotagger with MusicBrainz and optional fpcalc/AcoustID, embeds a verified Cover Art Archive thumbnail up to 1000 pixels on either axis, and validates the final tags and album numbering. It retains distinct artist credits and artist MBIDs as separate Vorbis frames. The complete metadata prefix must fit within 8 MiB.
 - Preparation runs inside a streaming request with heartbeats. The container wipes its temporary album directory and beets DB before returning a result, including `needs-review`. Failed uploads, cancellation, expiry, and process restart also clear scratch. Cloudflare stops the container after five idle minutes.
-- `prep-only` displays the validated release and track count. Phase B will add Scheme-2 AEAD and ciphertext upload through `POST /v1/ingest/sessions` after Rank 158. The companion has no NNTune DB, KV or KEK bindings.
+- `prep-only` displays the validated release and track count. Publishing to the NNTune library depends on the live Rank 158 ingest API for Scheme-2 AEAD and ciphertext upload. The companion has no NNTune DB, KV or KEK bindings.
 
 ## Phase A.5
 
@@ -18,7 +18,11 @@ Scripts can upload, prepare, review, retry, and cancel albums with an Access Ser
 
 The Operator confirmed Containers entitlement at a $0 added base fee on the primary Workers Paid account. Both environments inherit that account from `wrangler.toml`. The config targets `drop-staging.nntune.com` and `drop.nntune.com` with workers.dev and preview URLs disabled.
 
-A live rollout requires a protected release workflow and an owner-only Cloudflare Access application for each hostname. Provide each environment's `ACCESS_ISSUER` (the HTTPS team origin) and `ACCESS_AUD` (the application audience). Set the optional `ACOUSTID_API_KEY` as a Worker secret to enable fingerprint lookup.
+Set up an Access application for each hostname with an owner Allow policy and a Service Auth policy for that environment’s smoke-test token. Use the `staging` and `production` GitHub environments restricted to `main`. Each needs environment secrets for `CLOUDFLARE_API_TOKEN` (primary account only, Workers and Containers deploy and custom domain route permissions), `ACCESS_ISSUER` (HTTPS Access team origin), `ACCESS_AUD` (application audience), `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`. The optional `ACOUSTID_API_KEY` enables fingerprint lookup.
+
+Dispatch **Release drop box** from `main` for staging. The run checks anonymous access and the authenticated passive API, then records the container image digest. Verify an album through the owner browser and the service-token CLI. Use the Cloudflare Containers instance list to observe the instance running after upload and stopped after five idle minutes. Reopen the page and check `/api/info` while idle, then confirm they leave the instance stopped.
+
+After release review, dispatch production from the same commit on `main` with the successful staging run ID. The workflow deploys the exact staged digest. Repeat the staging checks on production and monitor for 30 minutes. For a first release rollback, remove the production Worker custom domain route and stop the container. Keep the Access policy in place.
 
 ## Local verification
 

@@ -8,6 +8,8 @@ const files = byId("files");
 const status = byId("status");
 const tracks = byId("tracks");
 const review = byId("review");
+const prepared = byId("prepared");
+const start = byId("start");
 const cancel = byId("cancel");
 const releaseInput = byId("release-id");
 let selection = [];
@@ -40,29 +42,34 @@ const fileList = (items) => Array.from(items, (file) => ({ file, path: file.webk
 async function select(read) {
   if (controller) return;
   controller = new AbortController();
+  clearTimeout(reviewTimer);
+  review.hidden = prepared.hidden = start.hidden = tracks.hidden = true;
+  tracks.replaceChildren();
+  status.textContent = "Reading album files…";
   try {
     const entries = await read();
-    controller = undefined;
     selection = entries.filter(({ path }) => /\.flac$/i.test(path)
       && !path.split("/").some((part) => part === "__MACOSX" || part.startsWith("._")))
       .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    clearTimeout(reviewTimer);
-    review.hidden = true;
     if (!selection.length) throw new Error("Choose a folder or files containing FLAC tracks.");
+    const size = selection.reduce((sum, { file }) => sum + file.size, 0);
     if (selection.length > 256 || selection.some(({ file }) => !file.size || file.size > TRACK_BYTES)
-        || selection.reduce((sum, { file }) => sum + file.size, 0) > 2 * TRACK_BYTES) {
+        || size > 2 * TRACK_BYTES) {
       throw new Error("An album can contain up to 256 tracks and 2 GiB. Each FLAC must be between 1 byte and 1 GiB.");
     }
-    await uploadAlbum();
+    status.textContent = `${trackCount(selection.length)} selected · ${(size / 1024 ** 2).toFixed(1)} MiB`;
+    start.hidden = false;
   } catch (error) {
     selection = [];
-    controller = undefined;
     status.textContent = error.message;
   } finally {
+    controller = undefined;
     folder.value = "";
     files.value = "";
   }
 }
+
+const trackCount = (count) => `${count} ${count === 1 ? "track" : "tracks"}`;
 
 drop.addEventListener("dragover", (event) => {
   event.preventDefault();
@@ -142,7 +149,7 @@ function sendChunk(url, chunk, { offset, size, hash, signal, bar }) {
 async function preparation(url, releaseId, signal) {
   const response = await fetch(url + "/prepare", {
     method: "POST", headers: { "Content-Type": "application/json" }, signal,
-    body: JSON.stringify({ trackCount: selection.length, releaseId }),
+    body: JSON.stringify({ trackCount: selection.length, mb_release_id: releaseId }),
   });
   if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
     const result = await response.json().catch(() => null);
@@ -175,13 +182,14 @@ function showReview(result) {
     button.textContent = `Use ${candidate.title} — ${candidate.artist}`;
     button.addEventListener("click", () => void uploadAlbum(candidate.id));
     const detail = document.createElement("div");
-    detail.textContent = [candidate.edition, `${candidate.tracks} tracks`, candidate.id].filter(Boolean).join(" · ");
+    detail.textContent = [candidate.edition, trackCount(candidate.tracks), candidate.id].filter(Boolean).join(" · ");
     row.append(button, detail);
     candidates.append(row);
   }
   releaseInput.value = "";
   review.hidden = false;
   reviewTimer = setTimeout(() => {
+    if (review.contains(document.activeElement)) folder.focus();
     review.hidden = true;
     selection = [];
     status.textContent = "The review window expired. Choose the album again to retry.";
@@ -191,7 +199,8 @@ function showReview(result) {
 async function uploadAlbum(releaseId) {
   if (controller || !selection.length) return;
   clearTimeout(reviewTimer);
-  review.hidden = true;
+  if (document.activeElement === start || review.contains(document.activeElement)) status.focus();
+  review.hidden = start.hidden = true;
   tracks.replaceChildren();
   controller = new AbortController();
   const { signal } = controller;
@@ -203,6 +212,7 @@ async function uploadAlbum(releaseId) {
   try {
     status.textContent = releaseId ? "Sending the album again for the selected release…" : "Uploading FLAC tracks…";
     const bars = selection.map(renderTrack);
+    tracks.hidden = false;
     for (const [index, entry] of selection.entries()) {
       await uploadTrack(`${url}/tracks/${index}`, entry, bars[index], signal);
     }
@@ -214,7 +224,11 @@ async function uploadAlbum(releaseId) {
       showReview(result);
     } else if (result.status === "prepared") {
       const cover = result.coverEmbedded ? "Cover art embedded." : "No eligible cover art found.";
-      status.textContent = `Prepared ${result.trackCount} track(s) for ${result.release.title}. ${cover} Prep-only mode.`;
+      byId("prepared-title").textContent = result.release.title;
+      byId("prepared-details").textContent = [result.release.artist, result.release.edition, trackCount(result.trackCount), cover]
+        .filter(Boolean).join(" · ");
+      prepared.hidden = false;
+      status.textContent = `Prepared ${trackCount(result.trackCount)}.`;
     } else {
       throw new Error(result.reason);
     }
@@ -226,11 +240,14 @@ async function uploadAlbum(releaseId) {
     }
     if (!needsReview) selection = [];
     controller = undefined;
+    if (document.activeElement === cancel) status.focus();
     cancel.hidden = true;
     folder.disabled = files.disabled = false;
+    if (needsReview && document.activeElement === status) byId("review-title").focus();
   }
 }
 
+start.addEventListener("click", () => void uploadAlbum());
 cancel.addEventListener("click", () => controller?.abort());
 byId("override").addEventListener("submit", (event) => {
   event.preventDefault();

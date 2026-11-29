@@ -1,7 +1,13 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
   font-family: system-ui, sans-serif;
-  line-height: 1.55;
+  line-height: 1.5;
+  color: #f2f4ed;
+  background: #131816;
+  --muted: #bbc6bc;
+  --panel: #1d2521;
+  --border: #64746b;
+  --accent: #bef5a9;
 }
 
 body {
@@ -11,65 +17,167 @@ body {
 main {
   max-inline-size: 42rem;
   margin-inline: auto;
-  padding: clamp(1rem, 5vw, 3rem);
+  padding: clamp(1.25rem, 6vw, 4rem);
+}
+
+header {
+  margin-block-end: 2rem;
+}
+
+h1, h2, p {
+  margin: 0;
 }
 
 h1, h2 {
-  line-height: 1.2;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
 }
 
-#drop, #review {
-  border: 1px solid GrayText;
-  border-radius: .75rem;
-  padding: 1rem;
+h1 {
+  font-size: clamp(2rem, 7vw, 3.5rem);
+  letter-spacing: -.045em;
+}
+
+h2 {
+  font-size: 1.25rem;
+}
+
+p {
+  margin-block-start: .625rem;
+  color: var(--muted);
+}
+
+section, #tracks {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  padding: clamp(1rem, 4vw, 1.75rem);
 }
 
 #drop {
   border-style: dashed;
+  padding-block: clamp(1.75rem, 6vw, 3.25rem);
+  text-align: center;
 }
 
 #drop[data-dragging] {
-  outline: 2px solid LinkText;
+  border-color: var(--accent);
+  background: #29392d;
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
 
-.pickers, form {
-  display: grid;
-  gap: .5rem;
-  justify-items: start;
-}
-
-.pickers {
+.pickers, .activity {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: .75rem;
 }
 
-.pickers label {
-  font-weight: 600;
+.pickers {
+  justify-content: center;
+  margin-block-start: 1.25rem;
 }
 
-button, input {
+.activity {
+  margin-block: 1rem;
+  justify-content: space-between;
+}
+
+#status {
+  margin: 0;
+}
+
+.pickers input {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+button, input, .pickers label {
   font: inherit;
-  max-inline-size: 100%;
-}
-
-#release-id {
   box-sizing: border-box;
-  inline-size: 27rem;
+  max-inline-size: 100%;
+  min-block-size: 2.75rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  padding: .5rem .875rem;
 }
 
-ul {
-  padding-inline-start: 1.5rem;
+.pickers input {
+  min-block-size: 0;
+  padding: 0;
+  border: 0;
+}
+
+button, .pickers label {
+  background: var(--panel);
+  color: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.primary, label[for="folder"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #182218;
+}
+
+button:hover, .pickers input:enabled + label:hover {
+  text-decoration: underline;
+}
+
+:focus-visible, .pickers input:focus-visible + label {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.pickers input:disabled + label {
+  opacity: .6;
+  cursor: default;
+}
+
+#tracks, #candidates {
+  list-style: none;
+}
+
+#tracks {
+  margin-block: 0 1rem;
+}
+
+li + li {
+  margin-block-start: .875rem;
 }
 
 li {
-  margin-block: .5rem;
   overflow-wrap: anywhere;
 }
 
 progress {
   display: block;
   inline-size: 100%;
-  accent-color: #26756c;
+  accent-color: var(--accent);
+}
+
+#candidates {
+  padding: 0;
+}
+
+#candidates li div {
+  margin-block-start: .25rem;
+  color: var(--muted);
+}
+
+form {
+  display: grid;
+  justify-items: start;
+  gap: .5rem;
+  margin-block-start: 1.25rem;
+}
+
+#release-id {
+  inline-size: 26rem;
 }
