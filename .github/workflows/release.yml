@@ -43,9 +43,10 @@ jobs:
       # Promoting an earlier staging run therefore rolls back to its exact image and Worker.
       # Only attempt 1 of a staging run counts (re-runs are refused), so a later attempt
       # cannot change a release's evidence or artifact. That attempt must have built the
-      # image and passed the rollout wait and container smoke. LEGACY_RUN predates the smoke;
-      # it is the image production ran before (9edb90a, promoted by run 46750183547) and is
-      # admitted only as a rollback target.
+      # image and passed the rollout wait and container smoke; its single image record is
+      # bound by artifact ID. LEGACY_RUN predates the smoke and the re-run refusal, so it is
+      # admitted only as a rollback target with its commit and digest pinned here: the image
+      # production ran before (9edb90a, promoted by run 46750183547, artifact 15540902836).
       - name: Resolve the release commit
         id: release
         env:
@@ -53,6 +54,8 @@ jobs:
           STAGING_RUN: ${{ inputs.staging_run }}
           OFFLINE_ROLLBACK_OK: ${{ inputs.offline_rollback_ok }}
           LEGACY_RUN: '46748647450'
+          LEGACY_SHA: 9edb90a85cb75c513933202b92efaa4afd77297f
+          LEGACY_IMAGE: registry.cloudflare.com/209cf7dd678adfb683947dd7874d05af/nntune-dropbox@sha256:fdf506e4b2ac5dc6691791dc9352f47ff7977e7f7ee3efe568c82fdda76f8750
         run: |
           if [[ "$TARGET" == staging ]]; then
             if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
@@ -71,17 +74,27 @@ jobs:
           gh api "$repo/compare/$sha...$GITHUB_SHA" |
             jq -e '.status == "identical" or .status == "ahead"' > /dev/null
           required='["Build and push candidate", "Wait for the container rollout", "Prepare a synthetic album in the container"]'
-          if [[ "$STAGING_RUN" == "$LEGACY_RUN" ]]; then required='["Build and push candidate"]'; fi
-          gh api "$repo/actions/runs/$STAGING_RUN/attempts/1/jobs" | jq -e --argjson required "$required" '
-            .total_count == 1 and ([.jobs[0].steps[] | select(.conclusion == "success") | .name] as $passed |
-              all($required[]; . as $step | $passed | index($step)))' > /dev/null
+          if [[ "$STAGING_RUN" == "$LEGACY_RUN" ]]; then
+            [[ "$sha" == "$LEGACY_SHA" ]]
+            echo "$LEGACY_IMAGE" > "$RUNNER_TEMP/dropbox-image"
+          else
+            gh api "$repo/actions/runs/$STAGING_RUN/attempts/1/jobs" | jq -e --argjson required "$required" '
+              .total_count == 1 and ([.jobs[0].steps[] | select(.conclusion == "success") | .name] as $passed |
+                all($required[]; . as $step | $passed | index($step)))' > /dev/null
+            artifact=$(gh api "$repo/actions/runs/$STAGING_RUN/artifacts" | jq -er '
+              [.artifacts[] | select(.name == "dropbox-staging-image")] |
+              if length == 1 and (.[0].expired | not) then .[0].id else error("no single image record") end')
+            gh api "$repo/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/image.zip"
+            unzip -p "$RUNNER_TEMP/image.zip" dropbox-image > "$RUNNER_TEMP/dropbox-image"
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
           # The rollback target is the staging run behind the last successful production release.
           previous=$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100" |
             jq -r '[.workflow_runs[] | .display_title | capture("^Release drop box production from run (?<run>[0-9]+)$").run] | first // empty')
           previous=${previous:-$LEGACY_RUN}
-          expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
+          expires=never
+          [[ "$previous" == "$LEGACY_RUN" ]] || expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
             jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not)) | .expires_at] | first // empty')
           if [[ -n "$expires" ]]; then
             echo "Rollback: dispatch production with staging_run=$previous (image record expires $expires)." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -132,12 +145,6 @@ jobs:
           digest=$(docker buildx imagetools inspect "$repository:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf '%s@%s\n' "$repository" "$digest" > "$RUNNER_TEMP/dropbox-image"
-      - name: Read the tested staging image
-        if: inputs.target == 'production'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STAGING_RUN: ${{ inputs.staging_run }}
-        run: gh run download "$STAGING_RUN" -R "$GITHUB_REPOSITORY" --name dropbox-staging-image --dir "$RUNNER_TEMP"
       - name: Deploy the pinned image
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
