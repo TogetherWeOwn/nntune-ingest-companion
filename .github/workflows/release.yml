@@ -34,11 +34,15 @@ jobs:
     steps:
       # Production deploys the commit the staging run tested, which must be on main.
       # Promoting an earlier staging run therefore rolls back to its exact image and Worker.
+      # The staging run must have built the image and passed the container smoke on it.
+      # LEGACY_RUN predates the container smoke; it is the last image production ran
+      # (9edb90a, promoted by run 46750183547) and is admitted only as a rollback target.
       - name: Resolve the release commit
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           STAGING_RUN: ${{ inputs.staging_run }}
+          LEGACY_RUN: '46748647450'
         run: |
           if [[ "$TARGET" == staging ]]; then
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
@@ -51,6 +55,11 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" |
             jq -e '.status == "identical" or .status == "ahead"' > /dev/null
+          required='["Build and push candidate", "Wait for the container rollout", "Prepare a synthetic album in the container"]'
+          if [[ "$STAGING_RUN" == "$LEGACY_RUN" ]]; then required='["Build and push candidate"]'; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/jobs" | jq -e --argjson required "$required" '
+            .total_count == 1 and ([.jobs[0].steps[] | select(.conclusion == "success") | .name] as $passed |
+              all($required[]; . as $step | $passed | index($step)))' > /dev/null
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -126,6 +135,28 @@ jobs:
           done
           python3 scripts/dropbox-client.py --json info |
             jq -e '.status == "ok" and .mode == "prep-only" and (has("container") | not)'
+      # Deploy success only means the container rollout started. Wait until the application
+      # runs the deployed digest with no active rollout, so the smoke reaches the new image.
+      - name: Wait for the container rollout
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          image=$(<"$RUNNER_TEMP/dropbox-image")
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/containers/applications"
+          get() { curl -fsS --max-time 15 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api$1"; }
+          app=$(get "" | jq -er --arg name "nntune-dropbox-$TARGET-dropboxcontainer-$TARGET" \
+            '[.result[] | select(.name == $name) | .id] | if length == 1 then .[0] else error("app not found") end')
+          for _ in $(seq 60); do
+            if get "/$app" | jq -e --arg image "$image" '.result |
+              .configuration.image == $image and .active_rollout_id == null and .health.instances.failed == 0' > /dev/null; then
+              echo "Container application $app runs $image"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo 'The container rollout did not finish within 10 minutes.' >&2
+          get "/$app" | jq -c '.result | {version, image: .configuration.image, active_rollout_id, health}' >&2
+          exit 1
       # One generated track against a five-track release: the container must run flac -t,
       # fetch the release from MusicBrainz over TLS, wipe scratch and return it for review.
       - name: Prepare a synthetic album in the container
