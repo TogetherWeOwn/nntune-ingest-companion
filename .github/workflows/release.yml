@@ -1,4 +1,7 @@
 name: Release drop box
+# Production run names record the promoted staging run; the next promotion reads it
+# to find and check the rollback target.
+run-name: Release drop box ${{ inputs.target }}${{ inputs.staging_run && format(' from run {0}', inputs.staging_run) || '' }}
 
 on:
   workflow_dispatch:
@@ -11,6 +14,10 @@ on:
       staging_run:
         description: Successful staging run ID (required for production; an earlier main run rolls back to its image)
         type: string
+      offline_rollback_ok:
+        description: Production only. Promote even if the previous release can no longer be redeployed; rollback is then the offline path in the README.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +31,7 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main' && (inputs.target == 'staging' || inputs.target == 'production')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     environment: ${{ inputs.target }}
     env:
       TARGET: ${{ inputs.target }}
@@ -34,33 +41,56 @@ jobs:
     steps:
       # Production deploys the commit the staging run tested, which must be on main.
       # Promoting an earlier staging run therefore rolls back to its exact image and Worker.
-      # The staging run must have built the image and passed the container smoke on it.
-      # LEGACY_RUN predates the container smoke; it is the last image production ran
-      # (9edb90a, promoted by run 46750183547) and is admitted only as a rollback target.
+      # Only attempt 1 of a staging run counts (re-runs are refused), so a later attempt
+      # cannot change a release's evidence or artifact. That attempt must have built the
+      # image and passed the rollout wait and container smoke. LEGACY_RUN predates the smoke;
+      # it is the image production ran before (9edb90a, promoted by run 46750183547) and is
+      # admitted only as a rollback target.
       - name: Resolve the release commit
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           STAGING_RUN: ${{ inputs.staging_run }}
+          OFFLINE_ROLLBACK_OK: ${{ inputs.offline_rollback_ok }}
           LEGACY_RUN: '46748647450'
         run: |
           if [[ "$TARGET" == staging ]]; then
+            if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+              echo 'Staging releases cannot be re-run. Dispatch a new staging release.' >&2
+              exit 1
+            fi
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          repo="repos/$GITHUB_REPOSITORY"
           [[ "$STAGING_RUN" =~ ^[0-9]+$ ]]
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" | jq -er '
+          sha=$(gh api "$repo/actions/runs/$STAGING_RUN/attempts/1" | jq -er '
             select(.path == ".github/workflows/release.yml" and .head_branch == "main" and
               .event == "workflow_dispatch" and .conclusion == "success") | .head_sha')
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" |
+          gh api "$repo/compare/$sha...$GITHUB_SHA" |
             jq -e '.status == "identical" or .status == "ahead"' > /dev/null
           required='["Build and push candidate", "Wait for the container rollout", "Prepare a synthetic album in the container"]'
           if [[ "$STAGING_RUN" == "$LEGACY_RUN" ]]; then required='["Build and push candidate"]'; fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/jobs" | jq -e --argjson required "$required" '
+          gh api "$repo/actions/runs/$STAGING_RUN/attempts/1/jobs" | jq -e --argjson required "$required" '
             .total_count == 1 and ([.jobs[0].steps[] | select(.conclusion == "success") | .name] as $passed |
               all($required[]; . as $step | $passed | index($step)))' > /dev/null
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          # The rollback target is the staging run behind the last successful production release.
+          previous=$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100" |
+            jq -r '[.workflow_runs[] | .display_title | capture("^Release drop box production from run (?<run>[0-9]+)$").run] | first // empty')
+          previous=${previous:-$LEGACY_RUN}
+          expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
+            jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not)) | .expires_at] | first // empty')
+          if [[ -n "$expires" ]]; then
+            echo "Rollback: dispatch production with staging_run=$previous (image record expires $expires)." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ "$OFFLINE_ROLLBACK_OK" == true ]]; then
+            echo "Rollback: staging run $previous has no image record; use the offline rollback in the README." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The previous release (staging run $previous) can no longer be redeployed. Set offline_rollback_ok to accept the offline rollback." >&2
+            exit 1
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.release.outputs.sha }}
@@ -178,10 +208,18 @@ jobs:
                   (int(8000 * math.sin(2 * math.pi * 440 * i / 44100)) for i in range(44100 * 5))))
           PY
           flac -s --delete-input-file -o "$album/01.flac" "$album/01.wav"
-          rc=0
-          python3 scripts/dropbox-client.py --json upload "$album" --mb-release-id "$SMOKE_RELEASE" \
-            > "$RUNNER_TEMP/smoke.json" || rc=$?
-          jq -c '.albums[0] | {status, reason, candidate: .candidates[0].id}' "$RUNNER_TEMP/smoke.json"
+          # The container holds one album at a time. A real upload or preparation can keep it
+          # busy for up to 20 minutes, so wait for it rather than failing a healthy release.
+          for attempt in $(seq 18); do
+            rc=0
+            python3 scripts/dropbox-client.py --json upload "$album" --mb-release-id "$SMOKE_RELEASE" \
+              > "$RUNNER_TEMP/smoke.json" || rc=$?
+            jq -c '.albums[0] | {status, code, reason, candidate: .candidates[0].id}' "$RUNNER_TEMP/smoke.json"
+            jq -e '.albums[0].code == "batch_active" or .albums[0].code == "request_busy"' \
+              "$RUNNER_TEMP/smoke.json" > /dev/null || break
+            echo "The container is busy with another album (attempt $attempt). Retrying in 60 seconds."
+            sleep 60
+          done
           [[ "$rc" == 2 ]]
           jq -e --arg id "$SMOKE_RELEASE" \
             '.albums[0].status == "needs-review" and .albums[0].candidates[0].id == $id' "$RUNNER_TEMP/smoke.json" > /dev/null
@@ -191,3 +229,6 @@ jobs:
           name: dropbox-staging-image
           path: ${{ runner.temp }}/dropbox-image
           if-no-files-found: error
+          # The organisation maximum. A promotion refuses to proceed once the previous
+          # release's record has expired unless offline_rollback_ok is set.
+          retention-days: 90
