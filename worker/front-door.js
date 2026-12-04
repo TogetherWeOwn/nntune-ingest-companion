@@ -20,18 +20,38 @@ export function isContainerProbe(request) {
   return request.method === "GET" && new URL(request.url).pathname === infoRoute;
 }
 
-function protect(response) {
+async function finalize(response, request, requestId) {
   const headers = new Headers(response.headers);
+  headers.set("X-Request-Id", requestId);
   headers.set("Cache-Control", "private, no-store");
   headers.set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Content-Type-Options", "nosniff");
-  return new Response(response.body, { status: response.status, headers });
+  const { status } = response;
+  if (status < 400) return new Response(response.body, { status, headers });
+  if (request.method === "HEAD") {
+    await response.body?.cancel().catch(() => {});
+    return new Response(null, { status, headers });
+  }
+
+  // The Worker and container produce small, structured API errors. Replace
+  // asset errors with a fixed message and preserve the status and retry hints.
+  let detail;
+  if (headers.get("Content-Type")?.startsWith("application/json")) {
+    detail = await response.json().catch(() => null);
+  } else {
+    await response.body?.cancel().catch(() => {});
+  }
+  const reason = typeof detail?.reason === "string" ? detail.reason : "The drop-box request failed.";
+  headers.delete("Content-Length");
+  headers.delete("Content-Encoding");
+  headers.set("Content-Type", "application/json");
+  return Response.json({ ...detail, reason: `${reason} (reference ${requestId})`, request_id: requestId }, { status, headers });
 }
 
-const error = (status, code, reason, retryAfter) => protect(Response.json({ code, reason }, {
+const error = (status, code, reason, retryAfter) => Response.json({ code, reason }, {
   status, headers: retryAfter ? { "Retry-After": String(retryAfter) } : {},
-}));
+});
 
 async function accessIdentity(request, env, getKeys) {
   const issuer = env.ACCESS_ISSUER;
@@ -76,13 +96,13 @@ async function containerResponse(request, env, probe) {
     if (probe && response.ok) {
       // Consume the response so the SDK can release its in-flight request.
       await response.arrayBuffer();
-      return protect(Response.json({ ...capabilities, container: "ready" }));
+      return Response.json({ ...capabilities, container: "ready" });
     }
     // Startup and proxy errors from the SDK are plain text and may include internal details.
     const json = response.headers.get("Content-Type")?.startsWith("application/json");
     const sdkError = response.status === 429 || (response.status >= 500 && !json);
     const missingRetryHint = response.status === 503 && !response.headers.has("Retry-After");
-    if (!sdkError && !missingRetryHint) return protect(response);
+    if (!sdkError && !missingRetryHint) return response;
     await response.body?.cancel();
   } catch {
     // The binding can also fail before returning an HTTP response.
@@ -91,22 +111,20 @@ async function containerResponse(request, env, probe) {
 }
 
 export function createFrontDoor(getKeys = createRemoteJWKSet) {
-  return async (request, env) => {
+  async function dispatch(request, env, url, api, route) {
     const identity = await accessIdentity(request, env, getKeys).catch(() => null);
     if (!identity) return error(403, "access_required", "A valid Cloudflare Access assertion is required.");
-    const url = new URL(request.url);
-    if (url.pathname !== "/api" && !url.pathname.startsWith("/api/")) {
+    if (!api) {
       if (!["GET", "HEAD"].includes(request.method)) return error(405, "method_not_allowed", "Method not allowed.");
-      return protect(await env.ASSETS.fetch(request));
+      return env.ASSETS.fetch(request);
     }
 
     const probe = url.pathname === infoRoute;
-    const route = url.pathname.match(batchRoute);
     if (!probe && !route) return error(404, "unknown_route", "Unknown API route.");
     const [, tracks, index, prepare] = route ?? [];
     const method = probe ? "GET" : tracks ? "PUT" : prepare ? "POST" : "DELETE";
     if (request.method !== method) return error(405, "method_not_allowed", "Method not allowed.");
-    if (probe && url.searchParams.get("wake") !== "1") return protect(Response.json(capabilities));
+    if (probe && url.searchParams.get("wake") !== "1") return Response.json(capabilities);
     if (needsOrigin(request, identity) && request.headers.get("Origin") !== url.origin) {
       return error(403, "origin_required", "A same-origin request is required.");
     }
@@ -141,5 +159,35 @@ export function createFrontDoor(getKeys = createRemoteJWKSet) {
       signal: request.signal,
     });
     return containerResponse(upstream, env, probe);
+  }
+
+  return async (request, env) => {
+    const started = Date.now();
+    const traceId = crypto.randomUUID().replaceAll("-", "");
+    const requestId = traceId.slice(0, 16);
+    const url = new URL(request.url);
+    const api = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    const batch = url.pathname.match(batchRoute);
+    let route = "unknown";
+    if (!api) route = "asset";
+    else if (url.pathname === infoRoute) route = infoRoute;
+    else if (batch?.[1]) route = "/api/batches/{id}/tracks/{index}";
+    else if (batch?.[3]) route = "/api/batches/{id}/prepare";
+    else if (batch) route = "/api/batches/{id}";
+    const result = await dispatch(request, env, url, api, batch)
+      .catch(() => error(500, "internal_error", "The drop box could not finish the request."));
+    const response = await finalize(result, request, requestId);
+    const end = Date.now();
+    const { status } = response;
+    console.log({
+      ts: new Date(end).toISOString(), level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+      worker: "dropbox", trace_id: traceId, event: "dropbox.request.served",
+      fields: {
+        request_id: requestId, route, build_sha: env.BUILD_SHA ?? "unknown",
+        duration_ms: end - started, status_code: status,
+        error_class: status >= 500 ? "server_error" : status >= 400 ? "client_error" : null,
+      },
+    });
+    return response;
   };
 }
