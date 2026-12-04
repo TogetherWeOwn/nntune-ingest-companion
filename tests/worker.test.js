@@ -82,6 +82,39 @@ test("Authenticated static assets stay on the Worker", async () => {
   assert.deepEqual(calls, { assets: 1, container: 0 });
 });
 
+test("Dropbox responses share their reference with the request log", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  const { send, env } = setup(() => Response.json({ code: "batch_active", reason: "Another batch is active" }, {
+    status: 409, headers: { "Retry-After": "5" },
+  }));
+  env.BUILD_SHA = "9".repeat(40);
+  const auth = { "Cf-Access-Jwt-Assertion": valid, Origin: origin };
+  const responses = [
+    await send("/api/info", auth),
+    await send("/api/unknown?private=synthetic-secret", auth),
+    await send(chunk, { ...auth, ...chunkHeaders, "X-Request-Id": "f".repeat(16) }, put),
+    await send("/", {}, { method: "HEAD" }),
+  ];
+  const refs = responses.map(response => response.headers.get("X-Request-Id"));
+  assert.ok(refs.every(id => /^[a-f0-9]{16}$/.test(id)));
+  assert.equal(new Set(refs).size, refs.length);
+  assert.notEqual(refs[2], "f".repeat(16));
+  assert.deepEqual(responses.map(response => response.status), [200, 404, 409, 403]);
+  assert.equal((await responses[0].json()).request_id, undefined);
+  for (const index of [1, 2]) {
+    const body = await responses[index].json();
+    assert.equal(body.request_id, refs[index]);
+    assert.ok(body.reason.endsWith(`(reference ${refs[index]})`));
+  }
+  assert.equal(responses[2].headers.get("Retry-After"), "5");
+  assert.equal(responses[3].body, null);
+  const records = log.mock.calls.map(call => call.arguments[0]);
+  assert.deepEqual(records.map(record => record.fields.request_id), refs);
+  assert.deepEqual(records.map(record => record.fields.route), ["/api/info", "unknown", "/api/batches/{id}/tracks/{index}", "asset"]);
+  assert.ok(records.every(record => record.fields.build_sha === env.BUILD_SHA));
+  assert.doesNotMatch(JSON.stringify(records), /synthetic-secret|aaaaaaaa-bbbb/);
+});
+
 test("Upload routing rejects oversized, malformed and cross-origin chunks", async () => {
   const { calls, send } = setup();
   const headers = {

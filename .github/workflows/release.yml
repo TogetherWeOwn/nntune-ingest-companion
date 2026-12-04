@@ -171,7 +171,8 @@ jobs:
           sed -i "s|^image = \"./Dockerfile\"$|image = \"$image\"|" wrangler.toml
           jq -n '{ACCESS_ISSUER: env.ACCESS_ISSUER, ACCESS_AUD: env.ACCESS_AUD}
             + (if env.ACOUSTID_API_KEY == "" then {} else {ACOUSTID_API_KEY: env.ACOUSTID_API_KEY} end)' |
-            npx --no-install wrangler deploy --env "$TARGET" --tag "$RELEASE_SHA" --secrets-file /dev/stdin
+            npx --no-install wrangler deploy --env "$TARGET" --tag "$RELEASE_SHA" \
+              --var "BUILD_SHA:$RELEASE_SHA" --secrets-file /dev/stdin
       - name: Check the Access gate and passive API
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
@@ -185,6 +186,7 @@ jobs:
           done
           python3 scripts/dropbox-client.py --json info |
             jq -e '.status == "ok" and .mode == "prep-only" and (has("container") | not)'
+          if [[ -f scripts/check-request-reference.sh ]]; then bash scripts/check-request-reference.sh; fi
       # Deploy success only means the container rollout started. Wait until the application
       # runs the deployed digest with no active rollout, so the smoke reaches the new image.
       - name: Wait for the container rollout
