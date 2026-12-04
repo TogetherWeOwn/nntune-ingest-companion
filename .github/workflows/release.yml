@@ -32,6 +32,9 @@ jobs:
     if: github.ref == 'refs/heads/main' && (inputs.target == 'staging' || inputs.target == 'production')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     environment: ${{ inputs.target }}
     env:
       TARGET: ${{ inputs.target }}
@@ -54,6 +57,7 @@ jobs:
           STAGING_RUN: ${{ inputs.staging_run }}
           OFFLINE_ROLLBACK_OK: ${{ inputs.offline_rollback_ok }}
           LEGACY_RUN: '46748647450'
+          LEGACY_PRODUCTION_RUN: '46750183547'
           LEGACY_SHA: 9edb90a85cb75c513933202b92efaa4afd77297f
           LEGACY_IMAGE: registry.cloudflare.com/209cf7dd678adfb683947dd7874d05af/nntune-dropbox@sha256:fdf506e4b2ac5dc6691791dc9352f47ff7977e7f7ee3efe568c82fdda76f8750
         run: |
@@ -90,9 +94,14 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
           # The rollback target is the staging run behind the last successful production release.
+          # Fail closed: the newest successful production release must be found, either a run
+          # named by this workflow or the legacy production run that promoted LEGACY_RUN.
           previous=$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100" |
-            jq -r '[.workflow_runs[] | .display_title | capture("^Release drop box production from run (?<run>[0-9]+)$").run] | first // empty')
-          previous=${previous:-$LEGACY_RUN}
+            jq -er --arg legacy "$LEGACY_PRODUCTION_RUN" --arg legacy_staging "$LEGACY_RUN" '
+              [.workflow_runs[] | if (.id | tostring) == $legacy then $legacy_staging
+                else (.display_title | capture("^Release drop box production from run (?<run>[0-9]+)$").run) end] |
+              if length > 0 then .[0] else error("no production release among the last 100 successful runs") end')
+          [[ "$previous" =~ ^[0-9]+$ ]]
           expires=never
           [[ "$previous" == "$LEGACY_RUN" ]] || expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
             jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not)) | .expires_at] | first // empty')
