@@ -4,3 +4,5 @@
 !container/requirements.txt
 !kit/
 !kit/nntune-validate-flac.py
+!tests/
+!tests/pqc_tls_test.py
