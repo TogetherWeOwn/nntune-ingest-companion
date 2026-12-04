@@ -77,10 +77,11 @@ class HybridKeyExchangeTest(unittest.TestCase):
         return version, log.read()
 
     @staticmethod
-    def client_hello_key_shares(trace):
+    def client_hello_groups(trace, extension):
+        """Named groups in the first ClientHello's `extension` (key_share or supported_groups)."""
         hello = trace.split("ClientHello", 1)[1].split("Received Record", 1)[0]
-        block = hello.split("extension_type=key_share", 1)[1].split("extension_type=", 1)[0]
-        return re.findall(r"NamedGroup: (\w+)", block)
+        block = hello.split(f"extension_type={extension}(", 1)[1].split("extension_type=", 1)[0]
+        return re.findall(r"^\s+(?:NamedGroup: )?(\w+) (?:\([^()]*\) )?\(\d+\)$", block, re.M)
 
     def test_openssl_supports_ml_kem(self):
         self.assertGreaterEqual(ssl.OPENSSL_VERSION_INFO[:2], (3, 5), ssl.OPENSSL_VERSION)
@@ -89,7 +90,8 @@ class HybridKeyExchangeTest(unittest.TestCase):
         version, trace = self.handshake(HYBRID)
         self.assertEqual(version, "TLSv1.3")
         self.assertNotIn("HelloRetryRequest", trace)
-        shares = self.client_hello_key_shares(trace)
+        self.assertEqual(self.client_hello_groups(trace, "supported_groups")[:1], [HYBRID], trace)
+        shares = self.client_hello_groups(trace, "key_share")
         self.assertEqual(shares[:1], [HYBRID], trace)
         self.assertIn(CLASSIC_TRACE, shares, trace)
         server_hello = trace.split("ServerHello", 1)[1]

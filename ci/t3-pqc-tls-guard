@@ -162,7 +162,13 @@ def main() -> int:
         found, gaps = [], []
         for r in repos:
             if not a.no_fetch and (WORK / r / ".git").exists():
-                subprocess.run(["git", "-C", str(WORK / r), "fetch", "-q", "origin", "main"], capture_output=True, timeout=120)
+                # A failed fetch would scan a stale origin/main: report it as a gap, not a clean pass.
+                try:
+                    fetched = subprocess.run(["git", "-C", str(WORK / r), "fetch", "-q", "origin", "main"], capture_output=True, timeout=120).returncode == 0
+                except subprocess.TimeoutExpired:
+                    fetched = False
+                if not fetched:
+                    gaps.append(f"{r}: fetch failed (scanned cached origin/main)")
             f, state = scan_repo(r)
             found += f
             if state != "ok":

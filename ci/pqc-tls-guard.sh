@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the fleet PQC TLS guard (ci/t3-pqc-tls-guard, a verbatim copy of t3-handoff
-# bin/t3-pqc-tls-guard, sha256 a1945a35aa58b8e182f0d0681cab7c96b2127f125f767aa7454a8571fb64a117)
+# bin/t3-pqc-tls-guard, sha256 0a49205754f9ed78905b261ab691aa3163e4f18ad966e81230ba13cb60561900)
 # on the checked-out commit. A finding fails the job: this repo's PQC-KX work is done.
 set -euo pipefail
 
@@ -17,6 +17,13 @@ for f in "$root/Dockerfile" "$root/kit/Dockerfile"; do
     exit 1
   fi
 done
+# The kit image is not built in CI, so it must use exactly the base the pqc-test stage verifies.
+runtime_base=$(sed -nE 's/^FROM (python:[^ ]+).*/\1/p' "$root/Dockerfile")
+kit_base=$(sed -nE 's/^FROM (python:[^ ]+).*/\1/p' "$root/kit/Dockerfile")
+if [[ "$kit_base" != "$runtime_base" ]]; then
+  echo "kit/Dockerfile: base must equal the tested runtime base ($runtime_base)" >&2
+  exit 1
+fi
 
 # The guard scans origin/main of $T3_PQC_WORK/<repo>; point that at a clone of HEAD.
 repo="$tmp/work/nntune-ingest-companion"
