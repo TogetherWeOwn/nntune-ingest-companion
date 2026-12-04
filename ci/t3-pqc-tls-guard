@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""PQC TLS guard: our own TLS clients must offer the hybrid post-quantum key exchange (X25519MLKEM768).
+
+Why (owner 2026-12-04, HoE): when Discord, Usenet providers, Qobuz, Stripe etc. turn on hybrid
+post-quantum key exchange, our clients must already offer it, so the connection upgrades by itself
+(record-now-decrypt-later risk). rustls 0.23 with the `ring` or `rustls-rustcrypto` provider has no
+ML-KEM, and a Python image on OpenSSL < 3.5 has none either. This check stops a project from
+(re)introducing a classic-only TLS client. No AI, read-only on the repos (reads origin/main).
+
+Rules (per repo of every active project in progress/optloop/config.json):
+  rustls-no-pq        a Cargo.lock has rustls, rustls does not depend on aws-lc-rs, and no `ml-kem`
+                      package is locked (the pure-Rust hybrid route for wasm/Workers).
+  classic-provider    non-test Rust code builds a provider from `ring::default_provider()` or
+                      `rustls_rustcrypto::provider()` and never names X25519MLKEM768 in that file.
+  tls12-only          non-test Rust code pins `with_protocol_versions(&[&rustls::version::TLS12])`
+                      (TLS 1.2 cannot carry the hybrid group).
+  pq-test-missing     the repo runs its own TLS stack (rustls locked, or a `FROM python` Dockerfile)
+                      but no test file names X25519MLKEM768 (the ClientHello test each project owns).
+
+pqc-tls-guard.json (t3-handoff) maps every active project to its PQC queue row. While that row is
+not done, findings are "pending" (exit 0). When it is done, or the project has no entry, a finding is
+a "regression" (exit 1); with --fix one `PQC-REGRESS` row is added to the project's queue.
+A new project must get an entry there (t3-project-parity flags the gap; NEW-PROJECT-CHECKLIST.md).
+
+Usage: t3-pqc-tls-guard [--json] [--product P] [--fix] [--no-fetch]
+Test seams: T3_PQC_HANDOFF (replaces /home/ubuntu/t3-handoff), T3_PQC_WORK (replaces /home/ubuntu/t3-work)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+H = Path(os.environ.get("T3_PQC_HANDOFF", "/home/ubuntu/t3-handoff"))
+WORK = Path(os.environ.get("T3_PQC_WORK", "/home/ubuntu/t3-work"))
+PROGRESS = H / "progress"
+REGISTRY = H / "pqc-tls-guard.json"
+REF = "origin/main"
+HYBRID = "MLKEM768"
+CLASSIC = re.compile(r"(ring::default_provider\(\)|rustls_rustcrypto::provider\(\))")
+TLS12_ONLY = re.compile(r"with_protocol_versions\(\s*&\[\s*&(rustls::)?version::TLS12\s*\]\s*\)")
+TEST_PATH = re.compile(r"(^|/)(tests?|fuzz|benches|examples)/|(^|/)tests?\.rs$|_tests?\.rs$|test_support[^/]*\.rs$|(^|/)test_[^/]*$|\.test\.[jt]s$|\.spec\.[jt]s$")
+# An inline test module (`#[cfg(test)] mod x {`): code after it is test-only. Item-level cfg(test) is not.
+CFG_TEST = re.compile(r"^\s*#\[cfg\((all\()?test\b[^\n]*\n(\s*#\[[^\n]*\n)*\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", re.M)
+
+
+def git(repo: Path, *args: str, timeout: int = 60) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def products() -> dict[str, list[str]]:
+    cfg = json.loads((PROGRESS / "optloop/config.json").read_text())
+    return {name: pc.get("repos", []) for name, pc in cfg.get("products", {}).items() if not pc.get("disabled")}
+
+
+def lock_findings(text: str) -> bool:
+    """True when rustls is locked with no PQ-capable route."""
+    pkgs = text.split("[[package]]")
+    rustls = [p for p in pkgs if re.search(r'^name = "rustls"$', p, re.M)]
+    if not rustls:
+        return False
+    if any('"aws-lc-rs' in p for p in rustls):
+        return False
+    return not any(re.search(r'^name = "ml-kem"$', p, re.M) for p in pkgs)
+
+
+def scan_repo(repo_name: str) -> tuple[list[dict], str]:
+    repo = WORK / repo_name
+    if not (repo / ".git").exists():
+        return [], "missing"
+    files = git(repo, "ls-tree", "-r", "--name-only", REF).splitlines()
+    if not files:
+        return [], "no origin/main"
+    out: list[dict] = []
+    own_tls = False
+    show = lambda f: git(repo, "show", f"{REF}:{f}")
+    for f in files:
+        if f.startswith(("vendor/", "node_modules/")) or "/target/" in f:
+            continue
+        base = f.rsplit("/", 1)[-1]
+        if base == "Cargo.lock":
+            text = show(f)
+            if re.search(r'^name = "rustls"$', text, re.M):
+                own_tls = True
+            if lock_findings(text):
+                out.append({"rule": "rustls-no-pq", "repo": repo_name, "file": f,
+                            "why": "rustls is locked with only classic providers (no aws-lc-rs, no ml-kem)"})
+        elif base == "Dockerfile" or base.startswith("Dockerfile."):
+            if re.search(r"^\s*FROM\s+python:", show(f), re.M | re.I):
+                own_tls = True
+        elif f.endswith(".rs") and not TEST_PATH.search(f):
+            text = show(f)
+            if "rustls" not in text and "rustls_rustcrypto" not in text:
+                continue
+            m = CFG_TEST.search(text)
+            live = text[: m.start()] if m else text
+            if CLASSIC.search(live) and HYBRID not in text:
+                out.append({"rule": "classic-provider", "repo": repo_name, "file": f,
+                            "why": "builds a ring/rustcrypto provider without the X25519MLKEM768 group"})
+            if TLS12_ONLY.search(live):
+                out.append({"rule": "tls12-only", "repo": repo_name, "file": f,
+                            "why": "pins TLS 1.2 only, which cannot offer the hybrid group"})
+    if own_tls:
+        hits = git(repo, "grep", "-l", "X25519MLKEM768", REF, "--").splitlines()
+        if not any(TEST_PATH.search(h.split(":", 1)[-1]) or "test" in h.split(":", 1)[-1] for h in hits):
+            out.append({"rule": "pq-test-missing", "repo": repo_name, "file": "-",
+                        "why": "own TLS stack but no test asserts X25519MLKEM768 is offered"})
+    return out, "ok"
+
+
+def row_done(product: str, row: str) -> bool | None:
+    try:
+        body = (PROGRESS / f"{product}.queue.md").read_text()
+    except OSError:
+        return None
+    for line in body.splitlines():
+        if line.startswith(f"| {row} |"):
+            cells = [c.strip() for c in line.split("|")]
+            return len(cells) > 4 and cells[4].lower().startswith("done")
+    return None
+
+
+def queue_regress(product: str, findings: list[dict]) -> bool:
+    q = PROGRESS / f"{product}.queue.md"
+    try:
+        body = q.read_text()
+    except OSError:
+        return False
+    if any(l.startswith("| PQC-REGRESS |") and "| done" not in l for l in body.splitlines()):
+        return False
+    what = "; ".join(f"{x['repo']}:{x['file']} {x['rule']}" for x in findings)[:400]
+    row = (f"| PQC-REGRESS | PQC guard: a TLS client stopped offering hybrid post-quantum key exchange ({what}). "
+           f"Restore X25519MLKEM768 (classic fallback kept) and keep the ClientHello test green. | T1 | queued | — | — | "
+           f"Owner 2026-12-04 PQC readiness; guard t3-pqc-tls-guard; see t3-handoff/PQC-INVENTORY.md |")
+    lines = body.rstrip("\n").split("\n")
+    last = max((i for i, l in enumerate(lines) if l.startswith("|")), default=len(lines) - 1)
+    lines.insert(last + 1, row)
+    q.write_text("\n".join(lines) + "\n")
+    with (PROGRESS / f"{product}.log").open("a") as fh:
+        fh.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ')} · pqc-tls-guard · queued PQC-REGRESS: {what}\n")
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--product")
+    ap.add_argument("--fix", action="store_true", help="queue one PQC-REGRESS row per regressed project")
+    ap.add_argument("--no-fetch", action="store_true")
+    a = ap.parse_args()
+    reg = json.loads(REGISTRY.read_text()).get("products", {}) if REGISTRY.exists() else {}
+    report, bad = {}, False
+    for product, repos in products().items():
+        if a.product and product != a.product:
+            continue
+        found, gaps = [], []
+        for r in repos:
+            if not a.no_fetch and (WORK / r / ".git").exists():
+                subprocess.run(["git", "-C", str(WORK / r), "fetch", "-q", "origin", "main"], capture_output=True, timeout=120)
+            f, state = scan_repo(r)
+            found += f
+            if state != "ok":
+                gaps.append(f"{r}: {state}")
+        entry = reg.get(product)
+        if entry is None:
+            status = "unregistered"
+        elif not found:
+            status = "ok"
+        else:
+            done = row_done(product, entry.get("row", ""))
+            status = "regression" if done or done is None else "pending"
+        if status in ("regression", "unregistered"):
+            bad = True
+            if a.fix and found:
+                queue_regress(product, found)
+        report[product] = {"status": status, "row": (entry or {}).get("row"), "findings": found, "gaps": gaps}
+    if a.json:
+        print(json.dumps(report, indent=1))
+    else:
+        for p, r in report.items():
+            print(f"{p}: {r['status']} (row {r['row']})" + "".join(f"\n  - {x['rule']} {x['repo']}:{x['file']}" for x in r["findings"])
+                  + "".join(f"\n  ! {g}" for g in r["gaps"]))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
