@@ -31,7 +31,7 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main' && (inputs.target == 'staging' || inputs.target == 'production')
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -61,11 +61,13 @@ jobs:
           LEGACY_SHA: 9edb90a85cb75c513933202b92efaa4afd77297f
           LEGACY_IMAGE: registry.cloudflare.com/209cf7dd678adfb683947dd7874d05af/nntune-dropbox@sha256:fdf506e4b2ac5dc6691791dc9352f47ff7977e7f7ee3efe568c82fdda76f8750
         run: |
+          # Re-runs would reuse old evidence and make the release history disagree with what
+          # is live, so every release is a fresh dispatch.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo 'Releases cannot be re-run. Dispatch a new release.' >&2
+            exit 1
+          fi
           if [[ "$TARGET" == staging ]]; then
-            if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-              echo 'Staging releases cannot be re-run. Dispatch a new staging release.' >&2
-              exit 1
-            fi
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -104,7 +106,9 @@ jobs:
           [[ "$previous" =~ ^[0-9]+$ ]]
           expires=never
           [[ "$previous" == "$LEGACY_RUN" ]] || expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
-            jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not)) | .expires_at] | first // empty')
+            jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not) and
+              (.expires_at | fromdateiso8601) > (now + 86400)) | .expires_at] | first // empty')
+          # The record must outlive this deploy and its 30-minute watch by a wide margin.
           if [[ -n "$expires" ]]; then
             echo "Rollback: dispatch production with staging_run=$previous (image record expires $expires)." | tee -a "$GITHUB_STEP_SUMMARY"
           elif [[ "$OFFLINE_ROLLBACK_OK" == true ]]; then
@@ -192,7 +196,7 @@ jobs:
           get() { curl -fsS --max-time 15 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api$1"; }
           app=$(get "" | jq -er --arg name "nntune-dropbox-$TARGET-dropboxcontainer-$TARGET" \
             '[.result[] | select(.name == $name) | .id] | if length == 1 then .[0] else error("app not found") end')
-          for _ in $(seq 60); do
+          while (( SECONDS < 600 )); do
             if get "/$app" | jq -e --arg image "$image" '.result |
               .configuration.image == $image and .active_rollout_id == null and .health.instances.failed == 0' > /dev/null; then
               echo "Container application $app runs $image"
@@ -226,7 +230,9 @@ jobs:
           flac -s --delete-input-file -o "$album/01.flac" "$album/01.wav"
           # The container holds one album at a time. A real upload or preparation can keep it
           # busy for up to 20 minutes, so wait for it rather than failing a healthy release.
-          for attempt in $(seq 18); do
+          attempt=0
+          while (( SECONDS < 1500 )); do
+            attempt=$((attempt + 1))
             rc=0
             python3 scripts/dropbox-client.py --json upload "$album" --mb-release-id "$SMOKE_RELEASE" \
               > "$RUNNER_TEMP/smoke.json" || rc=$?
