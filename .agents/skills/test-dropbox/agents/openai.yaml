@@ -1,0 +1,4 @@
+interface:
+  display_name: "NNTune Drop-box Testing"
+  short_description: "Verify a drop-box change locally against the Docker image, then on staging"
+  default_prompt: "Use $test-dropbox to verify the affected flow in a real run of NNTune Ingest Companion."

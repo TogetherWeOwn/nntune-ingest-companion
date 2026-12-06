@@ -1,0 +1,29 @@
+name: Setup CI dependencies
+description: Install Node 24, the audio tools the tests use, restore the dependency cache and run the project's `make deps` target.
+runs:
+  using: composite
+  steps:
+    # Product overlay: the Worker toolchain (wrangler, Playwright) needs a pinned Node, and the
+    # validator and integration tests need ffmpeg and flac (the old Drop-box CI installed the same).
+    - name: Setup Node
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24'
+        cache: npm
+
+    - name: Install audio tools
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y ffmpeg flac
+
+    # Keyed by the files that pin dependencies, so any bump starts a fresh cache.
+    - name: Restore dependency cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/ms-playwright
+        key: deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'Makefile') }}
+
+    # The one place a project says how its dependencies are installed.
+    - name: Install dependencies
+      shell: bash
+      run: make deps
