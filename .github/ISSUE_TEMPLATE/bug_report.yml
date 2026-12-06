@@ -45,9 +45,9 @@ body:
       label: Steps to reproduce
       description: Provide a minimal, deterministic repro.
       placeholder: |
-1. Open the drop box and drop an album folder with two discs
-2. Select Prepare album
-3. Pick the second candidate release
+        1. Open the drop box and drop an album folder with two discs
+        2. Select Prepare album
+        3. Pick the second candidate release
     validations:
       required: true
 

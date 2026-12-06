@@ -1,8 +1,9 @@
 # Security policy
 
-Report security vulnerabilities affecting NNTune Ingest Companion to
-[TODO(owner): security contact address](mailto:TODO(owner): security contact address). Please do not disclose them publicly until we have had
-a reasonable opportunity to investigate and remediate them.
+Report security vulnerabilities affecting NNTune Ingest Companion privately through GitHub:
+[report a vulnerability](https://github.com/TogetherWeOwn/nntune-ingest-companion/security/advisories/new). Please do not open a
+public issue, and do not disclose them publicly until we have had a reasonable opportunity to
+investigate and remediate them.
 
-See the [full security policy](TODO(owner) CI_SECURITY_POLICY_URL) for reporting details, scope,
-and safe harbor terms for good-faith research.
+Include what you found, how to reproduce it and the impact you expect. Only the current
+`main` branch is supported.
