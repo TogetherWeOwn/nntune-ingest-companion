@@ -11,7 +11,7 @@ NNTune Ingest Companion is the Access-gated drop box that prepares one FLAC albu
 - **Cheap to run.** One shared container that stops when idle; a cost improvement that is worth doing is done now.
 - TODO(owner): confirm the order of these priorities.
 
-## A note from TODO(owner): owner first name
+## A note from Ricky
 
 I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
