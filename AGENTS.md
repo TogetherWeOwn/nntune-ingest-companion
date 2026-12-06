@@ -5,7 +5,11 @@ NNTune Ingest Companion is the Access-gated drop box that prepares one FLAC albu
 
 ## What makes NNTune Ingest Companion special?
 
-- TODO(owner): the project's ranked priorities, for example reliability first.
+- **Only the team gets in.** Cloudflare Access is verified on every request, static assets included.
+- **Nothing is kept.** Scratch is wiped on every exit path: success, `needs-review`, failure, cancel, expiry and restart.
+- **Tags are right.** An album leaves only when `flac -t`, the MusicBrainz match and the final tag checks all pass.
+- **Cheap to run.** One shared container that stops when idle; a cost improvement that is worth doing is done now.
+- TODO(owner): confirm the order of these priorities.
 
 ## A note from TODO(owner): owner first name
 
@@ -15,17 +19,17 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-TODO(owner): how the owner wants agents to work in this repo.
+Of note: Most NNTune Ingest Companion changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
 ## Terminology
 
-TODO(owner): how to refer to people (users, operators, maintainers).
+Say operator for a team member using the drop box or the CLI, and we, us or maintainers for Ricky and the agents building the companion.
 - Domain terms (batch, track, prepare, scratch, `prep-only`, staging run): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-1. TODO(owner): the trap that costs the most, with the rule that avoids it.
+1. **Reaching into NNTune.** The companion is `prep-only`: never add an NNTune DB, KV or KEK binding or a shared library. Publishing goes through NNTune's ingest API as an ordinary client.
 
 ## Hit every surface
 
@@ -44,7 +48,8 @@ See [00_development.md](docs/operations/00_development.md) for setup, local test
 
 - **Never deploy.** Releases are dispatched by a maintainer from `main` ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` without `--dry-run`.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
-- TODO(owner): more agent-specific dev rules.
+- **Ports:** other projects' dev servers share this machine. Check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
+- **Test audio:** use the generated FLACs and fixture responses; never commit real albums or call AcoustID and MusicBrainz from tests.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 ## Verifying
@@ -104,7 +109,7 @@ Read the matching doc before changing code in that area; code review enforces th
 
 ## Taste
 
-- TODO(owner): architectural taste: where complexity belongs.
+- Complexity belongs in the container's preparation steps. The Worker verifies Access, routes and streams; it never inspects audio.
 - Inferred types over annotations where the language allows it. Escape hatches around the type system are the enemy.
 - Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.

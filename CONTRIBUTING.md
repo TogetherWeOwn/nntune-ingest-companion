@@ -1,6 +1,14 @@
 # Contributing
 
-TODO(owner): two sentences on who the project is for and what help is wanted.
+NNTune Ingest Companion is a private TogetherWeOwn repository. These rules apply to everyone who is not on the team, including invited collaborators and agents.
+
+Things we are explicitly NOT interested in (and we will auto close):
+
+- New features (vouched contributors have [an exception](#vouched-features))
+- Bindings to NNTune's database, keys or storage
+- Formats other than FLAC
+- Keeping uploaded audio after preparation
+- Anything that weakens the Access check
 
 ## The best way to help
 
@@ -36,7 +44,8 @@ A maintainer can ask you to open a PR that is not a bug fix. Link the request.
 <a id="vouched-features"></a>
 
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) can also open a small, focused
-feature PR without a request. Everything else on the list above is still closed: TODO(owner): what the project will not take.
+feature PR without a request. Everything else on the list above is still closed: NNTune bindings, other formats, kept
+audio, and weaker Access checks.
 
 You can have 3 of these feature PRs open. A fourth is closed. Get one merged or closed, then open it
 again. Bug fix PRs do not count.
