@@ -30,14 +30,20 @@ async function readEntry(entry) {
   const children = [];
   // Chromium may return only the next 100 directory entries per call.
   for (;;) {
-    const page = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    const page = await new Promise((resolve, reject) =>
+      reader.readEntries(resolve, reject),
+    );
     if (page.length === 0) break;
-    for (const child of page) children.push(...await readEntry(child));
+    for (const child of page) children.push(...(await readEntry(child)));
   }
   return children;
 }
 
-const fileList = (items) => Array.from(items, (file) => ({ file, path: file.webkitRelativePath || file.name }));
+const fileList = (items) =>
+  Array.from(items, (file) => ({
+    file,
+    path: file.webkitRelativePath || file.name,
+  }));
 
 async function select(read) {
   if (controller) return;
@@ -48,14 +54,28 @@ async function select(read) {
   status.textContent = "Reading album files…";
   try {
     const entries = await read();
-    selection = entries.filter(({ path }) => /\.flac$/i.test(path)
-      && !path.split("/").some((part) => part === "__MACOSX" || part.startsWith("._")))
-      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    if (!selection.length) throw new Error("Choose a folder or files containing FLAC tracks.");
+    selection = entries
+      .filter(
+        ({ path }) =>
+          /\.flac$/i.test(path) &&
+          !path
+            .split("/")
+            .some((part) => part === "__MACOSX" || part.startsWith("._")),
+      )
+      .sort((a, b) =>
+        a.path.localeCompare(b.path, undefined, { numeric: true }),
+      );
+    if (!selection.length)
+      throw new Error("Choose a folder or files containing FLAC tracks.");
     const size = selection.reduce((sum, { file }) => sum + file.size, 0);
-    if (selection.length > 256 || selection.some(({ file }) => !file.size || file.size > TRACK_BYTES)
-        || size > 2 * TRACK_BYTES) {
-      throw new Error("An album can contain up to 256 tracks and 2 GiB. Each FLAC must be between 1 byte and 1 GiB.");
+    if (
+      selection.length > 256 ||
+      selection.some(({ file }) => !file.size || file.size > TRACK_BYTES) ||
+      size > 2 * TRACK_BYTES
+    ) {
+      throw new Error(
+        "An album can contain up to 256 tracks and 2 GiB. Each FLAC must be between 1 byte and 1 GiB.",
+      );
     }
     status.textContent = `${trackCount(selection.length)} selected · ${(size / 1024 ** 2).toFixed(1)} MiB`;
     start.hidden = false;
@@ -76,16 +96,19 @@ drop.addEventListener("dragover", (event) => {
   drop.setAttribute("data-dragging", "");
 });
 drop.addEventListener("dragleave", (event) => {
-  if (!drop.contains(event.relatedTarget)) drop.removeAttribute("data-dragging");
+  if (!drop.contains(event.relatedTarget))
+    drop.removeAttribute("data-dragging");
 });
 drop.addEventListener("drop", (event) => {
   event.preventDefault();
   drop.removeAttribute("data-dragging");
   const entries = Array.from(event.dataTransfer.items)
-    .map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+    .map((item) => item.webkitGetAsEntry?.())
+    .filter(Boolean);
   const fallback = fileList(event.dataTransfer.files);
   void select(async () => {
-    if (entries.length) return (await Promise.all(entries.map(readEntry))).flat();
+    if (entries.length)
+      return (await Promise.all(entries.map(readEntry))).flat();
     return fallback;
   });
 });
@@ -114,9 +137,14 @@ async function uploadTrack(url, { file }, bar, signal) {
   for (let offset = 0; offset < file.size; offset += CHUNK_BYTES) {
     signal.throwIfAborted();
     const chunk = file.slice(offset, offset + CHUNK_BYTES);
-    const digest = await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer());
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      await chunk.arrayBuffer(),
+    );
     signal.throwIfAborted();
-    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const hash = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
     await sendChunk(url, chunk, { offset, size: file.size, hash, signal, bar });
     bar.value = offset + chunk.size;
   }
@@ -138,8 +166,18 @@ function sendChunk(url, chunk, { offset, size, hash, signal, bar }) {
     xhr.addEventListener("loadend", () => {
       signal.removeEventListener("abort", abort);
       if (signal.aborted) reject(signal.reason);
-      else if (xhr.status === 200 && xhr.response?.received === offset + chunk.size) resolve();
-      else reject(new Error(xhr.response?.reason || "Upload failed. Check your Access session and try again."));
+      else if (
+        xhr.status === 200 &&
+        xhr.response?.received === offset + chunk.size
+      )
+        resolve();
+      else
+        reject(
+          new Error(
+            xhr.response?.reason ||
+              "Upload failed. Check your Access session and try again.",
+          ),
+        );
     });
     signal.addEventListener("abort", abort, { once: true });
     xhr.send(chunk);
@@ -148,16 +186,29 @@ function sendChunk(url, chunk, { offset, size, hash, signal, bar }) {
 
 async function preparation(url, releaseId, signal) {
   const response = await fetch(url + "/prepare", {
-    method: "POST", headers: { "Content-Type": "application/json" }, signal,
-    body: JSON.stringify({ trackCount: selection.length, mb_release_id: releaseId }),
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      trackCount: selection.length,
+      mb_release_id: releaseId,
+    }),
   });
-  if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+  if (
+    !response.ok ||
+    !response.headers.get("Content-Type")?.startsWith("application/x-ndjson")
+  ) {
     const result = await response.json().catch(() => null);
-    throw new Error(result?.reason || "Preparation failed. Check your Access session and try again.");
+    throw new Error(
+      result?.reason ||
+        "Preparation failed. Check your Access session and try again.",
+    );
   }
   let buffer = "";
   let result;
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+  for await (const chunk of response.body.pipeThrough(
+    new TextDecoderStream(),
+  )) {
     buffer += chunk;
     let newline;
     while ((newline = buffer.indexOf("\n")) >= 0) {
@@ -166,7 +217,8 @@ async function preparation(url, releaseId, signal) {
       if (frame.status !== "working") result = frame;
     }
   }
-  if (!result) throw new Error("Preparation ended unexpectedly. Upload the album again.");
+  if (!result)
+    throw new Error("Preparation ended unexpectedly. Upload the album again.");
   return result;
 }
 
@@ -182,7 +234,13 @@ function showReview(result) {
     button.textContent = `Use ${candidate.title} — ${candidate.artist}`;
     button.addEventListener("click", () => void uploadAlbum(candidate.id));
     const detail = document.createElement("div");
-    detail.textContent = [candidate.edition, trackCount(candidate.tracks), candidate.id].filter(Boolean).join(" · ");
+    detail.textContent = [
+      candidate.edition,
+      trackCount(candidate.tracks),
+      candidate.id,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     row.append(button, detail);
     candidates.append(row);
   }
@@ -192,14 +250,19 @@ function showReview(result) {
     if (review.contains(document.activeElement)) folder.focus();
     review.hidden = true;
     selection = [];
-    status.textContent = "The review window expired. Choose the album again to retry.";
+    status.textContent =
+      "The review window expired. Choose the album again to retry.";
   }, REVIEW_MS);
 }
 
 async function uploadAlbum(releaseId) {
   if (controller || !selection.length) return;
   clearTimeout(reviewTimer);
-  if (document.activeElement === start || review.contains(document.activeElement)) status.focus();
+  if (
+    document.activeElement === start ||
+    review.contains(document.activeElement)
+  )
+    status.focus();
   review.hidden = start.hidden = true;
   tracks.replaceChildren();
   controller = new AbortController();
@@ -210,7 +273,9 @@ async function uploadAlbum(releaseId) {
   let needsReview = false;
   let receivedResult = false;
   try {
-    status.textContent = releaseId ? "Sending the album again for the selected release…" : "Uploading FLAC tracks…";
+    status.textContent = releaseId
+      ? "Sending the album again for the selected release…"
+      : "Uploading FLAC tracks…";
     const bars = selection.map(renderTrack);
     tracks.hidden = false;
     for (const [index, entry] of selection.entries()) {
@@ -223,10 +288,18 @@ async function uploadAlbum(releaseId) {
       needsReview = true;
       showReview(result);
     } else if (result.status === "prepared") {
-      const cover = result.coverEmbedded ? "Cover art embedded." : "No eligible cover art found.";
+      const cover = result.coverEmbedded
+        ? "Cover art embedded."
+        : "No eligible cover art found.";
       byId("prepared-title").textContent = result.release.title;
-      byId("prepared-details").textContent = [result.release.artist, result.release.edition, trackCount(result.trackCount), cover]
-        .filter(Boolean).join(" · ");
+      byId("prepared-details").textContent = [
+        result.release.artist,
+        result.release.edition,
+        trackCount(result.trackCount),
+        cover,
+      ]
+        .filter(Boolean)
+        .join(" · ");
       prepared.hidden = false;
       status.textContent = `Prepared ${trackCount(result.trackCount)}.`;
     } else {
@@ -236,14 +309,18 @@ async function uploadAlbum(releaseId) {
     status.textContent = signal.aborted ? "Album cancelled." : error.message;
   } finally {
     if (!receivedResult) {
-      await fetch(url, { method: "DELETE", signal: AbortSignal.timeout(5000) }).catch(() => {});
+      await fetch(url, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
     }
     if (!needsReview) selection = [];
     controller = undefined;
     if (document.activeElement === cancel) status.focus();
     cancel.hidden = true;
     folder.disabled = files.disabled = false;
-    if (needsReview && document.activeElement === status) byId("review-title").focus();
+    if (needsReview && document.activeElement === status)
+      byId("review-title").focus();
   }
 }
 

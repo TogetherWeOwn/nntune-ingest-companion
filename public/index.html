@@ -1,52 +1,69 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NNTune Drop Box</title>
-  <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" type="module"></script>
-</head>
-<body>
-  <main>
-    <header>
-      <h1>NNTune Drop Box</h1>
-      <p>Check a FLAC album’s audio and match its tags to MusicBrainz.</p>
-    </header>
-    <section id="drop" aria-labelledby="upload-title">
-      <h2 id="upload-title">Drop an album folder here</h2>
-      <p>Disc subfolders are included. Up to 256 tracks and 2 GiB per album.</p>
-      <div class="pickers">
-        <input id="folder" type="file" webkitdirectory multiple>
-        <label for="folder">Choose folder</label>
-        <input id="files" type="file" accept=".flac,audio/flac" multiple>
-        <label for="files">Choose tracks</label>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NNTune Drop Box</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" type="module"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>NNTune Drop Box</h1>
+        <p>Check a FLAC album’s audio and match its tags to MusicBrainz.</p>
+      </header>
+      <section id="drop" aria-labelledby="upload-title">
+        <h2 id="upload-title">Drop an album folder here</h2>
+        <p>
+          Disc subfolders are included. Up to 256 tracks and 2 GiB per album.
+        </p>
+        <div class="pickers">
+          <input id="folder" type="file" webkitdirectory multiple />
+          <label for="folder">Choose folder</label>
+          <input id="files" type="file" accept=".flac,audio/flac" multiple />
+          <label for="files">Choose tracks</label>
+        </div>
+      </section>
+      <div class="activity">
+        <p id="status" role="status" tabindex="-1"></p>
+        <button id="start" class="primary" type="button" hidden>
+          Prepare album
+        </button>
+        <button id="cancel" type="button" hidden>Cancel album</button>
       </div>
-    </section>
-    <div class="activity">
-      <p id="status" role="status" tabindex="-1"></p>
-      <button id="start" class="primary" type="button" hidden>Prepare album</button>
-      <button id="cancel" type="button" hidden>Cancel album</button>
-    </div>
-    <ul id="tracks" role="list" aria-label="Track upload progress" hidden></ul>
-    <section id="prepared" aria-labelledby="prepared-title" hidden>
-      <h2 id="prepared-title"></h2>
-      <p id="prepared-details"></p>
-      <p>Preparation only</p>
-    </section>
-    <section id="review" aria-labelledby="review-title" hidden>
-      <h2 id="review-title" tabindex="-1">Review MusicBrainz match</h2>
-      <p id="review-reason"></p>
-      <p>Choose a match or enter a release ID within five minutes. Keep this tab open to retry with the original files.</p>
-      <ul id="candidates" role="list"></ul>
-      <form id="override">
-        <label for="release-id">MusicBrainz release ID</label>
-        <input id="release-id" name="releaseId" required
-          pattern="[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
-          autocomplete="off" spellcheck="false">
-        <button>Retry with release ID</button>
-      </form>
-    </section>
-  </main>
-</body>
+      <ul
+        id="tracks"
+        role="list"
+        aria-label="Track upload progress"
+        hidden
+      ></ul>
+      <section id="prepared" aria-labelledby="prepared-title" hidden>
+        <h2 id="prepared-title"></h2>
+        <p id="prepared-details"></p>
+        <p>Preparation only</p>
+      </section>
+      <section id="review" aria-labelledby="review-title" hidden>
+        <h2 id="review-title" tabindex="-1">Review MusicBrainz match</h2>
+        <p id="review-reason"></p>
+        <p>
+          Choose a match or enter a release ID within five minutes. Keep this
+          tab open to retry with the original files.
+        </p>
+        <ul id="candidates" role="list"></ul>
+        <form id="override">
+          <label for="release-id">MusicBrainz release ID</label>
+          <input
+            id="release-id"
+            name="releaseId"
+            required
+            pattern="[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button>Retry with release ID</button>
+        </form>
+      </section>
+    </main>
+  </body>
 </html>

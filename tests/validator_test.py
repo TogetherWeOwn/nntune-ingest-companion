@@ -18,7 +18,9 @@ spec = importlib.util.spec_from_file_location("validate_flac", validator)
 flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(flac)
 
-spec = importlib.util.spec_from_file_location("dropbox_server", root / "container" / "server.py")
+spec = importlib.util.spec_from_file_location(
+    "dropbox_server", root / "container" / "server.py"
+)
 dropbox = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dropbox)
 
@@ -40,19 +42,41 @@ class DropboxProtocolTests(unittest.TestCase):
     def request(self, method, path, subject=None, body=None, headers=None):
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         try:
-            connection.request(method, path, body, {"X-Dropbox-Subject": subject or self.subject, **(headers or {})})
+            connection.request(
+                method,
+                path,
+                body,
+                {"X-Dropbox-Subject": subject or self.subject, **(headers or {})},
+            )
             response = connection.getresponse()
-            return response.status, response.getheader("Retry-After"), json.loads(response.read())
+            return (
+                response.status,
+                response.getheader("Retry-After"),
+                json.loads(response.read()),
+            )
         finally:
             connection.close()
 
     def stage(self, subject=None):
-        return self.request("PUT", self.batch + "/tracks/0", subject, b"abc", {
-            "X-Chunk-Offset": "0", "X-Track-Size": "3", "X-Chunk-SHA256": hashlib.sha256(b"abc").hexdigest(),
-        })
+        return self.request(
+            "PUT",
+            self.batch + "/tracks/0",
+            subject,
+            b"abc",
+            {
+                "X-Chunk-Offset": "0",
+                "X-Track-Size": "3",
+                "X-Chunk-SHA256": hashlib.sha256(b"abc").hexdigest(),
+            },
+        )
 
     def test_service_identity_and_batch_ownership(self):
-        for subject in ("service:", "service:bad:name", "service:" + "x" * 129, "browser.with.dot"):
+        for subject in (
+            "service:",
+            "service:bad:name",
+            "service:" + "x" * 129,
+            "browser.with.dot",
+        ):
             status, _, body = self.stage(subject)
             self.assertEqual((status, body["code"]), (403, "invalid_subject"))
         self.assertEqual(self.stage(), (200, None, {"received": 3}))
@@ -61,7 +85,9 @@ class DropboxProtocolTests(unittest.TestCase):
         self.assertEqual((status, retry, body["code"]), (409, "5", "batch_active"))
         status, _, body = self.request("DELETE", self.batch, "fixture")
         self.assertEqual((status, body["code"]), (410, "batch_expired"))
-        self.assertEqual(self.request("DELETE", self.batch), (200, None, {"status": "cancelled"}))
+        self.assertEqual(
+            self.request("DELETE", self.batch), (200, None, {"status": "cancelled"})
+        )
         self.assertIsNone(self.server.scratch.batch)
 
     def test_retry_hints_and_terminal_conflicts(self):
@@ -69,13 +95,19 @@ class DropboxProtocolTests(unittest.TestCase):
         with self.server.scratch.lock:
             status, retry, body = self.request("DELETE", self.batch)
         self.assertEqual((status, retry, body["code"]), (409, "1", "request_busy"))
-        status, retry, body = self.request("POST", self.batch + "/prepare", body=b'{"trackCount":2}')
-        self.assertEqual((status, retry, body["code"]), (409, None, "upload_incomplete"))
+        status, retry, body = self.request(
+            "POST", self.batch + "/prepare", body=b'{"trackCount":2}'
+        )
+        self.assertEqual(
+            (status, retry, body["code"]), (409, None, "upload_incomplete")
+        )
         self.assertIsNone(self.server.scratch.batch)
         self.server.scratch.stopping.set()
         for result in (self.stage(), self.request("GET", "/api/info")):
             status, retry, body = result
-            self.assertEqual((status, retry, body["code"]), (503, "5", "container_unavailable"))
+            self.assertEqual(
+                (status, retry, body["code"]), (503, "5", "container_unavailable")
+            )
 
 
 class ValidatorTests(unittest.TestCase):
@@ -91,21 +123,37 @@ class ValidatorTests(unittest.TestCase):
     def audio(self, filename, *tags, track="1", disc=None):
         path = self.path / filename
         subprocess.run(["flac", "--silent", "-o", path, self.wav], check=True)
-        fields = ["ALBUM=Test", "TITLE=Track", "ARTIST=Alice", f"TRACKNUMBER={track}", *tags]
+        fields = [
+            "ALBUM=Test",
+            "TITLE=Track",
+            "ARTIST=Alice",
+            f"TRACKNUMBER={track}",
+            *tags,
+        ]
         if disc is not None:
             fields.append(f"DISCNUMBER={disc}")
-        subprocess.run(["metaflac", *(f"--set-tag={field}" for field in fields), path], check=True)
+        subprocess.run(
+            ["metaflac", *(f"--set-tag={field}" for field in fields), path], check=True
+        )
         return path
 
     def test_preserves_distinct_artist_frames_and_deduplicates_identical_frames(self):
         mb_one = "11111111-aaaa-4444-8888-555555555555"
         mb_two = "22222222-aaaa-4444-8888-555555555555"
         path = self.audio(
-            "one.flac", "ARTIST=Alice", "artist=Bob", "ALBUMARTIST=Alice",
-            "ALBUMARTIST=Bob", "ALBUMARTIST=Alice",
-            f"MUSICBRAINZ_ARTISTID={mb_one}", f"MUSICBRAINZ_ARTISTID={mb_one.upper()}",
-            f"MUSICBRAINZ_ARTISTID={mb_two}", f"MUSICBRAINZ_ALBUMARTISTID={mb_one}",
-            f"MUSICBRAINZ_ALBUMARTISTID={mb_two}", "TITLE= Track ", "TRACKNUMBER=1",
+            "one.flac",
+            "ARTIST=Alice",
+            "artist=Bob",
+            "ALBUMARTIST=Alice",
+            "ALBUMARTIST=Bob",
+            "ALBUMARTIST=Alice",
+            f"MUSICBRAINZ_ARTISTID={mb_one}",
+            f"MUSICBRAINZ_ARTISTID={mb_one.upper()}",
+            f"MUSICBRAINZ_ARTISTID={mb_two}",
+            f"MUSICBRAINZ_ALBUMARTISTID={mb_one}",
+            f"MUSICBRAINZ_ALBUMARTISTID={mb_two}",
+            "TITLE= Track ",
+            "TRACKNUMBER=1",
         )
         report = flac.validate_track(path, fix_multivalue=True, skip_audio_test=False)
         self.assertFalse(report.errors)
@@ -117,10 +165,14 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(values["TITLE"], ["Track"])
         self.assertEqual(values["TRACKNUMBER"], ["1"])
         manifest = flac.build_manifest(self.path, [report])
-        self.assertEqual(manifest["tracks"][0]["multi_value_tags"], report.multi_value_fields)
+        self.assertEqual(
+            manifest["tracks"][0]["multi_value_tags"], report.multi_value_fields
+        )
 
     def test_singular_conflict_cannot_be_repaired(self):
-        path = self.audio("one.flac", "TITLE=Other title", "title=Track", "DISCNUMBER=2", disc="1")
+        path = self.audio(
+            "one.flac", "TITLE=Other title", "title=Track", "DISCNUMBER=2", disc="1"
+        )
         report = flac.validate_track(path, fix_multivalue=True, skip_audio_test=False)
         self.assertIn("Conflicting values for singular tag 'TITLE'", report.errors)
         self.assertIn("Conflicting values for singular tag 'DISCNUMBER'", report.errors)
@@ -132,12 +184,22 @@ class ValidatorTests(unittest.TestCase):
         third = self.audio("three.flac", track="1", disc="2/2")
         _, errors = flac.validate_album_directory(self.path, False, False)
         self.assertFalse(errors)
-        subprocess.run(["metaflac", "--remove-tag=DISCNUMBER", "--set-tag=DISCNUMBER=3", third], check=True)
+        subprocess.run(
+            ["metaflac", "--remove-tag=DISCNUMBER", "--set-tag=DISCNUMBER=3", third],
+            check=True,
+        )
         _, errors = flac.validate_album_directory(self.path, False, False)
-        self.assertTrue(any("Disc numbers must be contiguous" in error for error in errors))
-        subprocess.run(["metaflac", "--remove-tag=TRACKNUMBER", "--set-tag=TRACKNUMBER=5", third], check=True)
+        self.assertTrue(
+            any("Disc numbers must be contiguous" in error for error in errors)
+        )
+        subprocess.run(
+            ["metaflac", "--remove-tag=TRACKNUMBER", "--set-tag=TRACKNUMBER=5", third],
+            check=True,
+        )
         _, errors = flac.validate_album_directory(self.path, False, False)
-        self.assertTrue(any("Disc 3 track numbers must be contiguous" in error for error in errors))
+        self.assertTrue(
+            any("Disc 3 track numbers must be contiguous" in error for error in errors)
+        )
         subprocess.run(["metaflac", "--remove-tag=DISCNUMBER", third], check=True)
         _, errors = flac.validate_album_directory(self.path, False, False)
         self.assertTrue(any("Inconsistent DISCNUMBER" in error for error in errors))

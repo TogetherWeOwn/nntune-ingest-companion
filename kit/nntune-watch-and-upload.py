@@ -71,7 +71,9 @@ def find_album_dirs(root: Path) -> List[Path]:
     """Find leaf directories containing .flac files under root."""
     if not root.exists():
         return []
-    parents = {p.parent for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"}
+    parents = {
+        p.parent for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+    }
     return sorted(parents)
 
 
@@ -176,7 +178,9 @@ def upload_album_manifest(
     if dest.exists():
         dest = uploaded_dir / f"{album_dir.name}-{int(time.time())}"
     shutil.move(str(album_dir), str(dest))
-    (dest / ".nntune-uploaded").write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+    (dest / ".nntune-uploaded").write_text(
+        f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+    )
     print(f"[UPLOADED] {album_dir.name} -> {dest}")
     return True
 
@@ -235,23 +239,46 @@ def process_once(
 
         if mode == "upload":
             if not api_url or not api_token:
-                print("[ERROR] --mode upload requires NNTUNE_API_URL and NNTUNE_INGEST_TOKEN", file=sys.stderr)
+                print(
+                    "[ERROR] --mode upload requires NNTUNE_API_URL and NNTUNE_INGEST_TOKEN",
+                    file=sys.stderr,
+                )
                 return 1
-            upload_album_manifest(album_dir, manifest_path, api_url, api_token, uploaded_dir)
+            upload_album_manifest(
+                album_dir, manifest_path, api_url, api_token, uploaded_dir
+            )
 
     return 1 if failures else 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Watch inbox/ FLAC drop folder and prepare/upload to NNTune.")
-    parser.add_argument("--data-dir", type=Path, default=Path("/data"), help="Root containing inbox/ready/needs-review/uploaded")
+    parser = argparse.ArgumentParser(
+        description="Watch inbox/ FLAC drop folder and prepare/upload to NNTune."
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("/data"),
+        help="Root containing inbox/ready/needs-review/uploaded",
+    )
     parser.add_argument("--beets-config", type=Path, default=DEFAULT_BEETS_CONFIG)
     parser.add_argument("--validator", type=Path, default=DEFAULT_VALIDATOR)
     parser.add_argument("--mode", choices=("prep-only", "upload"), default="prep-only")
-    parser.add_argument("--skip-beets", action="store_true", help="Skip beets stage and validate ready/ directly")
+    parser.add_argument(
+        "--skip-beets",
+        action="store_true",
+        help="Skip beets stage and validate ready/ directly",
+    )
     parser.add_argument("--once", action="store_true", help="Run one pass and exit")
-    parser.add_argument("--interval", type=float, default=10.0, help="Poll interval in seconds")
-    parser.add_argument("--settle-seconds", type=float, default=5.0, help="Seconds of quiet before importing dropped files")
+    parser.add_argument(
+        "--interval", type=float, default=10.0, help="Poll interval in seconds"
+    )
+    parser.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=5.0,
+        help="Seconds of quiet before importing dropped files",
+    )
     args = parser.parse_args()
 
     root = args.data_dir.resolve()

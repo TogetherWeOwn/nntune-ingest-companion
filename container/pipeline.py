@@ -37,15 +37,25 @@ def describe(match):
         "id": info.album_id,
         "title": (info.album or "")[:300],
         "artist": (info.artist or "")[:300],
-        "edition": ", ".join(str(x)[:100] for x in (
-            info.year, info.country, info.media, info.albumdisambig, info.catalognum,
-        ) if x),
+        "edition": ", ".join(
+            str(x)[:100]
+            for x in (
+                info.year,
+                info.country,
+                info.media,
+                info.albumdisambig,
+                info.catalognum,
+            )
+            if x
+        ),
         "tracks": len(info.tracks),
     }
 
 
 def find_matches(items, release_id, key):
-    config["plugins"] = ["musicbrainz", "chroma"] if key and not release_id else ["musicbrainz"]
+    config["plugins"] = (
+        ["musicbrainz", "chroma"] if key and not release_id else ["musicbrainz"]
+    )
     config["per_disc_numbering"] = True
     config["artist_credit"] = True
     config["match"]["strong_rec_thresh"] = 0.10
@@ -58,7 +68,9 @@ def find_matches(items, release_id, key):
         # Pinned beets uses the plugin's app key for lookups and its config key for submissions.
         chroma.API_KEY = key
         chroma.acoustid.set_base_url("https://api.acoustid.org/v2/")
-        chroma.acoustid.fingerprint_file = partial(chroma.acoustid.fingerprint_file, force_fpcalc=True)
+        chroma.acoustid.fingerprint_file = partial(
+            chroma.acoustid.fingerprint_file, force_fpcalc=True
+        )
         for item in items:
             chroma.acoustid_match(logging.getLogger("beets"), item.path)
 
@@ -75,8 +87,10 @@ def review_reason(proposal, release_id):
     if release_id and first.info.album_id != release_id:
         return "MusicBrainz returned a different release ID. Choose the exact edition and retry."
     if first.extra_items or first.extra_tracks:
-        return (f"Beets could not map the complete album: {len(first.extra_items)} uploaded "
-                f"track(s) unmatched and {len(first.extra_tracks)} release track(s) missing.")
+        return (
+            f"Beets could not map the complete album: {len(first.extra_items)} uploaded "
+            f"track(s) unmatched and {len(first.extra_tracks)} release track(s) missing."
+        )
     if not release_id:
         if len(proposal.candidates) > 1:
             gap = proposal.candidates[1].distance - first.distance
@@ -92,13 +106,20 @@ def fetch_cover(release_id):
     url = f"https://coverartarchive.org/release/{release_id}/front-500"
     try:
         for _ in range(4):
-            with requests.get(url, stream=True, timeout=(5, 10), allow_redirects=False) as response:
+            with requests.get(
+                url, stream=True, timeout=(5, 10), allow_redirects=False
+            ) as response:
                 if response.is_redirect:
                     url = urljoin(url, response.headers["Location"])
                     target = urlsplit(url)
-                    if (target.scheme != "https" or not target.hostname
-                            or not (target.hostname in {"coverartarchive.org", "archive.org"}
-                                    or target.hostname.endswith(".archive.org"))):
+                    if (
+                        target.scheme != "https"
+                        or not target.hostname
+                        or not (
+                            target.hostname in {"coverartarchive.org", "archive.org"}
+                            or target.hostname.endswith(".archive.org")
+                        )
+                    ):
                         return None
                     continue
                 response.raise_for_status()
@@ -115,9 +136,20 @@ def fetch_cover(release_id):
                     image.verify()
                 picture = Picture()
                 picture.type, picture.mime = 3, mime
-                picture.width, picture.height, picture.data = width, height, data.getvalue()
+                picture.width, picture.height, picture.data = (
+                    width,
+                    height,
+                    data.getvalue(),
+                )
                 return picture
-    except (requests.RequestException, UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError, ValueError):
+    except (
+        requests.RequestException,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        SyntaxError,
+        ValueError,
+    ):
         return None
     return None
 
@@ -131,7 +163,10 @@ def write_flac(item, picture):
         ("ARTIST", item.artists or [item.artist]),
         ("ALBUMARTIST", item.albumartists or [item.albumartist]),
         ("MUSICBRAINZ_ARTISTID", item.mb_artistids or [item.mb_artistid]),
-        ("MUSICBRAINZ_ALBUMARTISTID", item.mb_albumartistids or [item.mb_albumartistid]),
+        (
+            "MUSICBRAINZ_ALBUMARTISTID",
+            item.mb_albumartistids or [item.mb_albumartistid],
+        ),
     ):
         audio[tag] = list(dict.fromkeys(value for value in values if value))
     audio.clear_pictures()
@@ -161,9 +196,15 @@ def prepare(path, release_id, acoustid_key):
     proposal = find_matches(items, release_id, acoustid_key)
     reason = review_reason(proposal, release_id)
     if reason:
-        return {"status": "needs-review", "reason": reason, "candidates": [
-            describe(match) for match in proposal.candidates if UUID_RE.fullmatch(match.info.album_id or "")
-        ]}
+        return {
+            "status": "needs-review",
+            "reason": reason,
+            "candidates": [
+                describe(match)
+                for match in proposal.candidates
+                if UUID_RE.fullmatch(match.info.album_id or "")
+            ],
+        }
 
     match = proposal.candidates[0]
     if not UUID_RE.fullmatch(match.info.album_id or ""):
@@ -177,15 +218,29 @@ def prepare(path, release_id, acoustid_key):
     for item in items:
         write_flac(item, picture)
 
-    reports, errors = validate_album_directory(path, fix_multivalue=True, skip_audio_test=True)
-    errors.extend(f"Track {int(report.path.stem) + 1}: {error}" for report in reports for error in report.errors)
+    reports, errors = validate_album_directory(
+        path, fix_multivalue=True, skip_audio_test=True
+    )
+    errors.extend(
+        f"Track {int(report.path.stem) + 1}: {error}"
+        for report in reports
+        for error in report.errors
+    )
     if errors:
         raise BadAlbum(f"Prepared tags failed validation: {errors[0]}")
-    if any(report.clean_fields.get("MUSICBRAINZ_ALBUMID") != match.info.album_id.lower() for report in reports):
-        raise BadAlbum("Prepared tags do not contain the selected MusicBrainz release ID on every track.")
+    if any(
+        report.clean_fields.get("MUSICBRAINZ_ALBUMID") != match.info.album_id.lower()
+        for report in reports
+    ):
+        raise BadAlbum(
+            "Prepared tags do not contain the selected MusicBrainz release ID on every track."
+        )
     return {
-        "status": "prepared", "mode": "prep-only", "trackCount": len(reports),
-        "release": describe(match), "coverEmbedded": picture is not None,
+        "status": "prepared",
+        "mode": "prep-only",
+        "trackCount": len(reports),
+        "release": describe(match),
+        "coverEmbedded": picture is not None,
     }
 
 
@@ -198,7 +253,11 @@ def main():
     except BadAlbum as exc:
         result = {"status": "failed", "reason": str(exc)}
     except requests.RequestException:
-        result = {"status": "needs-review", "reason": "MusicBrainz lookup failed. Retry with a release ID.", "candidates": []}
+        result = {
+            "status": "needs-review",
+            "reason": "MusicBrainz lookup failed. Retry with a release ID.",
+            "candidates": [],
+        }
     # Phase B plugs in here while the validated album still exists. Phase A
     # returns preparation metadata only. The HTTP process owns the scratch lifetime.
     (path / "result.json").write_text(json.dumps(result), encoding="utf-8")

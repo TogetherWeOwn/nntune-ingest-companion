@@ -41,8 +41,15 @@ MBID_FIELDS = {
     "MUSICBRAINZ_ALBUMID",
     "MUSICBRAINZ_TRACKID",
 }
-MULTI_VALUE_FIELDS = {"ARTIST", "ALBUMARTIST", "MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_ALBUMARTISTID"}
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MULTI_VALUE_FIELDS = {
+    "ARTIST",
+    "ALBUMARTIST",
+    "MUSICBRAINZ_ARTISTID",
+    "MUSICBRAINZ_ALBUMARTISTID",
+}
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 @dataclass
@@ -61,13 +68,17 @@ class TrackReport:
 
 
 def has_control_char(text: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 or (0x80 <= ord(ch) <= 0x9F) for ch in text)
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or (0x80 <= ord(ch) <= 0x9F) for ch in text
+    )
 
 
 def parse_position(raw: str) -> Optional[int]:
     """Parse positive integer N or N/T (1 <= N <= T), matching NNTune's position()."""
     parts = raw.split("/")
-    if len(parts) > 2 or any(not part.isascii() or not part.isdecimal() for part in parts):
+    if len(parts) > 2 or any(
+        not part.isascii() or not part.isdecimal() for part in parts
+    ):
         return None
     # Strip leading zeros before converting and enforce the parser's i32 range.
     digits = [part.lstrip("0") or "0" for part in parts]
@@ -103,7 +114,9 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     count = struct.unpack_from("<I", body, pos)[0]
     pos += 4
     if count > MAX_BLOCKS_AND_COMMENTS:
-        raise ValueError(f"Vorbis comment count {count} exceeds limit {MAX_BLOCKS_AND_COMMENTS}")
+        raise ValueError(
+            f"Vorbis comment count {count} exceeds limit {MAX_BLOCKS_AND_COMMENTS}"
+        )
 
     found: Dict[str, List[str]] = {}
     field_lookup = {name: name for name in NNTUNE_FIELDS}
@@ -130,7 +143,9 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     return found
 
 
-def read_flac_metadata(path: Path, *, require_comments: bool = True) -> Tuple[Optional[int], Dict[str, List[str]]]:
+def read_flac_metadata(
+    path: Path, *, require_comments: bool = True
+) -> Tuple[Optional[int], Dict[str, List[str]]]:
     """Read the bounded FLAC prefix and reject malformed metadata blocks."""
     with path.open("rb") as fh:
         prefix = fh.read(MAX_TAG_PREFIX_BYTES)
@@ -144,14 +159,18 @@ def read_flac_metadata(path: Path, *, require_comments: bool = True) -> Tuple[Op
 
     for index in range(MAX_BLOCKS_AND_COMMENTS):
         if pos + 4 > len(prefix):
-            raise ValueError("Incomplete FLAC metadata block header within 8 MiB prefix")
+            raise ValueError(
+                "Incomplete FLAC metadata block header within 8 MiB prefix"
+            )
         header0, b1, b2, b3 = prefix[pos : pos + 4]
         pos += 4
         is_last = bool(header0 & 0x80)
         kind = header0 & 0x7F
         length = (b1 << 16) | (b2 << 8) | b3
         if pos + length > len(prefix) or pos + length > MAX_TAG_PREFIX_BYTES:
-            raise ValueError(f"Metadata block exceeds 8 MiB prefix limit (offset {pos + length})")
+            raise ValueError(
+                f"Metadata block exceeds 8 MiB prefix limit (offset {pos + length})"
+            )
         body = prefix[pos : pos + length]
         pos += length
 
@@ -168,7 +187,9 @@ def read_flac_metadata(path: Path, *, require_comments: bool = True) -> Tuple[Op
             duration_ms = (samples * 1000 // rate) if samples > 0 else None
         elif kind == 4:
             if seen_comments:
-                raise ValueError("Multiple VORBIS_COMMENT blocks present (NNTune refuses)")
+                raise ValueError(
+                    "Multiple VORBIS_COMMENT blocks present (NNTune refuses)"
+                )
             fields = parse_vorbis_comments(body)
             seen_comments = True
 
@@ -193,7 +214,9 @@ def verify_flac_audio(path: Path) -> Optional[str]:
     return None
 
 
-def normalize_fields(raw_fields: Dict[str, List[str]]) -> Tuple[Dict[str, List[str]], List[str]]:
+def normalize_fields(
+    raw_fields: Dict[str, List[str]],
+) -> Tuple[Dict[str, List[str]], List[str]]:
     """Keep valid artist frames in order and reject ambiguous singular claims."""
     normalized = {}
     errors = []
@@ -202,8 +225,12 @@ def normalize_fields(raw_fields: Dict[str, List[str]]) -> Tuple[Dict[str, List[s
         invalid = False
         for raw in values:
             value = raw.strip()
-            if (not value or len(value.encode("utf-8")) > MAX_TEXT_BYTES or has_control_char(raw)
-                    or (key in MBID_FIELDS and not UUID_RE.fullmatch(value))):
+            if (
+                not value
+                or len(value.encode("utf-8")) > MAX_TEXT_BYTES
+                or has_control_char(raw)
+                or (key in MBID_FIELDS and not UUID_RE.fullmatch(value))
+            ):
                 invalid = True
                 continue
             cleaned.append(value.lower() if key in MBID_FIELDS else value)
@@ -218,25 +245,41 @@ def normalize_fields(raw_fields: Dict[str, List[str]]) -> Tuple[Dict[str, List[s
     return normalized, errors
 
 
-def deduplicate_tags(path: Path, raw_fields: Dict[str, List[str]], normalized: Dict[str, List[str]]) -> List[str]:
+def deduplicate_tags(
+    path: Path, raw_fields: Dict[str, List[str]], normalized: Dict[str, List[str]]
+) -> List[str]:
     """Rewrite repeated frames without joining distinct values or dropping valid credits."""
     updated = {
-        key: normalized.get(key, []) for key, values in raw_fields.items()
+        key: normalized.get(key, [])
+        for key, values in raw_fields.items()
         if len(values) > 1 and values != normalized.get(key, [])
     }
     if updated:
-        lines = "".join(f"{key}={value}\n" for key, values in updated.items() for value in values)
+        lines = "".join(
+            f"{key}={value}\n" for key, values in updated.items() for value in values
+        )
         subprocess.run(
-            ["metaflac", *(f"--remove-tag={key}" for key in updated), "--import-tags-from=-", str(path)],
-            input=lines.encode("utf-8"), capture_output=True, check=True,
+            [
+                "metaflac",
+                *(f"--remove-tag={key}" for key in updated),
+                "--import-tags-from=-",
+                str(path),
+            ],
+            input=lines.encode("utf-8"),
+            capture_output=True,
+            check=True,
             env={**os.environ, "LC_ALL": "C.UTF-8"},
         )
     return list(updated)
 
 
-def validate_track(path: Path, fix_multivalue: bool, skip_audio_test: bool) -> TrackReport:
+def validate_track(
+    path: Path, fix_multivalue: bool, skip_audio_test: bool
+) -> TrackReport:
     sha256, size = compute_sha256_and_size(path)
-    report = TrackReport(path=path, file_bytes=size, content_sha256=sha256, duration_ms=None)
+    report = TrackReport(
+        path=path, file_bytes=size, content_sha256=sha256, duration_ms=None
+    )
 
     if not skip_audio_test:
         audio_err = verify_flac_audio(path)
@@ -266,44 +309,63 @@ def validate_track(path: Path, fix_multivalue: bool, skip_audio_test: bool) -> T
     report.duration_ms = duration_ms
     report.raw_fields = raw_fields
     report.clean_fields = {key: values[0] for key, values in normalized.items()}
-    report.multi_value_fields = {key: values for key, values in normalized.items() if key in MULTI_VALUE_FIELDS}
+    report.multi_value_fields = {
+        key: values for key, values in normalized.items() if key in MULTI_VALUE_FIELDS
+    }
 
     for required in ("TITLE", "ALBUM", "ARTIST"):
         if required not in report.clean_fields:
             report.errors.append(f"Missing required tag '{required}'")
 
     if "ALBUMARTIST" not in report.clean_fields:
-        report.warnings.append("ALBUMARTIST absent (recommended for compilations and consistent album grouping)")
+        report.warnings.append(
+            "ALBUMARTIST absent (recommended for compilations and consistent album grouping)"
+        )
 
     for mb_req in ("MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_TRACKID"):
         if mb_req not in report.clean_fields:
-            report.warnings.append(f"Missing {mb_req} (auto-publish matching works best with MusicBrainz IDs)")
+            report.warnings.append(
+                f"Missing {mb_req} (auto-publish matching works best with MusicBrainz IDs)"
+            )
 
     if "TRACKNUMBER" not in report.clean_fields:
         report.errors.append("Missing TRACKNUMBER")
     else:
         tno = parse_position(report.clean_fields["TRACKNUMBER"])
         if tno is None:
-            report.errors.append(f"Invalid TRACKNUMBER: {report.clean_fields['TRACKNUMBER']!r}")
+            report.errors.append(
+                f"Invalid TRACKNUMBER: {report.clean_fields['TRACKNUMBER']!r}"
+            )
         else:
             report.track_no = tno
 
     if "DISCNUMBER" in report.clean_fields:
         dno = parse_position(report.clean_fields["DISCNUMBER"])
         if dno is None:
-            report.errors.append(f"Invalid DISCNUMBER: {report.clean_fields['DISCNUMBER']!r}")
+            report.errors.append(
+                f"Invalid DISCNUMBER: {report.clean_fields['DISCNUMBER']!r}"
+            )
         else:
             report.disc_no = dno
 
     return report
 
 
-def validate_album_directory(album_dir: Path, fix_multivalue: bool, skip_audio_test: bool) -> Tuple[List[TrackReport], List[str]]:
-    flacs = sorted(p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac")
+def validate_album_directory(
+    album_dir: Path, fix_multivalue: bool, skip_audio_test: bool
+) -> Tuple[List[TrackReport], List[str]]:
+    flacs = sorted(
+        p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+    )
     if not flacs:
         return [], [f"No .flac files found under {album_dir}"]
 
-    reports = [validate_track(p, fix_multivalue=fix_multivalue, skip_audio_test=skip_audio_test) for p in flacs]
+    reports = [
+        validate_track(
+            p, fix_multivalue=fix_multivalue, skip_audio_test=skip_audio_test
+        )
+        for p in flacs
+    ]
     album_errors: List[str] = []
 
     disc_values = [r.disc_no for r in reports]
@@ -314,9 +376,15 @@ def validate_album_directory(album_dir: Path, fix_multivalue: bool, skip_audio_t
             "Inconsistent DISCNUMBER tags: either set DISCNUMBER on every track or omit it on all tracks of a single-disc album"
         )
 
-    album_mbids = {r.clean_fields["MUSICBRAINZ_ALBUMID"].lower() for r in reports if "MUSICBRAINZ_ALBUMID" in r.clean_fields}
+    album_mbids = {
+        r.clean_fields["MUSICBRAINZ_ALBUMID"].lower()
+        for r in reports
+        if "MUSICBRAINZ_ALBUMID" in r.clean_fields
+    }
     if len(album_mbids) > 1:
-        album_errors.append(f"Multiple distinct MUSICBRAINZ_ALBUMID values in one folder: {sorted(album_mbids)}")
+        album_errors.append(
+            f"Multiple distinct MUSICBRAINZ_ALBUMID values in one folder: {sorted(album_mbids)}"
+        )
 
     # Group by disc (implicit 1 when no track carries DISCNUMBER) and verify contiguous 1..D and 1..N
     if all(r.track_no is not None for r in reports) and not (any_disc and not all_disc):
@@ -326,7 +394,9 @@ def validate_album_directory(album_dir: Path, fix_multivalue: bool, skip_audio_t
 
         discs = sorted(by_disc)
         if discs != list(range(1, len(discs) + 1)):
-            album_errors.append(f"Disc numbers must be contiguous starting at 1; found {discs}")
+            album_errors.append(
+                f"Disc numbers must be contiguous starting at 1; found {discs}"
+            )
 
         for disc, tracks in sorted(by_disc.items()):
             nums = sorted(t.track_no for t in tracks if t.track_no is not None)
@@ -341,17 +411,34 @@ def validate_album_directory(album_dir: Path, fix_multivalue: bool, skip_audio_t
 
 def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, object]:
     """Produce a deterministic manifest matching NNTune's ingest session & metadata contract."""
-    ordered = sorted(reports, key=lambda r: (r.disc_no or 1, r.track_no or 0, str(r.path)))
-    album_id = next((r.clean_fields.get("MUSICBRAINZ_ALBUMID") for r in ordered if "MUSICBRAINZ_ALBUMID" in r.clean_fields), None)
-    album_title = next((r.clean_fields.get("ALBUM") for r in ordered if "ALBUM" in r.clean_fields), album_dir.name)
+    ordered = sorted(
+        reports, key=lambda r: (r.disc_no or 1, r.track_no or 0, str(r.path))
+    )
+    album_id = next(
+        (
+            r.clean_fields.get("MUSICBRAINZ_ALBUMID")
+            for r in ordered
+            if "MUSICBRAINZ_ALBUMID" in r.clean_fields
+        ),
+        None,
+    )
+    album_title = next(
+        (r.clean_fields.get("ALBUM") for r in ordered if "ALBUM" in r.clean_fields),
+        album_dir.name,
+    )
     album_artist = next(
-        (r.clean_fields.get("ALBUMARTIST") or r.clean_fields.get("ARTIST") for r in ordered),
+        (
+            r.clean_fields.get("ALBUMARTIST") or r.clean_fields.get("ARTIST")
+            for r in ordered
+        ),
         None,
     )
 
     tracks_payload = []
     for r in ordered:
-        idem_seed = f"nntune-ingest-v1|{r.content_sha256}|{r.file_bytes}".encode("utf-8")
+        idem_seed = f"nntune-ingest-v1|{r.content_sha256}|{r.file_bytes}".encode(
+            "utf-8"
+        )
         tracks_payload.append(
             {
                 "filename": str(r.path.relative_to(album_dir)),
@@ -378,11 +465,25 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate FLAC album tags and numbering for NNTune.")
-    parser.add_argument("album_dir", type=Path, help="Path to an album folder containing .flac files")
-    parser.add_argument("--fix-multivalue", action="store_true", help="Deduplicate repeated tag values with metaflac")
-    parser.add_argument("--skip-audio-test", action="store_true", help="Skip `flac -t` integrity check (metadata-only)")
-    parser.add_argument("--manifest", type=Path, help="Optional output path for nntune-manifest.json")
+    parser = argparse.ArgumentParser(
+        description="Validate FLAC album tags and numbering for NNTune."
+    )
+    parser.add_argument(
+        "album_dir", type=Path, help="Path to an album folder containing .flac files"
+    )
+    parser.add_argument(
+        "--fix-multivalue",
+        action="store_true",
+        help="Deduplicate repeated tag values with metaflac",
+    )
+    parser.add_argument(
+        "--skip-audio-test",
+        action="store_true",
+        help="Skip `flac -t` integrity check (metadata-only)",
+    )
+    parser.add_argument(
+        "--manifest", type=Path, help="Optional output path for nntune-manifest.json"
+    )
     args = parser.parse_args()
 
     album_dir = args.album_dir.resolve()
@@ -391,7 +492,9 @@ def main() -> int:
         return 1
 
     reports, album_errors = validate_album_directory(
-        album_dir, fix_multivalue=args.fix_multivalue, skip_audio_test=args.skip_audio_test
+        album_dir,
+        fix_multivalue=args.fix_multivalue,
+        skip_audio_test=args.skip_audio_test,
     )
 
     had_errors = bool(album_errors)

@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 CHUNK_BYTES = 32 * 1024 * 1024
-TRACK_BYTES = 1024 ** 3
+TRACK_BYTES = 1024**3
 MAX_RESPONSE = 1024 * 1024
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
@@ -41,13 +41,25 @@ class Client:
             parts = urlsplit(url)
             port = parts.port
         except ValueError:
-            raise ClientError("invalid_url", "Use the drop box's HTTPS origin.") from None
-        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-                or parts.path not in ("", "/") or "?" in url or "#" in url or port == 0
-                or any(char.isspace() or ord(char) < 32 for char in url)):
+            raise ClientError(
+                "invalid_url", "Use the drop box's HTTPS origin."
+            ) from None
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.path not in ("", "/")
+            or "?" in url
+            or "#" in url
+            or port == 0
+            or any(char.isspace() or ord(char) < 32 for char in url)
+        ):
             raise ClientError("invalid_url", "Use the drop box's HTTPS origin.")
         if any(not re.fullmatch(r"[!-~]+", value) for value in (client_id, secret)):
-            raise ClientError("missing_credentials", "Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.")
+            raise ClientError(
+                "missing_credentials",
+                "Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.",
+            )
         self.url = url.rstrip("/")
         host = parts.hostname
         if ":" in host:
@@ -82,54 +94,99 @@ class Client:
                     retry_after = response.headers.get("Retry-After", "")
                     raw = response.read(MAX_RESPONSE + 1)
                     result = None
-                    if len(raw) <= MAX_RESPONSE and response.headers.get_content_type() == "application/json":
+                    if (
+                        len(raw) <= MAX_RESPONSE
+                        and response.headers.get_content_type() == "application/json"
+                    ):
                         try:
                             result = json.loads(raw)
                         except (ValueError, RecursionError):
                             pass
             except (URLError, OSError, http.client.HTTPException) as exc:
                 cause = exc.reason if isinstance(exc, URLError) else exc
-                if method in ("GET", "PUT") and attempt + 1 < attempts and isinstance(
-                    cause, (ConnectionError, TimeoutError, http.client.IncompleteRead)
+                if (
+                    method in ("GET", "PUT")
+                    and attempt + 1 < attempts
+                    and isinstance(
+                        cause,
+                        (ConnectionError, TimeoutError, http.client.IncompleteRead),
+                    )
                 ):
                     time.sleep(backoff)
                     continue
-                raise ClientError("connection_error", "The drop-box response could not be read.") from None
+                raise ClientError(
+                    "connection_error", "The drop-box response could not be read."
+                ) from None
 
             if not isinstance(result, dict):
                 result = {}
             if status == 200 and result:
                 return result
             code = result.get("code")
-            retryable = status == 503 or (status == 409 and code in ("batch_active", "request_busy"))
+            retryable = status == 503 or (
+                status == 409 and code in ("batch_active", "request_busy")
+            )
             if retryable and attempt + 1 < attempts:
-                delay = int(retry_after) if re.fullmatch(r"[0-9]{1,6}", retry_after) else backoff
+                delay = (
+                    int(retry_after)
+                    if re.fullmatch(r"[0-9]{1,6}", retry_after)
+                    else backoff
+                )
                 time.sleep(min(delay, 60))
                 continue
             if status == 200:
-                raise ClientError("invalid_response", "Expected a JSON object from the drop box.", status)
+                raise ClientError(
+                    "invalid_response",
+                    "Expected a JSON object from the drop box.",
+                    status,
+                )
             reason = result.get("reason")
             if 300 <= status < 400:
                 reason = "The drop box redirected the request. Confirm the origin and Access service token."
-            raise ClientError(code or "http_error", reason or f"Drop box returned HTTP {status}.", status)
+            raise ClientError(
+                code or "http_error",
+                reason or f"Drop box returned HTTP {status}.",
+                status,
+            )
 
 
 def album_tracks(folder):
     if not folder.is_dir():
-        raise ClientError("invalid_album", "Provide an album directory containing FLAC tracks.")
+        raise ClientError(
+            "invalid_album", "Provide an album directory containing FLAC tracks."
+        )
 
     def sort_key(path):
         name = path.relative_to(folder).as_posix().casefold()
-        return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"([0-9]+)", name))], path.as_posix()
+        return [
+            int(part) if i % 2 else part
+            for i, part in enumerate(re.split(r"([0-9]+)", name))
+        ], path.as_posix()
 
-    files = sorted((path for path in folder.rglob("*") if path.suffix.casefold() == ".flac"
-                    and not any(part == "__MACOSX" or part.startswith("._") for part in path.relative_to(folder).parts)
-                    and not path.is_symlink() and path.is_file()), key=sort_key)
+    files = sorted(
+        (
+            path
+            for path in folder.rglob("*")
+            if path.suffix.casefold() == ".flac"
+            and not any(
+                part == "__MACOSX" or part.startswith("._")
+                for part in path.relative_to(folder).parts
+            )
+            and not path.is_symlink()
+            and path.is_file()
+        ),
+        key=sort_key,
+    )
     tracks = [(path, path.stat().st_size) for path in files]
-    if not 1 <= len(tracks) <= 256 or any(not 1 <= size <= TRACK_BYTES for _, size in tracks) or sum(
-        size for _, size in tracks
-    ) > 2 * TRACK_BYTES:
-        raise ClientError("invalid_album", "Use 1–256 FLAC tracks, up to 1 GiB per track and 2 GiB per album.")
+    if (
+        not 1 <= len(tracks) <= 256
+        or any(not 1 <= size <= TRACK_BYTES for _, size in tracks)
+        or sum(size for _, size in tracks) > 2 * TRACK_BYTES
+    ):
+        raise ClientError(
+            "invalid_album",
+            "Use 1–256 FLAC tracks, up to 1 GiB per track and 2 GiB per album.",
+        )
     return tracks
 
 
@@ -144,30 +201,58 @@ def upload_album(client, folder, release):
                     length = min(CHUNK_BYTES, size - offset)
                     data = source.read(length)
                     if len(data) != length:
-                        raise ClientError("track_changed", f"{path.name} changed size during upload.")
-                    chunk = client.request("PUT", f"{base}/tracks/{index}", data, {
-                        "Content-Type": "application/octet-stream",
-                        "X-Chunk-Offset": str(offset), "X-Track-Size": str(size),
-                        "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
-                    })
+                        raise ClientError(
+                            "track_changed", f"{path.name} changed size during upload."
+                        )
+                    chunk = client.request(
+                        "PUT",
+                        f"{base}/tracks/{index}",
+                        data,
+                        {
+                            "Content-Type": "application/octet-stream",
+                            "X-Chunk-Offset": str(offset),
+                            "X-Track-Size": str(size),
+                            "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
+                        },
+                    )
                     if chunk.get("received") != offset + length:
-                        raise ClientError("invalid_response", "The drop box did not acknowledge the uploaded chunk.")
+                        raise ClientError(
+                            "invalid_response",
+                            "The drop box did not acknowledge the uploaded chunk.",
+                        )
                 if source.read(1):
-                    raise ClientError("track_changed", f"{path.name} changed size during upload.")
+                    raise ClientError(
+                        "track_changed", f"{path.name} changed size during upload."
+                    )
         payload = {"trackCount": len(tracks)}
         if release:
             payload["mb_release_id"] = release
-        result = client.request("POST", f"{base}/prepare", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+        result = client.request(
+            "POST",
+            f"{base}/prepare",
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json"},
+        )
         if result.get("status") not in ("prepared", "needs-review", "failed"):
-            raise ClientError("invalid_response", "The drop box did not return a preparation result.")
+            raise ClientError(
+                "invalid_response", "The drop box did not return a preparation result."
+            )
     except (ClientError, OSError, KeyboardInterrupt) as exc:
         try:
-            client.request("DELETE", base, retries=None if isinstance(exc, KeyboardInterrupt) else 0)
+            client.request(
+                "DELETE",
+                base,
+                retries=None if isinstance(exc, KeyboardInterrupt) else 0,
+            )
         except ClientError:
             pass
         if isinstance(exc, KeyboardInterrupt):
             raise
-        result = exc.result if isinstance(exc, ClientError) else {"status": "failed", "code": "local_io", "reason": str(exc)}
+        result = (
+            exc.result
+            if isinstance(exc, ClientError)
+            else {"status": "failed", "code": "local_io", "reason": str(exc)}
+        )
     return {**result, "folder": str(folder), "batchId": batch}
 
 
@@ -188,22 +273,45 @@ def print_result(result, as_json):
             print(f"  {album['reason']}")
         if album["status"] == "needs-review":
             for candidate in album["candidates"]:
-                print(f"  {candidate['id']}  {candidate['artist']} — {candidate['title']}  {candidate['edition']}")
-            print("  Upload this folder again with --mb-release-id and the chosen UUID.")
+                print(
+                    f"  {candidate['id']}  {candidate['artist']} — {candidate['title']}  {candidate['edition']}"
+                )
+            print(
+                "  Upload this folder again with --mb-release-id and the chosen UUID."
+            )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.getenv("DROPBOX_URL", ""), help="HTTPS origin (or set DROPBOX_URL)")
+    parser.add_argument(
+        "--url",
+        default=os.getenv("DROPBOX_URL", ""),
+        help="HTTPS origin (or set DROPBOX_URL)",
+    )
     parser.add_argument("--json", action="store_true", help="emit a single JSON result")
-    parser.add_argument("--retries", type=int, default=8, help="retries per request on busy or unavailable responses (default 8)")
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=8,
+        help="retries per request on busy or unavailable responses (default 8)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     info = commands.add_parser("info", help="read drop-box capabilities")
-    info.add_argument("--wake", action="store_true", help="start the container and check readiness")
-    upload = commands.add_parser("upload", help="upload and prepare one or more album folders")
+    info.add_argument(
+        "--wake", action="store_true", help="start the container and check readiness"
+    )
+    upload = commands.add_parser(
+        "upload", help="upload and prepare one or more album folders"
+    )
     upload.add_argument("folders", nargs="+", type=Path)
-    upload.add_argument("--mb-release-id", type=uuid_arg, help="choose a MusicBrainz release for one album")
-    commands.add_parser("cancel", help="wipe a staged batch").add_argument("batch", type=uuid_arg)
+    upload.add_argument(
+        "--mb-release-id",
+        type=uuid_arg,
+        help="choose a MusicBrainz release for one album",
+    )
+    commands.add_parser("cancel", help="wipe a staged batch").add_argument(
+        "batch", type=uuid_arg
+    )
     args = parser.parse_args(argv)
     if args.retries < 0:
         parser.error("--retries must be nonnegative")
@@ -211,9 +319,16 @@ def main(argv=None):
         parser.error("--mb-release-id requires exactly one album folder")
 
     try:
-        client = Client(args.url, os.getenv("CF_ACCESS_CLIENT_ID", ""), os.getenv("CF_ACCESS_CLIENT_SECRET", ""), args.retries)
+        client = Client(
+            args.url,
+            os.getenv("CF_ACCESS_CLIENT_ID", ""),
+            os.getenv("CF_ACCESS_CLIENT_SECRET", ""),
+            args.retries,
+        )
         if args.command == "info":
-            result = client.request("GET", "/api/info?wake=1" if args.wake else "/api/info")
+            result = client.request(
+                "GET", "/api/info?wake=1" if args.wake else "/api/info"
+            )
         elif args.command == "cancel":
             result = client.request("DELETE", f"/api/batches/{args.batch}")
         else:
@@ -222,10 +337,24 @@ def main(argv=None):
                 try:
                     albums.append(upload_album(client, folder, args.mb_release_id))
                 except (ClientError, OSError) as exc:
-                    failure = exc.result if isinstance(exc, ClientError) else {"status": "failed", "code": "local_io", "reason": str(exc)}
+                    failure = (
+                        exc.result
+                        if isinstance(exc, ClientError)
+                        else {
+                            "status": "failed",
+                            "code": "local_io",
+                            "reason": str(exc),
+                        }
+                    )
                     albums.append({**failure, "folder": str(folder)})
             statuses = {album["status"] for album in albums}
-            status = "failed" if "failed" in statuses else "needs-review" if "needs-review" in statuses else "prepared"
+            status = (
+                "failed"
+                if "failed" in statuses
+                else "needs-review"
+                if "needs-review" in statuses
+                else "prepared"
+            )
             result = {"status": status, "albums": albums}
     except ClientError as error:
         result = error.result
