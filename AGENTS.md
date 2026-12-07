@@ -9,7 +9,6 @@ NNTune Ingest Companion is the Access-gated drop box that prepares one FLAC albu
 - **Nothing is kept.** Scratch is wiped on every exit path: success, `needs-review`, failure, cancel, expiry and restart.
 - **Tags are right.** An album leaves only when `flac -t`, the MusicBrainz match and the final tag checks all pass.
 - **Cheap to run.** One shared container that stops when idle; a cost improvement that is worth doing is done now.
-- TODO(owner): confirm the order of these priorities.
 
 ## A note from Ricky
 

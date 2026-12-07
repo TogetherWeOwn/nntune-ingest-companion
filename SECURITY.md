@@ -12,12 +12,14 @@ in their area.
 
 ## The model in one paragraph
 
-Only people and service tokens admitted by the hostname's Cloudflare Access application can reach the drop box; the Worker re-verifies the Access application JWT on every request and binds each batch to the verified identity, so one caller cannot read, prepare or cancel another's batch. Browser writes need an exact same-origin `Origin`. Uploaded audio lives only in the container's scratch and is wiped before every outcome. The deployment is `prep-only` with no NNTune DB, KV or KEK bindings, so the drop box cannot publish to or read the NNTune library. TODO(owner): what is trusted and out of scope (for example the Access policies, the Cloudflare account and the GitHub environment secrets).
+Only people and service tokens admitted by the hostname's Cloudflare Access application can reach the drop box; the Worker re-verifies the Access application JWT on every request and binds each batch to the verified identity, so one caller cannot read, prepare or cancel another's batch. Browser writes need an exact same-origin `Origin`. Uploaded audio lives only in the container's scratch and is wiped before every outcome. The deployment is `prep-only` with no NNTune DB, KV or KEK bindings, so the drop box cannot publish to or read the NNTune library. Trusted and out of scope: the Cloudflare Access policies that decide who is admitted, the Cloudflare account, and the GitHub environment secrets. A report that needs one of them is not a drop-box bug.
 
 
 ## How to audit and triage
 
-- Name the precondition first. TODO(owner): which actors the report assumes.
+- Name the precondition first: an anonymous caller that Access has not admitted, an admitted
+  person in a browser, an admitted service token (the ingest kit), or the operator (the
+  Cloudflare account and GitHub environment secrets).
 - Read tests and comments beside the code before calling a behaviour a defect.
   They show author intent and are evidence, not a decision: a test can pin a
   behaviour nobody chose, and a comment can be stale. Only this file and the
