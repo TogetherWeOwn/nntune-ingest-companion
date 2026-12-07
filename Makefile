@@ -4,22 +4,32 @@
 SHELL := bash
 .DEFAULT_GOAL := check
 
-.PHONY: setup deps fmt fmt-check lint typecheck test build check check-changed staged
+.PHONY: setup deps deps-fmt fmt fmt-check lint typecheck test build check check-changed staged
 
-setup:
+setup: deps-fmt
 	npm ci
 	git config core.hooksPath .githooks
 
 # CI's install: the lockfile's packages plus Chromium and its system libraries for the integration test.
-deps:
+deps: deps-fmt
 	npm ci
 	npx --no-install playwright install --with-deps chromium
 
+# Ruff (Python) in a local virtualenv, pinned in requirements-dev.txt; Prettier (JS, HTML, CSS) comes from npm.
+deps-fmt:
+	python3 -m venv .venv
+	.venv/bin/pip install --quiet --disable-pip-version-check -r requirements-dev.txt
+
+PRETTIER_FILES := 'worker/*.js' 'public/*.{js,html,css}' 'tests/*.js'
+PY_FILES := container kit scripts tests
+
 fmt:
-	# TODO(owner): no formatter yet; pick one (for example Prettier for JS, Ruff for Python) and reformat in its own PR
+	npx --no-install prettier --write $(PRETTIER_FILES)
+	.venv/bin/ruff format $(PY_FILES)
 
 fmt-check:
-	# TODO(owner): the check mode of the formatter above
+	npx --no-install prettier --check $(PRETTIER_FILES)
+	.venv/bin/ruff format --check $(PY_FILES)
 
 lint:
 	shellcheck ci/pqc-tls-guard.sh scripts/check-request-reference.sh

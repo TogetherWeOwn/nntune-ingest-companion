@@ -18,3 +18,4 @@ node_modules/
 .dev.vars
 .dev.vars.*
 music/
+.venv/
