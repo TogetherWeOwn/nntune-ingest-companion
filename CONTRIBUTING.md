@@ -102,6 +102,10 @@ hours later. A reply or a push in that time sends it back for another look.
 After it is closed, fix the problem and comment on the PR, or open a focused replacement PR that links
 the old one.
 
+## Licensing your contribution
+
+By opening a pull request, you confirm that the contribution is your own work or that you have the right to submit it. You grant TWO Gaming LLC a perpetual, worldwide, irrevocable, royalty-free licence to use, copy, modify, distribute, sublicense and relicense it, as part of **NNTune Ingest Companion** or otherwise, on any terms TWO Gaming LLC chooses. Questions go to [legal@two.gg](mailto:legal@two.gg).
+
 ## Forks and branding
 
 If you want changes outside our scope, raise them in [Ideas](https://github.com/TogetherWeOwn/nntune-ingest-companion/discussions/categories/ideas) first. The source code is proprietary and all rights are reserved by TWO Gaming LLC: no licence is granted to copy, modify, or redistribute it, and the **NNTune Ingest Companion** name, wordmark, logos, and branding belong to TWO Gaming LLC.
