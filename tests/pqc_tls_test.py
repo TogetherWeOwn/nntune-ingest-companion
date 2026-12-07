@@ -33,11 +33,29 @@ class HybridKeyExchangeTest(unittest.TestCase):
         cls.cert = os.path.join(cls.dir.name, "cert.pem")
         cls.key = os.path.join(cls.dir.name, "key.pem")
         subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-             "-nodes", "-days", "1", "-subj", "/CN=localhost",
-             "-addext", "subjectAltName=DNS:localhost",
-             "-keyout", cls.key, "-out", cls.cert],
-            check=True, capture_output=True, timeout=30,
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-keyout",
+                cls.key,
+                "-out",
+                cls.cert,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
         )
 
     @classmethod
@@ -47,12 +65,30 @@ class HybridKeyExchangeTest(unittest.TestCase):
     def handshake(self, groups):
         """Handshake against `openssl s_server -groups <groups>`; return (TLS version, server trace)."""
         port = free_port()
-        log = tempfile.TemporaryFile("w+")  # a pipe would fill with the trace and stall the server
+        log = tempfile.TemporaryFile(
+            "w+"
+        )  # a pipe would fill with the trace and stall the server
         self.addCleanup(log.close)
         server = subprocess.Popen(
-            ["openssl", "s_server", "-accept", f"127.0.0.1:{port}", "-cert", self.cert,
-             "-key", self.key, "-groups", groups, "-naccept", "1", "-trace"],
-            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
+            [
+                "openssl",
+                "s_server",
+                "-accept",
+                f"127.0.0.1:{port}",
+                "-cert",
+                self.cert,
+                "-key",
+                self.key,
+                "-groups",
+                groups,
+                "-naccept",
+                "1",
+                "-trace",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
         )
         try:
             deadline = time.monotonic() + 10
@@ -80,17 +116,25 @@ class HybridKeyExchangeTest(unittest.TestCase):
     def client_hello_groups(trace, extension):
         """Named groups in the first ClientHello's `extension` (key_share or supported_groups)."""
         hello = trace.split("ClientHello", 1)[1].split("Received Record", 1)[0]
-        block = hello.split(f"extension_type={extension}(", 1)[1].split("extension_type=", 1)[0]
-        return re.findall(r"^\s+(?:NamedGroup: )?(\w+) (?:\([^()]*\) )?\(\d+\)$", block, re.M)
+        block = hello.split(f"extension_type={extension}(", 1)[1].split(
+            "extension_type=", 1
+        )[0]
+        return re.findall(
+            r"^\s+(?:NamedGroup: )?(\w+) (?:\([^()]*\) )?\(\d+\)$", block, re.M
+        )
 
     def test_openssl_supports_ml_kem(self):
-        self.assertGreaterEqual(ssl.OPENSSL_VERSION_INFO[:2], (3, 5), ssl.OPENSSL_VERSION)
+        self.assertGreaterEqual(
+            ssl.OPENSSL_VERSION_INFO[:2], (3, 5), ssl.OPENSSL_VERSION
+        )
 
     def test_hybrid_group_is_offered_first_and_negotiated(self):
         version, trace = self.handshake(HYBRID)
         self.assertEqual(version, "TLSv1.3")
         self.assertNotIn("HelloRetryRequest", trace)
-        self.assertEqual(self.client_hello_groups(trace, "supported_groups")[:1], [HYBRID], trace)
+        self.assertEqual(
+            self.client_hello_groups(trace, "supported_groups")[:1], [HYBRID], trace
+        )
         shares = self.client_hello_groups(trace, "key_share")
         self.assertEqual(shares[:1], [HYBRID], trace)
         self.assertIn(CLASSIC_TRACE, shares, trace)

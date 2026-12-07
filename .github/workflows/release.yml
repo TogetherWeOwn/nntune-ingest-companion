@@ -1,0 +1,258 @@
+name: Release drop box
+# Production run names record the promoted staging run; the next promotion reads it
+# to find and check the rollback target.
+run-name: Release drop box ${{ inputs.target }}${{ inputs.staging_run && format(' from run {0}', inputs.staging_run) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment environment
+        required: true
+        type: choice
+        options: [staging, production]
+      staging_run:
+        description: Successful staging run ID (required for production; an earlier main run rolls back to its image)
+        type: string
+      offline_rollback_ok:
+        description: Production only. Promote even if the previous release can no longer be redeployed; rollback is then the offline path in the README.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: dropbox-release
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'staging' || inputs.target == 'production')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    environment: ${{ inputs.target }}
+    env:
+      TARGET: ${{ inputs.target }}
+      CLOUDFLARE_ACCOUNT_ID: 209cf7dd678adfb683947dd7874d05af
+      WRANGLER_LOG: error
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      # Production deploys the commit the staging run tested, which must be on main.
+      # Promoting an earlier staging run therefore rolls back to its exact image and Worker.
+      # Only attempt 1 of a staging run counts (re-runs are refused), so a later attempt
+      # cannot change a release's evidence or artifact. That attempt must have built the
+      # image and passed the rollout wait and container smoke; its single image record is
+      # bound by artifact ID. LEGACY_RUN predates the smoke and the re-run refusal, so it is
+      # admitted only as a rollback target with its commit and digest pinned here: the image
+      # production ran before (9edb90a, promoted by run 46750183547, artifact 15540902836).
+      - name: Resolve the release commit
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_RUN: ${{ inputs.staging_run }}
+          OFFLINE_ROLLBACK_OK: ${{ inputs.offline_rollback_ok }}
+          LEGACY_RUN: '46748647450'
+          LEGACY_PRODUCTION_RUN: '46750183547'
+          LEGACY_SHA: 9edb90a85cb75c513933202b92efaa4afd77297f
+          LEGACY_IMAGE: registry.cloudflare.com/209cf7dd678adfb683947dd7874d05af/nntune-dropbox@sha256:fdf506e4b2ac5dc6691791dc9352f47ff7977e7f7ee3efe568c82fdda76f8750
+        run: |
+          # Re-runs would reuse old evidence and make the release history disagree with what
+          # is live, so every release is a fresh dispatch.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo 'Releases cannot be re-run. Dispatch a new release.' >&2
+            exit 1
+          fi
+          if [[ "$TARGET" == staging ]]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$STAGING_RUN" =~ ^[0-9]+$ ]]
+          sha=$(gh api "$repo/actions/runs/$STAGING_RUN/attempts/1" | jq -er '
+            select(.path == ".github/workflows/release.yml" and .head_branch == "main" and
+              .event == "workflow_dispatch" and .conclusion == "success") | .head_sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "$repo/compare/$sha...$GITHUB_SHA" |
+            jq -e '.status == "identical" or .status == "ahead"' > /dev/null
+          required='["Build and push candidate", "Wait for the container rollout", "Prepare a synthetic album in the container"]'
+          if [[ "$STAGING_RUN" == "$LEGACY_RUN" ]]; then
+            [[ "$sha" == "$LEGACY_SHA" ]]
+            echo "$LEGACY_IMAGE" > "$RUNNER_TEMP/dropbox-image"
+          else
+            gh api "$repo/actions/runs/$STAGING_RUN/attempts/1/jobs" | jq -e --argjson required "$required" '
+              .total_count == 1 and ([.jobs[0].steps[] | select(.conclusion == "success") | .name] as $passed |
+                all($required[]; . as $step | $passed | index($step)))' > /dev/null
+            artifact=$(gh api "$repo/actions/runs/$STAGING_RUN/artifacts" | jq -er '
+              [.artifacts[] | select(.name == "dropbox-staging-image")] |
+              if length == 1 and (.[0].expired | not) then .[0].id else error("no single image record") end')
+            gh api "$repo/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/image.zip"
+            unzip -p "$RUNNER_TEMP/image.zip" dropbox-image > "$RUNNER_TEMP/dropbox-image"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          # The rollback target is the staging run behind the last successful production release.
+          # Fail closed: the newest successful production release must be found, either a run
+          # named by this workflow or the legacy production run that promoted LEGACY_RUN.
+          previous=$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100" |
+            jq -er --arg legacy "$LEGACY_PRODUCTION_RUN" --arg legacy_staging "$LEGACY_RUN" '
+              [.workflow_runs[] | if (.id | tostring) == $legacy then $legacy_staging
+                else (.display_title | capture("^Release drop box production from run (?<run>[0-9]+)$").run) end] |
+              if length > 0 then .[0] else error("no production release among the last 100 successful runs") end')
+          [[ "$previous" =~ ^[0-9]+$ ]]
+          expires=never
+          [[ "$previous" == "$LEGACY_RUN" ]] || expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
+            jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not) and
+              (.expires_at | fromdateiso8601) > (now + 86400)) | .expires_at] | first // empty')
+          # The record must outlive this deploy and its 30-minute watch by a wide margin.
+          if [[ -n "$expires" ]]; then
+            echo "Rollback: dispatch production with staging_run=$previous (image record expires $expires)." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ "$OFFLINE_ROLLBACK_OK" == true ]]; then
+            echo "Rollback: staging run $previous has no image record; use the offline rollback in the README." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The previous release (staging run $previous) can no longer be redeployed. Set offline_rollback_ok to accept the offline rollback." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Check environment configuration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCESS_ISSUER: ${{ secrets.ACCESS_ISSUER }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CF_ACCESS_CLIENT_ID" || -z "$CF_ACCESS_CLIENT_SECRET" ]]; then
+            echo 'Configure CLOUDFLARE_API_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET in the deployment environment.'
+            exit 1
+          fi
+          [[ "$ACCESS_ISSUER" =~ ^https://[a-z0-9-]+\.cloudflareaccess\.com$ && "$ACCESS_AUD" =~ ^[a-f0-9]{64}$ ]] || {
+            echo 'Configure the Access application ACCESS_ISSUER and ACCESS_AUD in the deployment environment.'
+            exit 1
+          }
+          test "$(sed -n 's/^account_id = "\([^"]*\)"$/\1/p' wrangler.toml)" = "$CLOUDFLARE_ACCOUNT_ID"
+      - name: Build and push candidate
+        if: inputs.target == 'staging'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          tag="nntune-dropbox:$GITHUB_SHA"
+          docker build --platform linux/amd64 -t "$tag" .
+          DOCKER_CONFIG=$(mktemp -d /dev/shm/dropbox-docker.XXXXXX)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          npx --no-install wrangler containers push "$tag" --env staging
+          repository="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/nntune-dropbox"
+          digest=$(docker buildx imagetools inspect "$repository:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s@%s\n' "$repository" "$digest" > "$RUNNER_TEMP/dropbox-image"
+      - name: Deploy the pinned image
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCESS_ISSUER: ${{ secrets.ACCESS_ISSUER }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+          ACOUSTID_API_KEY: ${{ secrets.ACOUSTID_API_KEY }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          image=$(<"$RUNNER_TEMP/dropbox-image")
+          [[ "$image" =~ ^registry\.cloudflare\.com/${CLOUDFLARE_ACCOUNT_ID}/nntune-dropbox@sha256:[a-f0-9]{64}$ ]]
+          sed -i "s|^image = \"./Dockerfile\"$|image = \"$image\"|" wrangler.toml
+          jq -n '{ACCESS_ISSUER: env.ACCESS_ISSUER, ACCESS_AUD: env.ACCESS_AUD}
+            + (if env.ACOUSTID_API_KEY == "" then {} else {ACOUSTID_API_KEY: env.ACOUSTID_API_KEY} end)' |
+            npx --no-install wrangler deploy --env "$TARGET" --tag "$RELEASE_SHA" \
+              --var "BUILD_SHA:$RELEASE_SHA" --secrets-file /dev/stdin
+      - name: Check the Access gate and passive API
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          export DROPBOX_URL=https://drop.nntune.com
+          if [[ "$TARGET" == staging ]]; then export DROPBOX_URL=https://drop-staging.nntune.com; fi
+          for path in / /app.js /api/info; do
+            http=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$DROPBOX_URL$path")
+            [[ "$http" == 302 || "$http" == 401 || "$http" == 403 ]]
+          done
+          python3 scripts/dropbox-client.py --json info |
+            jq -e '.status == "ok" and .mode == "prep-only" and (has("container") | not)'
+          if [[ -f scripts/check-request-reference.sh ]]; then bash scripts/check-request-reference.sh; fi
+      # Deploy success only means the container rollout started. Wait until the application
+      # runs the deployed digest with no active rollout, so the smoke reaches the new image.
+      - name: Wait for the container rollout
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          image=$(<"$RUNNER_TEMP/dropbox-image")
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/containers/applications"
+          get() { curl -fsS --max-time 15 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api$1"; }
+          app=$(get "" | jq -er --arg name "nntune-dropbox-$TARGET-dropboxcontainer-$TARGET" \
+            '[.result[] | select(.name == $name) | .id] | if length == 1 then .[0] else error("app not found") end')
+          while (( SECONDS < 600 )); do
+            if get "/$app" | jq -e --arg image "$image" '.result |
+              .configuration.image == $image and .active_rollout_id == null and .health.instances.failed == 0' > /dev/null; then
+              echo "Container application $app runs $image"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo 'The container rollout did not finish within 10 minutes.' >&2
+          get "/$app" | jq -c '.result | {version, image: .configuration.image, active_rollout_id, health}' >&2
+          exit 1
+      # One generated track against a five-track release: the container must run flac -t,
+      # fetch the release from MusicBrainz over TLS, wipe scratch and return it for review.
+      - name: Prepare a synthetic album in the container
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SMOKE_RELEASE: e32a3f0b-1c19-3170-bb1c-650893774744
+        run: |
+          export DROPBOX_URL=https://drop.nntune.com
+          if [[ "$TARGET" == staging ]]; then export DROPBOX_URL=https://drop-staging.nntune.com; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends flac > /dev/null
+          album="$RUNNER_TEMP/smoke-album"
+          mkdir "$album"
+          python3 -I - "$album/01.wav" <<'PY'
+          import math, struct, sys, wave
+          with wave.open(sys.argv[1], "wb") as out:
+              out.setnchannels(2); out.setsampwidth(2); out.setframerate(44100)
+              out.writeframes(b"".join(struct.pack("<hh", s, s) for s in
+                  (int(8000 * math.sin(2 * math.pi * 440 * i / 44100)) for i in range(44100 * 5))))
+          PY
+          flac -s --delete-input-file -o "$album/01.flac" "$album/01.wav"
+          # The container holds one album at a time. A real upload or preparation can keep it
+          # busy for up to 20 minutes, so wait for it rather than failing a healthy release.
+          attempt=0
+          while (( SECONDS < 1500 )); do
+            attempt=$((attempt + 1))
+            rc=0
+            python3 scripts/dropbox-client.py --json upload "$album" --mb-release-id "$SMOKE_RELEASE" \
+              > "$RUNNER_TEMP/smoke.json" || rc=$?
+            jq -c '.albums[0] | {status, code, reason, candidate: .candidates[0].id}' "$RUNNER_TEMP/smoke.json"
+            jq -e '.albums[0].code == "batch_active" or .albums[0].code == "request_busy"' \
+              "$RUNNER_TEMP/smoke.json" > /dev/null || break
+            echo "The container is busy with another album (attempt $attempt). Retrying in 60 seconds."
+            sleep 60
+          done
+          [[ "$rc" == 2 ]]
+          jq -e --arg id "$SMOKE_RELEASE" \
+            '.albums[0].status == "needs-review" and .albums[0].candidates[0].id == $id' "$RUNNER_TEMP/smoke.json" > /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.target == 'staging'
+        with:
+          name: dropbox-staging-image
+          path: ${{ runner.temp }}/dropbox-image
+          if-no-files-found: error
+          # The organisation maximum. A promotion refuses to proceed once the previous
+          # release's record has expired unless offline_rollback_ok is set.
+          retention-days: 90

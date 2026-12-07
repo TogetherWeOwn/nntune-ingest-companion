@@ -1,0 +1,6 @@
+---
+description: Cloud agent setup
+alwaysApply: true
+---
+
+Use Node 24, Docker, `ffmpeg`, `flac` and `metaflac`. Install with `npm ci` and `npx playwright install chromium`. Run `make check` for the full suite or the single test file you touched (see `docs/operations/00_development.md`). Never deploy: releases are dispatched by a maintainer.
