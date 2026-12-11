@@ -10,4 +10,4 @@
 
 ## Suites
 
-`make test` runs every suite. The integration test drives the local Worker and Chromium against the Docker image, where `tests/fixture/sitecustomize.py` answers AcoustID, MusicBrainz and Cover Art Archive and refuses any other request. The Cloudflare-managed container lifecycle and the live Access policy are only covered by the staging release smoke.
+`make test` runs every suite except the workflow tests, which CI runs with `node --test .github/scripts/*.test.cjs`. The release test there runs the real release resolver against a fake `gh`. The integration test drives the local Worker and Chromium against the Docker image, where `tests/fixture/sitecustomize.py` answers AcoustID, MusicBrainz and Cover Art Archive and refuses any other request. The Cloudflare-managed container lifecycle and the live Access policy are only covered by the staging release smoke.
