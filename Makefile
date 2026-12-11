@@ -27,7 +27,9 @@ fmt-check:
 	.venv/bin/ruff format --check $(PY_FILES)
 
 lint:
-	shellcheck ci/pqc-tls-guard.sh scripts/check-request-reference.sh
+	shellcheck ci/*.sh scripts/*.sh .githooks/*
+	@if git ls-files -- '*.flac' '*.wav' '*.mp3' '*.m4a' '*.ogg' '*.aiff' | grep .; then \
+	  echo 'Commit no audio: tests generate their FLACs at run time.' >&2; exit 1; fi
 	bash ci/pqc-tls-guard.sh
 	python3 -I ci/wrangler-guard.py
 
