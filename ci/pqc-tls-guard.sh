@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Runs the fleet PQC TLS guard (ci/t3-pqc-tls-guard, a verbatim copy of t3-handoff
-# bin/t3-pqc-tls-guard, sha256 0a49205754f9ed78905b261ab691aa3163e4f18ad966e81230ba13cb60561900)
-# on the checked-out commit. A finding fails the job: this repo's PQC-KX work is done.
+# Runs the fleet PQC TLS guard on the checked-out commit. A finding fails the job:
+# this repo's PQC-KX work is done.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
+
+upstream_sha256=0a49205754f9ed78905b261ab691aa3163e4f18ad966e81230ba13cb60561900
+if [[ "$(sha256sum < "$root/ci/t3-pqc-tls-guard")" != "$upstream_sha256  -" ]]; then
+  echo "ci/t3-pqc-tls-guard: not the pinned copy of t3-handoff bin/t3-pqc-tls-guard. Change the guard upstream, recopy it here and update upstream_sha256 in ci/pqc-tls-guard.sh." >&2
+  exit 1
+fi
 
 pinned='^FROM python:[0-9.]+-slim-trixie@sha256:[a-f0-9]{64}( AS [A-Za-z0-9_-]+)?$'
 for f in "$root/Dockerfile" "$root/kit/Dockerfile"; do
