@@ -1,6 +1,4 @@
 // Workflow safety rules, checked on every pull request (node --test, no dependencies).
-// Generic form of the template repo's workflow-credentials.test.cjs: a reviewer
-// cannot reliably spot these mistakes in YAML, so a test does it.
 const assert = require("node:assert/strict");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");

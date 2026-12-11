@@ -63,7 +63,6 @@ jobs:
           fi
 
       # The release scripts and the workflow safety rules are tested like any code
-      # (the template repo runs the same node --test over .github/scripts in its Test job).
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 

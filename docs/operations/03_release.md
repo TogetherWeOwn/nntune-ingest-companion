@@ -23,7 +23,3 @@ If a production check fails or the watch shows a regression, roll back at once: 
 ### Offline rollback
 
 For a first release rollback, or the offline rollback, remove the production Worker custom domain route and stop the container. Keep the Access policy in place.
-
-## Why there is no nightly train yet
-
-The blueprint's scheduled nightly→stable train (`release_service`) is not enabled here: its deploy jobs have no slot for the environment secrets, Node setup and image-digest promotion this workflow needs. Until it does, this workflow is the release. Versions, when tags start, are semver (`vX.Y.Z`); the repository has no tags today.
