@@ -1,3 +1,4 @@
+$noop(1. NNTune refuses a singular tag such as TITLE or ALBUM that carries conflicting values, so set each one to a single value.)
 $set(title,%title%)
 $set(album,%album%)
 $set(artist,%artist%)

@@ -1,3 +1,5 @@
+"""Private HTTP endpoint reached through the Access-verifying Worker."""
+
 import hashlib
 import json
 import logging
@@ -61,6 +63,7 @@ class Scratch:
         self.batch = None
         self.timer = None
         self.root.mkdir(mode=0o700, exist_ok=True)
+        # A hard kill cannot execute finally. Clear abandoned data before accepting traffic.
         for abandoned in self.root.glob("batch-*"):
             shutil.rmtree(abandoned)
 
