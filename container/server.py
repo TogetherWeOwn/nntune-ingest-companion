@@ -1,5 +1,3 @@
-"""Private HTTP endpoint reached through the Access-verifying Worker."""
-
 import hashlib
 import json
 import logging
@@ -63,7 +61,6 @@ class Scratch:
         self.batch = None
         self.timer = None
         self.root.mkdir(mode=0o700, exist_ok=True)
-        # A hard kill cannot execute finally. Clear abandoned data before accepting traffic.
         for abandoned in self.root.glob("batch-*"):
             shutil.rmtree(abandoned)
 
@@ -390,7 +387,6 @@ class Handler(BaseHTTPRequestHandler):
                     "reason": "The album preparation process failed.",
                 }
         finally:
-            # The final frame acknowledges that the audio and the beets DB are gone.
             scratch.wipe()
         self.frame(result)
 
@@ -428,7 +424,6 @@ class Handler(BaseHTTPRequestHandler):
         command = [sys.executable, str(PIPELINE), str(path)]
         if release:
             command.append(release)
-        # Redirect per-session state and temporary files from all pipeline tools to scratch.
         env = {
             name: os.environ[name]
             for name in (

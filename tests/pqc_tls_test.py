@@ -1,11 +1,3 @@
-"""Hybrid post-quantum TLS key exchange for the companion image.
-
-Runs inside the companion image (Dockerfile target `pqc-test`). Python's
-default TLS context must offer X25519MLKEM768 in its first ClientHello, so a
-peer that enables the hybrid group upgrades without a retry, and must still
-complete a handshake with a classic X25519-only peer.
-"""
-
 import os
 import re
 import socket
@@ -63,7 +55,6 @@ class HybridKeyExchangeTest(unittest.TestCase):
         cls.dir.cleanup()
 
     def handshake(self, groups):
-        """Handshake against `openssl s_server -groups <groups>`; return (TLS version, server trace)."""
         port = free_port()
         log = tempfile.TemporaryFile(
             "w+"
@@ -114,7 +105,6 @@ class HybridKeyExchangeTest(unittest.TestCase):
 
     @staticmethod
     def client_hello_groups(trace, extension):
-        """Named groups in the first ClientHello's `extension` (key_share or supported_groups)."""
         hello = trace.split("ClientHello", 1)[1].split("Received Record", 1)[0]
         block = hello.split(f"extension_type={extension}(", 1)[1].split(
             "extension_type=", 1

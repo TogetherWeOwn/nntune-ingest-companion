@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and optionally repair FLAC tags & album structure against NNTune rules.
-
-Mirrors NNTune's exact Rust parser (`workers/ingest/src/audio_tags.rs`) and
+"""Mirrors NNTune's exact Rust parser (`workers/ingest/src/audio_tags.rs`) and
 positional sequence checks (`workers/ingest/src/matching/admin_policy.rs`).
 """
 
@@ -146,7 +144,6 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
 def read_flac_metadata(
     path: Path, *, require_comments: bool = True
 ) -> Tuple[Optional[int], Dict[str, List[str]]]:
-    """Read the bounded FLAC prefix and reject malformed metadata blocks."""
     with path.open("rb") as fh:
         prefix = fh.read(MAX_TAG_PREFIX_BYTES)
     if len(prefix) < 4 or prefix[:4] != b"fLaC":
@@ -202,7 +199,6 @@ def read_flac_metadata(
 
 
 def verify_flac_audio(path: Path) -> Optional[str]:
-    """Run flac -t to confirm audio stream & MD5 integrity."""
     proc = subprocess.run(
         ["flac", "-t", "--totally-silent", str(path)],
         capture_output=True,
@@ -217,7 +213,6 @@ def verify_flac_audio(path: Path) -> Optional[str]:
 def normalize_fields(
     raw_fields: Dict[str, List[str]],
 ) -> Tuple[Dict[str, List[str]], List[str]]:
-    """Keep valid artist frames in order and reject ambiguous singular claims."""
     normalized = {}
     errors = []
     for key, values in raw_fields.items():
@@ -248,7 +243,6 @@ def normalize_fields(
 def deduplicate_tags(
     path: Path, raw_fields: Dict[str, List[str]], normalized: Dict[str, List[str]]
 ) -> List[str]:
-    """Rewrite repeated frames without joining distinct values or dropping valid credits."""
     updated = {
         key: normalized.get(key, [])
         for key, values in raw_fields.items()
@@ -386,7 +380,6 @@ def validate_album_directory(
             f"Multiple distinct MUSICBRAINZ_ALBUMID values in one folder: {sorted(album_mbids)}"
         )
 
-    # Group by disc (implicit 1 when no track carries DISCNUMBER) and verify contiguous 1..D and 1..N
     if all(r.track_no is not None for r in reports) and not (any_disc and not all_disc):
         by_disc: Dict[int, List[TrackReport]] = {}
         for r in reports:
@@ -410,7 +403,6 @@ def validate_album_directory(
 
 
 def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, object]:
-    """Produce a deterministic manifest matching NNTune's ingest session & metadata contract."""
     ordered = sorted(
         reports, key=lambda r: (r.disc_no or 1, r.track_no or 0, str(r.path))
     )

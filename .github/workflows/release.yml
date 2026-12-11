@@ -1,6 +1,4 @@
 name: Release drop box
-# Production run names record the promoted staging run; the next promotion reads it
-# to find and check the rollback target.
 run-name: Release drop box ${{ inputs.target }}${{ inputs.staging_run && format(' from run {0}', inputs.staging_run) || '' }}
 
 on:
@@ -42,14 +40,6 @@ jobs:
       WRANGLER_LOG: error
       WRANGLER_SEND_METRICS: 'false'
     steps:
-      # Production deploys the commit the staging run tested, which must be on main.
-      # Promoting an earlier staging run therefore rolls back to its exact image and Worker.
-      # Only attempt 1 of a staging run counts (re-runs are refused), so a later attempt
-      # cannot change a release's evidence or artifact. That attempt must have built the
-      # image and passed the rollout wait and container smoke; its single image record is
-      # bound by artifact ID. LEGACY_RUN predates the smoke and the re-run refusal, so it is
-      # admitted only as a rollback target with its commit and digest pinned here: the image
-      # production ran before (9edb90a, promoted by run 46750183547, artifact 15540902836).
       - name: Resolve the release commit
         id: release
         env:
@@ -61,8 +51,6 @@ jobs:
           LEGACY_SHA: 9edb90a85cb75c513933202b92efaa4afd77297f
           LEGACY_IMAGE: registry.cloudflare.com/209cf7dd678adfb683947dd7874d05af/nntune-dropbox@sha256:fdf506e4b2ac5dc6691791dc9352f47ff7977e7f7ee3efe568c82fdda76f8750
         run: |
-          # Re-runs would reuse old evidence and make the release history disagree with what
-          # is live, so every release is a fresh dispatch.
           if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
             echo 'Releases cannot be re-run. Dispatch a new release.' >&2
             exit 1
@@ -95,9 +83,6 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-          # The rollback target is the staging run behind the last successful production release.
-          # Fail closed: the newest successful production release must be found, either a run
-          # named by this workflow or the legacy production run that promoted LEGACY_RUN.
           previous=$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100" |
             jq -er --arg legacy "$LEGACY_PRODUCTION_RUN" --arg legacy_staging "$LEGACY_RUN" '
               [.workflow_runs[] | if (.id | tostring) == $legacy then $legacy_staging
@@ -108,7 +93,6 @@ jobs:
           [[ "$previous" == "$LEGACY_RUN" ]] || expires=$(gh api "$repo/actions/runs/$previous/artifacts" |
             jq -r '[.artifacts[] | select(.name == "dropbox-staging-image" and (.expired | not) and
               (.expires_at | fromdateiso8601) > (now + 86400)) | .expires_at] | first // empty')
-          # The record must outlive this deploy and its 30-minute watch by a wide margin.
           if [[ -n "$expires" ]]; then
             echo "Rollback: dispatch production with staging_run=$previous (image record expires $expires)." | tee -a "$GITHUB_STEP_SUMMARY"
           elif [[ "$OFFLINE_ROLLBACK_OK" == true ]]; then
@@ -230,8 +214,6 @@ jobs:
                   (int(8000 * math.sin(2 * math.pi * 440 * i / 44100)) for i in range(44100 * 5))))
           PY
           flac -s --delete-input-file -o "$album/01.flac" "$album/01.wav"
-          # The container holds one album at a time. A real upload or preparation can keep it
-          # busy for up to 20 minutes, so wait for it rather than failing a healthy release.
           attempt=0
           while (( SECONDS < 1500 )); do
             attempt=$((attempt + 1))

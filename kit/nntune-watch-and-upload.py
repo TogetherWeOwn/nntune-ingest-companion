@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Automated drop-folder watcher, beets/AcoustID tagger, NNTune validator, and API uploader.
-
-Workflow:
-  inbox/<album>/ -> beets (Chromaprint AcoustID + MusicBrainz + flac -t) -> ready/<album>/
-                 -> nntune-validate-flac.py --fix-multivalue -> nntune-manifest.json
-                 -> [when --mode upload] POST /v1/ingest/sessions + encrypted S3 upload -> uploaded/
-  Ambiguous/failed albums move safely to needs-review/<album>/ with a .reason.txt note.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -28,7 +19,6 @@ DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
-    """Ensure no files in the dropped album folder were modified within settle_seconds."""
     now = time.time()
     for item in folder.rglob("*"):
         if item.is_file() and (now - item.stat().st_mtime) < settle_seconds:
@@ -48,7 +38,6 @@ def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> Path
 
 
 def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
-    """Run beets non-interactive import; return None on success or error message on skip/fail."""
     if not beets_config.is_file():
         return f"Missing beets config: {beets_config}"
     proc = subprocess.run(
@@ -68,7 +57,6 @@ def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
 
 
 def find_album_dirs(root: Path) -> List[Path]:
-    """Find leaf directories containing .flac files under root."""
     if not root.exists():
         return []
     parents = {
@@ -124,7 +112,6 @@ def upload_album_manifest(
     token: str,
     uploaded_dir: Path,
 ) -> bool:
-    """Create NNTune ingest sessions and upload client-side encrypted chunks when server API is active."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     base = api_url.rstrip("/")
 
@@ -162,8 +149,6 @@ def upload_album_manifest(
                 return False
             raise
 
-        # Once NNTune activates its finalized ADR 0015 seekable chunked AEAD format,
-        # encrypt track bytes here before PUTting ciphertext parts to session["upload_urls"].
         session_id = session.get("session_id")
         if not session.get("upload_urls"):
             raise RuntimeError(
@@ -198,17 +183,14 @@ def process_once(
     api_url: str,
     api_token: str,
 ) -> int:
-    """Process one pass over inbox/ and ready/. Returns non-zero if any unexpected error occurred."""
     for d in (inbox_dir, ready_dir, needs_review_dir, uploaded_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Process dropped albums in inbox/
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
             if item.name.startswith("."):
                 continue
             if item.is_file() and item.suffix.lower() == ".flac":
-                # Wrap loose single FLACs into a temporary folder for beets
                 wrapped = inbox_dir / item.stem
                 wrapped.mkdir(exist_ok=True)
                 shutil.move(str(item), str(wrapped / item.name))
@@ -224,7 +206,6 @@ def process_once(
             elif not any(item.iterdir()):
                 item.rmdir()
 
-    # Stage 2: Validate every album folder in ready/ and generate nntune-manifest.json
     failures = 0
     for album_dir in find_album_dirs(ready_dir):
         if (album_dir / ".nntune-uploaded").exists():

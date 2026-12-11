@@ -1,6 +1,3 @@
-# Task names match every repo built from this blueprint (fmt, lint, typecheck, test, check,
-# check-changed, staged), so CI and AGENTS.md commands do not depend on the language.
-# Product overlay: the generic Makefile plus `deps`, which .github/actions/setup-ci-deps runs.
 SHELL := bash
 .DEFAULT_GOAL := check
 
@@ -10,12 +7,10 @@ setup: deps-fmt
 	npm ci
 	git config core.hooksPath .githooks
 
-# CI's install: the lockfile's packages plus Chromium and its system libraries for the integration test.
 deps: deps-fmt
 	npm ci
 	npx --no-install playwright install --with-deps chromium
 
-# Ruff (Python) in a local virtualenv, pinned in requirements-dev.txt; Prettier (JS, HTML, CSS) comes from npm.
 deps-fmt:
 	python3 -m venv .venv
 	.venv/bin/pip install --quiet --disable-pip-version-check -r requirements-dev.txt
@@ -55,5 +50,4 @@ check: fmt-check lint typecheck test
 check-changed:
 	bash scripts/check-changed.sh
 
-# What the pre-commit hook runs: fast checks only.
 staged: fmt-check lint

@@ -1,5 +1,3 @@
-"""Rank 156 tag semantics exercised against synthetic FLAC files."""
-
 import importlib.util
 import hashlib
 import json

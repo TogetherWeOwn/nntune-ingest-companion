@@ -52,8 +52,6 @@ async function finalize(response, request, requestId) {
     return new Response(null, { status, headers });
   }
 
-  // The Worker and container produce small, structured API errors. Replace
-  // asset errors with a fixed message and preserve the status and retry hints.
   let detail;
   if (headers.get("Content-Type")?.startsWith("application/json")) {
     detail = await response.json().catch(() => null);
@@ -272,7 +270,6 @@ export function createFrontDoor(getKeys = createRemoteJWKSet) {
     if (prepare && wantsJson(request, url))
       headers.set("Accept", "application/json");
 
-    // Forward only the upload protocol. Access assertions and cookies stop at the edge.
     const upstream = new Request(url.origin + url.pathname, {
       method,
       headers,

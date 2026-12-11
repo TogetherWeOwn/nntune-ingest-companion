@@ -1,17 +1,8 @@
-$noop(
-  NNTune MusicBrainz Picard Tagger Script
-  Paste into: Options -> Scripting -> Tagger Scripts -> Add new script
-  Enable "Tagger Scripts" checkbox so it runs automatically on matched tracks.
-)
-
-$noop(1. Collapse multi-value fields so NNTune never sees duplicate Vorbis keys.
-  NNTune treats repeated copies of the same tag key as ambiguous and drops them.)
 $set(title,%title%)
 $set(album,%album%)
 $set(artist,%artist%)
 $set(albumartist,$if2(%albumartist%,%artist%))
 
-$noop(Keep only the primary MusicBrainz Artist / Album Artist UUIDs as single values)
 $if(%musicbrainz_artistid%,$set(musicbrainz_artistid,$getmulti(%musicbrainz_artistid%,0)))
 $if(%musicbrainz_albumartistid%,$set(musicbrainz_albumartistid,$getmulti(%musicbrainz_albumartistid%,0)))
 $if(%musicbrainz_albumid%,$set(musicbrainz_albumid,$getmulti(%musicbrainz_albumid%,0)))
@@ -21,7 +12,6 @@ $noop(2. Enforce clean positive integer track & disc numbers matching NNTune adm
 $if(%tracknumber%,$set(tracknumber,$num(%tracknumber%,1)))
 $set(discnumber,$if(%discnumber%,$num(%discnumber%,1),1))
 
-$noop(3. Remove multi-value helper & noisy encoder tags that bloat metadata blocks)
 $delete(artists)
 $delete(albumartists)
 $delete(albumartists_sort)

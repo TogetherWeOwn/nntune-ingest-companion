@@ -8,7 +8,6 @@ root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 
-# Every Python base image stays on Debian trixie (OpenSSL >= 3.5), pinned by digest.
 pinned='^FROM python:[0-9.]+-slim-trixie@sha256:[a-f0-9]{64}( AS [A-Za-z0-9_-]+)?$'
 for f in "$root/Dockerfile" "$root/kit/Dockerfile"; do
   bases=$(grep -Ei '^[[:space:]]*FROM[[:space:]]+python:' "$f" || true)
@@ -17,7 +16,6 @@ for f in "$root/Dockerfile" "$root/kit/Dockerfile"; do
     exit 1
   fi
 done
-# The kit image is not built in CI, so it must use exactly the base the pqc-test stage verifies.
 runtime_base=$(sed -nE 's/^FROM (python:[^ ]+).*/\1/p' "$root/Dockerfile")
 kit_base=$(sed -nE 's/^FROM (python:[^ ]+).*/\1/p' "$root/kit/Dockerfile")
 if [[ "$kit_base" != "$runtime_base" ]]; then
