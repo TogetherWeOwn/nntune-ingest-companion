@@ -28,7 +28,27 @@ Say operator for a team member using the drop box or the CLI, and we, us or main
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-1. **Reaching into NNTune.** The companion is `prep-only`: never add an NNTune DB, KV or KEK binding or a shared library. Publishing goes through NNTune's ingest API as an ordinary client.
+1. **Reaching into NNTune.** Never share a library with NNTune. Publishing goes through NNTune's ingest API as an ordinary client.
+
+## Rules and their checks
+
+When you are corrected, add a check first, then its row.
+
+| Rule | Enforced by |
+| ---- | ----------- |
+| Access is verified on every request, static assets included | `tests/worker.test.js` |
+| Scratch is wiped before every outcome | `tests/integration.test.js` |
+| Bind only the assets and the container, never an NNTune DB, KV or KEK | `ci/wrangler-guard.py` |
+| Staging and production differ only in name and route | `ci/wrangler-guard.py` |
+| Python images stay on trixie, pinned by digest, and `kit/Dockerfile` uses the tested runtime base | `ci/pqc-tls-guard.sh` |
+| `ci/t3-pqc-tls-guard` stays a verbatim copy of the fleet guard | sha256 pin in `ci/pqc-tls-guard.sh` |
+| Shell scripts pass shellcheck | `make lint` |
+| No audio files are committed | `make lint` |
+| Tests never call AcoustID, MusicBrainz or Cover Art Archive | `tests/fixture/sitecustomize.py` |
+| The CLI uses only the Python standard library | `make test` runs its test with `python3 -I -S` |
+| Headers and error fields the Worker adds are in `docs/api.md` | `tests/worker.test.js` |
+
+Nothing enforces the rest of this file yet: API changes reaching the CLI and the page, validator changes working in both the kit and the container, and the process, port and deploy rules.
 
 ## Hit every surface
 
@@ -36,8 +56,6 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **API shape.** A Worker or container API change also lands in [docs/api.md](docs/api.md), the CLI (`scripts/dropbox-client.py`) and the page (`public/app.js`).
 - **Validator.** `kit/nntune-validate-flac.py` runs both in the kit and in the container (copied by `Dockerfile`); check both uses.
-- **Python base image.** `Dockerfile` and `kit/Dockerfile` change together (`ci/pqc-tls-guard.sh` requires the same base).
-- **Both environments.** `wrangler.toml` has `staging` and `production` blocks that must stay in step.
 
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
@@ -48,7 +66,6 @@ See [00_development.md](docs/operations/00_development.md) for setup, local test
 - **Never deploy.** Releases are dispatched by a maintainer from `main` ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` without `--dry-run`.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
 - **Ports:** other projects' dev servers share this machine. Check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
-- **Test audio:** use the generated FLACs and fixture responses; never commit real albums or call AcoustID and MusicBrainz from tests.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 ## Verifying
@@ -85,14 +102,8 @@ Most code changes do not need an internal documentation change. Agents can read 
 
 ## Where code lives
 
-- `worker/`: the Worker. `front-door.js` verifies Access, routes `/api/*` and serves assets; `index.js` defines `DropBoxContainer`. Read [docs/api.md](docs/api.md) first.
-- `public/`: the browser page (`index.html`, `app.js`, `style.css`), served as Worker assets behind Access.
-- `container/`: the Python preparation server (`server.py`) and pipeline (`pipeline.py`) built by the root `Dockerfile`.
-- `kit/`: the local ingest kit; `kit/nntune-validate-flac.py` is also the container's validator.
-- `scripts/`: `dropbox-client.py` (the service-token CLI) and `check-request-reference.sh` (a release check).
-- `ci/`: the PQC TLS guard and its runner.
-- `tests/`: Node tests for the Worker and the end-to-end integration (Docker, Chromium), Python tests for the validator, CLI and PQC TLS.
-- `wrangler.toml`: the `staging` and `production` environments, routes and container config.
+- `worker/front-door.js` verifies Access, routes `/api/*` and serves assets; `worker/index.js` only defines `DropBoxContainer`.
+- `scripts/dropbox-client.py` is the operators' service-token CLI, not dev tooling.
 
 
 ### Internal docs by area
