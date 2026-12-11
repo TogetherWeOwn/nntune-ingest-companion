@@ -43,6 +43,7 @@ test:
 	python3 -I -S tests/dropbox_client_test.py
 	node --test tests/integration.test.js
 	docker build --target pqc-test --progress=plain .
+	docker build --target cover-test --progress=plain .
 
 build:
 	npx --no-install wrangler deploy --dry-run --env staging

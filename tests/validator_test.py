@@ -1,6 +1,8 @@
 import importlib.util
 import hashlib
 import json
+import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -9,6 +11,7 @@ import unittest
 import wave
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest import mock
 
 root = Path(__file__).resolve().parents[1]
 validator = root / "kit" / "nntune-validate-flac.py"
@@ -107,6 +110,49 @@ class DropboxProtocolTests(unittest.TestCase):
                 (status, retry, body["code"]), (503, "5", "container_unavailable")
             )
 
+    def test_restart_wipes_abandoned_batches(self):
+        with tempfile.TemporaryDirectory() as name:
+            abandoned = Path(name, "batch-abandoned")
+            abandoned.mkdir()
+            (abandoned / "01.flac").write_bytes(b"audio")
+            dropbox.Scratch(Path(name))
+            self.assertEqual(list(Path(name).iterdir()), [])
+
+    def test_prepare_keeps_tool_state_in_scratch_and_answers_after_the_wipe(self):
+        root = self.server.scratch.root
+        with tempfile.TemporaryDirectory() as name:
+            pipeline = Path(name, "pipeline.py")
+            pipeline.write_text(
+                "import json, os, sys, tempfile\n"
+                "from pathlib import Path\n"
+                "state = [os.environ['BEETSDIR'], tempfile.gettempdir(), str(Path.home())]\n"
+                "result = {'status': 'prepared', 'state': state}\n"
+                "Path(sys.argv[1], 'result.json').write_text(json.dumps(result))\n"
+            )
+            batches_at_frame = []
+            frame = dropbox.Handler.frame
+
+            def record(handler, payload):
+                batches_at_frame.append(list(root.glob("batch-*")))
+                frame(handler, payload)
+
+            with (
+                mock.patch.object(dropbox, "PIPELINE", pipeline),
+                mock.patch.object(dropbox.Handler, "frame", record),
+            ):
+                self.stage()
+                status, _, result = self.request(
+                    "POST",
+                    self.batch + "/prepare",
+                    body=b'{"trackCount":1}',
+                    headers={"Accept": "application/json"},
+                )
+        self.assertEqual((status, result["status"]), (200, "prepared"))
+        for path in result["state"]:
+            self.assertTrue(Path(path).is_relative_to(root), path)
+            self.assertTrue(Path(path).relative_to(root).parts[0].startswith("batch-"))
+        self.assertEqual(batches_at_frame, [[]])
+
 
 class ValidatorTests(unittest.TestCase):
     def setUp(self):
@@ -201,6 +247,24 @@ class ValidatorTests(unittest.TestCase):
         subprocess.run(["metaflac", "--remove-tag=DISCNUMBER", third], check=True)
         _, errors = flac.validate_album_directory(self.path, False, False)
         self.assertTrue(any("Inconsistent DISCNUMBER" in error for error in errors))
+
+    def test_metadata_is_read_from_a_bounded_prefix_in_stream_order(self):
+        padded = self.audio("padded.flac")
+        subprocess.run(["metaflac", "--add-padding=9437184", padded], check=True)
+        with self.assertRaises(ValueError):
+            flac.read_flac_metadata(padded)
+        comments_first = self.path / "comments-first.flac"
+        comments_first.write_bytes(
+            b"fLaC" + bytes([0x84, 0, 0, 8]) + struct.pack("<II", 0, 0)
+        )
+        with self.assertRaises(ValueError):
+            flac.read_flac_metadata(comments_first)
+
+    def test_beets_import_never_guesses_and_keeps_musicbrainz_ids(self):
+        config = (root / "kit" / "beets-config.yaml").read_text()
+        self.assertRegex(config, r"(?m)^import:\n(?:  .*\n)*  quiet_fallback: skip$")
+        zeroed = re.search(r"(?m)^zero:\n(?:  .*\n)*?  fields: (.*)$", config)
+        self.assertNotIn("musicbrainz", zeroed.group(1).lower())
 
     def test_position_accepts_ascii_signed_32_bit_range_only(self):
         self.assertEqual(flac.parse_position("1/2147483647"), 1)

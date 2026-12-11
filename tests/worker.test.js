@@ -112,11 +112,21 @@ test("Access rejects missing, forged and wrong-scope assertions on assets and up
 });
 
 test("Authenticated static assets stay on the Worker", async () => {
-  const { calls, send } = setup();
+  const { calls, send, env } = setup();
   const response = await send("/", { "Cf-Access-Jwt-Assertion": valid });
   assert.equal(await response.text(), "Asset");
   assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(calls, { assets: 1, container: 0 });
+
+  env.ASSETS.fetch = async () =>
+    new Response("<h1>internal details</h1>", {
+      status: 404,
+      headers: { "Content-Type": "text/html" },
+    });
+  const missing = await send("/missing", { "Cf-Access-Jwt-Assertion": valid });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get("Content-Type"), "application/json");
+  assert.doesNotMatch(await missing.text(), /internal details/);
 });
 
 test("Dropbox responses share their reference with the request log", async (t) => {

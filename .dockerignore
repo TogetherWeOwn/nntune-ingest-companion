@@ -6,3 +6,4 @@
 !kit/nntune-validate-flac.py
 !tests/
 !tests/pqc_tls_test.py
+!tests/cover_test.py

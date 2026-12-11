@@ -21,4 +21,8 @@ FROM runtime AS pqc-test
 COPY tests/pqc_tls_test.py /tmp/pqc_tls_test.py
 RUN python3 -I /tmp/pqc_tls_test.py
 
+FROM runtime AS cover-test
+COPY tests/cover_test.py /tmp/cover_test.py
+RUN python3 -I /tmp/cover_test.py
+
 FROM runtime
