@@ -10,18 +10,20 @@ directory = "./public"
 binding = "ASSETS"
 run_worker_first = true
 
-[env.staging]
-name = "nntune-dropbox-staging"
-workers_dev = false
-preview_urls = false
-routes = [{ pattern = "drop-staging.nntune.com", custom_domain = true }]
-
-[env.staging.observability]
+[observability]
 enabled = true
 head_sampling_rate = 1.0
 redact_query_string = true
 logs = { enabled = true, invocation_logs = true }
 traces = { enabled = true }
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DropBoxContainer"]
+
+[env.staging]
+name = "nntune-dropbox-staging"
+routes = [{ pattern = "drop-staging.nntune.com", custom_domain = true }]
 
 [[env.staging.containers]]
 class_name = "DropBoxContainer"
@@ -34,22 +36,9 @@ observability = { enabled = false }
 name = "DROPBOX"
 class_name = "DropBoxContainer"
 
-[[env.staging.migrations]]
-tag = "v1"
-new_sqlite_classes = ["DropBoxContainer"]
-
 [env.production]
 name = "nntune-dropbox-production"
-workers_dev = false
-preview_urls = false
 routes = [{ pattern = "drop.nntune.com", custom_domain = true }]
-
-[env.production.observability]
-enabled = true
-head_sampling_rate = 1.0
-redact_query_string = true
-logs = { enabled = true, invocation_logs = true }
-traces = { enabled = true }
 
 [[env.production.containers]]
 class_name = "DropBoxContainer"
@@ -61,7 +50,3 @@ observability = { enabled = false }
 [[env.production.durable_objects.bindings]]
 name = "DROPBOX"
 class_name = "DropBoxContainer"
-
-[[env.production.migrations]]
-tag = "v1"
-new_sqlite_classes = ["DropBoxContainer"]
