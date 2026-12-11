@@ -17,4 +17,4 @@ RUN chmod +x /app/nntune-validate-flac.py /app/nntune-watch-and-upload.py
 
 ENV PYTHONUNBUFFERED=1
 ENTRYPOINT ["python3", "/app/nntune-watch-and-upload.py"]
-CMD ["--data-dir", "/data", "--beets-config", "/config/beets-config.yaml", "--mode", "prep-only"]
+CMD ["--data-dir", "/data", "--beets-config", "/config/beets-config.yaml"]

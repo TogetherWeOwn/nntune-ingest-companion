@@ -347,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(request, dict):
                 raise ApiError(400, "invalid_prepare", "Invalid preparation request.")
             count = request.get("trackCount")
-            release = request.get("mb_release_id", request.get("releaseId"))
+            release = request.get("mb_release_id")
             if (
                 type(count) is not int
                 or count != len(batch.tracks)
@@ -356,12 +356,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(
                     409, "upload_incomplete", "The album upload is incomplete."
                 )
-            if (
-                "mb_release_id" in request
-                and "releaseId" in request
-                and release != request["releaseId"]
-                or release is not None
-                and (not isinstance(release, str) or not re.fullmatch(UUID, release))
+            if release is not None and (
+                not isinstance(release, str) or not re.fullmatch(UUID, release)
             ):
                 raise ApiError(
                     400,
@@ -390,7 +386,6 @@ class Handler(BaseHTTPRequestHandler):
                     "reason": "The album preparation process failed.",
                 }
         finally:
-            # The final frame acknowledges that the audio and the beets DB are gone.
             scratch.wipe()
         self.frame(result)
 
@@ -428,7 +423,6 @@ class Handler(BaseHTTPRequestHandler):
         command = [sys.executable, str(PIPELINE), str(path)]
         if release:
             command.append(release)
-        # Redirect per-session state and temporary files from all pipeline tools to scratch.
         env = {
             name: os.environ[name]
             for name in (

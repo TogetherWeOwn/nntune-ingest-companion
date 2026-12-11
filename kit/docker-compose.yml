@@ -3,23 +3,15 @@ services:
     build: .
     container_name: nntune-ingest-companion
     restart: unless-stopped
-    environment:
-      NNTUNE_API_URL: "https://api.nntune.com"
-      # Set your scoped NNTune admin ingest token when --mode upload goes live:
-      NNTUNE_INGEST_TOKEN: "${NNTUNE_INGEST_TOKEN:-}"
     volumes:
       - ./music/inbox:/data/inbox
       - ./music/ready:/data/ready
       - ./music/needs-review:/data/needs-review
-      - ./music/uploaded:/data/uploaded
       - ./music/logs:/data/logs
       - ./music/beets-library.db:/data/beets-library.db
       - ./beets-config.yaml:/config/beets-config.yaml:ro
-    # Switch --mode prep-only to --mode upload once NNTune's live S3 ingest API is active
     command:
       - "--data-dir"
       - "/data"
       - "--beets-config"
       - "/config/beets-config.yaml"
-      - "--mode"
-      - "prep-only"

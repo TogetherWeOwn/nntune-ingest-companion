@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createLocalJWKSet } from "jose";
 import {
@@ -111,11 +112,21 @@ test("Access rejects missing, forged and wrong-scope assertions on assets and up
 });
 
 test("Authenticated static assets stay on the Worker", async () => {
-  const { calls, send } = setup();
+  const { calls, send, env } = setup();
   const response = await send("/", { "Cf-Access-Jwt-Assertion": valid });
   assert.equal(await response.text(), "Asset");
   assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(calls, { assets: 1, container: 0 });
+
+  env.ASSETS.fetch = async () =>
+    new Response("<h1>internal details</h1>", {
+      status: 404,
+      headers: { "Content-Type": "text/html" },
+    });
+  const missing = await send("/missing", { "Cf-Access-Jwt-Assertion": valid });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get("Content-Type"), "application/json");
+  assert.doesNotMatch(await missing.text(), /internal details/);
 });
 
 test("Dropbox responses share their reference with the request log", async (t) => {
@@ -151,13 +162,40 @@ test("Dropbox responses share their reference with the request log", async (t) =
     responses.map((response) => response.status),
     [200, 404, 409, 403],
   );
-  assert.equal((await responses[0].json()).request_id, undefined);
+  const bodies = [await responses[0].json()];
+  assert.equal(bodies[0].request_id, undefined);
   for (const index of [1, 2]) {
     const body = await responses[index].json();
     assert.equal(body.request_id, refs[index]);
     assert.ok(body.reason.endsWith(`(reference ${refs[index]})`));
+    bodies.push(body);
   }
   assert.equal(responses[2].headers.get("Retry-After"), "5");
+  const standard = new Set([
+    "cache-control",
+    "content-length",
+    "content-security-policy",
+    "content-type",
+    "referrer-policy",
+    "x-content-type-options",
+  ]);
+  const apiDoc = await readFile(
+    new URL("../docs/api.md", import.meta.url),
+    "utf8",
+  );
+  const surface = new Set([
+    ...responses.flatMap((response) => [...response.headers.keys()]),
+    ...bodies.flatMap(Object.keys),
+  ]);
+  assert.deepEqual(
+    [...surface].filter(
+      (name) =>
+        !standard.has(name) &&
+        !apiDoc.toLowerCase().includes(`\`${name.toLowerCase()}\``),
+    ),
+    [],
+    "docs/api.md must name every header and field the Worker returns",
+  );
   assert.equal(responses[3].body, null);
   const records = log.mock.calls.map((call) => call.arguments[0]);
   assert.deepEqual(

@@ -1,5 +1,3 @@
-"""Offline metadata responses for synthetic audio in the local test image."""
-
 import io
 import json
 from urllib.parse import parse_qs, urlsplit

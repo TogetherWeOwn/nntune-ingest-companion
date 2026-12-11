@@ -47,11 +47,13 @@ Send `Content-Type: application/json`, `Content-Length` of 1–1024 bytes, and a
 | `needs-review` | `reason` and `candidates`, the ranked list of MusicBrainz releases returned by matching. The list can be empty. |
 | `failed` | `reason`, with `code` for pipeline execution errors |
 
-Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. The browser's legacy `releaseId` field still works. Both fields may be supplied if they agree. Every final outcome, including `needs-review`, follows the scratch wipe.
+Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. Every final outcome, including `needs-review`, follows the scratch wipe.
 
 ### Errors and retries
 
 Application errors before preparation starts use a non-2xx HTTP status and a JSON body with `code` and `reason`. Read `Retry-After` as seconds when present.
+
+Every response carries an `X-Request-Id` header. Error bodies repeat it as `request_id` and end `reason` with `(reference <id>)`. Quote that reference when you report a problem.
 
 | HTTP | Codes | Caller action |
 | --- | --- | --- |

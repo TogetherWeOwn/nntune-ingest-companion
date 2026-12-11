@@ -1,5 +1,3 @@
-"""Prepare a staged album using the kit FLAC validator and beets autotagger."""
-
 import json
 import logging
 import os
@@ -102,7 +100,6 @@ def review_reason(proposal, release_id):
 
 
 def fetch_cover(release_id):
-    """Fetch a bounded CAA thumbnail and accept only verified dimensions and formats."""
     url = f"https://coverartarchive.org/release/{release_id}/front-500"
     try:
         for _ in range(4):
@@ -258,8 +255,6 @@ def main():
             "reason": "MusicBrainz lookup failed. Retry with a release ID.",
             "candidates": [],
         }
-    # Phase B plugs in here while the validated album still exists. Phase A
-    # returns preparation metadata only. The HTTP process owns the scratch lifetime.
     (path / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
 

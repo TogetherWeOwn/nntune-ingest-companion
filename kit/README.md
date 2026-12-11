@@ -30,14 +30,14 @@ The validator preserves individual artist credits and MusicBrainz artist IDs, de
 
 ---
 
-## Option B: Automated Drop-Folder Pipeline (`beets` + AcoustID + Validator + API Uploader)
+## Option B: Automated Drop-Folder Pipeline (`beets` + AcoustID + Validator)
 
 ### 1. Get your free AcoustID API key
 Sign in at https://acoustid.org/new-application, copy your application key, and paste it into `beets-config.yaml` under `acoustid: apikey:`.
 
 ### 2. Run via Docker (recommended — bundles `beets`, `fpcalc`, `flac`, `metaflac`)
 ```bash
-mkdir -p music/inbox music/ready music/needs-review music/uploaded music/logs
+mkdir -p music/inbox music/ready music/needs-review music/logs
 touch music/beets-library.db
 docker compose up -d
 ```
@@ -51,16 +51,12 @@ One-off validation + duplicate-tag repair on an already tagged album folder:
 python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
 ```
 
-One-pass drop-folder run (`prep-only` mode works immediately today):
+One-pass drop-folder run:
 ```bash
 python3 nntune-watch-and-upload.py \
   --data-dir ./music \
   --beets-config ./beets-config.yaml \
-  --mode prep-only \
   --once
 ```
 
-### 4. Turning on automatic upload when NNTune's S3 ingest API goes live
-1. Generate your scoped admin ingest token in NNTune.
-2. Export `NNTUNE_API_URL` and `NNTUNE_INGEST_TOKEN`.
-3. Switch `--mode prep-only` to `--mode upload` in `docker-compose.yml` (or CLI). Every validated album in `music/ready/` uploads encrypted to NNTune and moves to `music/uploaded/`.
+Validated albums stay in `music/ready/` with their manifest. Publishing to NNTune waits for its ingest API.

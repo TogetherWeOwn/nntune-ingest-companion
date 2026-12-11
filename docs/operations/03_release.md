@@ -18,12 +18,8 @@ After release review, dispatch production from `main` with the successful stagin
 
 ## Rollback
 
-If a production check fails or the watch shows a regression, roll back at once: dispatch production with the staging run ID of the previous release, and the workflow redeploys that commit's Worker and image. Run `46748647450` (the last release before the container smoke existed) is admitted only for that rollback, with its commit and image digest pinned in the workflow. A production smoke that reports the container busy with another album retries for up to 25 minutes.
+If a production check fails or the watch shows a regression, roll back at once: dispatch production with the staging run ID of the previous release, and the workflow redeploys that commit's Worker and image. A production smoke that reports the container busy with another album retries for up to 25 minutes.
 
 ### Offline rollback
 
 For a first release rollback, or the offline rollback, remove the production Worker custom domain route and stop the container. Keep the Access policy in place.
-
-## Why there is no nightly train yet
-
-The blueprint's scheduled nightly→stable train (`release_service`) is not enabled here: its deploy jobs have no slot for the environment secrets, Node setup and image-digest promotion this workflow needs. Until it does, this workflow is the release. Versions, when tags start, are semver (`vX.Y.Z`); the repository has no tags today.

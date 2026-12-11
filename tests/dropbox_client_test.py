@@ -1,5 +1,3 @@
-"""Exercise the CLI without Access credentials or a live Cloudflare application."""
-
 import hashlib
 import importlib.util
 import io
