@@ -53,6 +53,8 @@ Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `arti
 
 Application errors before preparation starts use a non-2xx HTTP status and a JSON body with `code` and `reason`. Read `Retry-After` as seconds when present.
 
+Every response carries an `X-Request-Id` header. Error bodies repeat it as `request_id` and end `reason` with `(reference <id>)`. Quote that reference when you report a problem.
+
 | HTTP | Codes | Caller action |
 | --- | --- | --- |
 | `400` | `invalid_chunk_headers`, `invalid_header`, `invalid_chunk`, `incomplete_body`, `invalid_prepare`, `invalid_release_id` | Correct the request. |
