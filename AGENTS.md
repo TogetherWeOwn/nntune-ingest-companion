@@ -37,7 +37,12 @@ When you are corrected, add a check first, then its row.
 | Rule | Enforced by |
 | ---- | ----------- |
 | Access is verified on every request, static assets included | `tests/worker.test.js` |
-| Scratch is wiped before every outcome | `tests/integration.test.js` |
+| Access assertions and cookies never reach the container, and error bodies never carry upstream detail | `tests/worker.test.js` |
+| Scratch is wiped before every outcome and on restart, and pipeline tools keep their state in it | `tests/integration.test.js`, `tests/validator_test.py` |
+| Cover art comes only from the Cover Art Archive over HTTPS, size-bounded, as a JPEG or PNG of at most 1000 px | `tests/cover_test.py` (`cover-test` image stage) |
+| The validator reads a bounded FLAC prefix and rejects malformed metadata | `tests/validator_test.py` |
+| The kit's beets import never guesses a match and never clears MusicBrainz IDs | `tests/validator_test.py` |
+| Production promotes only a smoke-tested staging run from `main`, and fails closed without a redeployable rollback target | `.github/scripts/release.test.cjs` |
 | Bind only the assets and the container, never an NNTune DB, KV or KEK | `ci/wrangler-guard.py` |
 | Staging and production differ only in name and route | `ci/wrangler-guard.py` |
 | Python images stay on trixie, pinned by digest, and `kit/Dockerfile` uses the tested runtime base | `ci/pqc-tls-guard.sh` |
