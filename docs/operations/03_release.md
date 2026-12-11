@@ -18,7 +18,7 @@ After release review, dispatch production from `main` with the successful stagin
 
 ## Rollback
 
-If a production check fails or the watch shows a regression, roll back at once: dispatch production with the staging run ID of the previous release, and the workflow redeploys that commit's Worker and image. Run `46748647450` (the last release before the container smoke existed) is admitted only for that rollback, with its commit and image digest pinned in the workflow. A production smoke that reports the container busy with another album retries for up to 25 minutes.
+If a production check fails or the watch shows a regression, roll back at once: dispatch production with the staging run ID of the previous release, and the workflow redeploys that commit's Worker and image. A production smoke that reports the container busy with another album retries for up to 25 minutes.
 
 ### Offline rollback
 
