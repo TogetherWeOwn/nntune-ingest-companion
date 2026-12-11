@@ -2,16 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
@@ -77,113 +73,16 @@ def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
     return None
 
 
-def api_request(
-    url: str,
-    method: str,
-    token: str,
-    body: Optional[Dict[str, object]] = None,
-    extra_headers: Optional[Dict[str, str]] = None,
-) -> Dict[str, object]:
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body}") from exc
-
-
-def upload_album_manifest(
-    album_dir: Path,
-    manifest_path: Path,
-    api_url: str,
-    token: str,
-    uploaded_dir: Path,
-) -> bool:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    base = api_url.rstrip("/")
-
-    for track in manifest["tracks"]:
-        tags = track["tags"]
-        payload = {
-            "file_bytes": track["file_bytes"],
-            "content_sha256": track["content_sha256"],
-            "title": tags["TITLE"],
-            "artist": tags["ARTIST"],
-            "album": tags.get("ALBUM"),
-            "album_artist": tags.get("ALBUMARTIST"),
-            "disc_number": track["disc_number"],
-            "track_number": track["track_number"],
-            "musicbrainz_albumid": tags.get("MUSICBRAINZ_ALBUMID"),
-            "musicbrainz_trackid": tags.get("MUSICBRAINZ_TRACKID"),
-            "musicbrainz_artistid": tags.get("MUSICBRAINZ_ARTISTID"),
-            "musicbrainz_albumartistid": tags.get("MUSICBRAINZ_ALBUMARTISTID"),
-        }
-        try:
-            session = api_request(
-                f"{base}/v1/ingest/sessions",
-                method="POST",
-                token=token,
-                body=payload,
-                extra_headers={"Idempotency-Key": track["idempotency_key"]},
-            )
-        except RuntimeError as exc:
-            msg = str(exc)
-            if "HTTP 404" in msg or "HTTP 501" in msg:
-                print(
-                    "[HOLD] NNTune programmatic ingest endpoint (/v1/ingest/sessions) is not live yet; "
-                    f"keeping validated album in {album_dir}"
-                )
-                return False
-            raise
-
-        session_id = session.get("session_id")
-        if not session.get("upload_urls"):
-            raise RuntimeError(
-                f"Session {session_id} returned no upload_urls; wait for NNTune S3 ingest activation."
-            )
-        raise NotImplementedError(
-            "Ciphertext chunk envelope upload hooks in here once ADR 0015 AEAD framing is finalized on the server."
-        )
-
-    uploaded_dir.mkdir(parents=True, exist_ok=True)
-    dest = uploaded_dir / album_dir.name
-    if dest.exists():
-        dest = uploaded_dir / f"{album_dir.name}-{int(time.time())}"
-    shutil.move(str(album_dir), str(dest))
-    (dest / ".nntune-uploaded").write_text(
-        f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
-    )
-    print(f"[UPLOADED] {album_dir.name} -> {dest}")
-    return True
-
-
 def process_once(
     inbox_dir: Path,
     ready_dir: Path,
     needs_review_dir: Path,
-    uploaded_dir: Path,
     beets_config: Path,
     validator_path: Path,
-    mode: str,
     skip_beets: bool,
     settle_seconds: float,
-    api_url: str,
-    api_token: str,
 ) -> int:
-    for d in (inbox_dir, ready_dir, needs_review_dir, uploaded_dir):
+    for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     if not skip_beets:
@@ -208,43 +107,28 @@ def process_once(
 
     failures = 0
     for album_dir in find_album_dirs(ready_dir):
-        if (album_dir / ".nntune-uploaded").exists():
+        if (album_dir / "nntune-manifest.json").exists():
             continue
-        manifest_path = album_dir / "nntune-manifest.json"
-        if not manifest_path.exists():
-            err = run_validator(album_dir, validator_path)
-            if err:
-                failures += 1
-                move_to_needs_review(album_dir, needs_review_dir, err)
-                continue
-
-        if mode == "upload":
-            if not api_url or not api_token:
-                print(
-                    "[ERROR] --mode upload requires NNTUNE_API_URL and NNTUNE_INGEST_TOKEN",
-                    file=sys.stderr,
-                )
-                return 1
-            upload_album_manifest(
-                album_dir, manifest_path, api_url, api_token, uploaded_dir
-            )
+        err = run_validator(album_dir, validator_path)
+        if err:
+            failures += 1
+            move_to_needs_review(album_dir, needs_review_dir, err)
 
     return 1 if failures else 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Watch inbox/ FLAC drop folder and prepare/upload to NNTune."
+        description="Watch the inbox/ FLAC drop folder and prepare albums for NNTune."
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=Path("/data"),
-        help="Root containing inbox/ready/needs-review/uploaded",
+        help="Root containing inbox/ready/needs-review",
     )
     parser.add_argument("--beets-config", type=Path, default=DEFAULT_BEETS_CONFIG)
     parser.add_argument("--validator", type=Path, default=DEFAULT_VALIDATOR)
-    parser.add_argument("--mode", choices=("prep-only", "upload"), default="prep-only")
     parser.add_argument(
         "--skip-beets",
         action="store_true",
@@ -263,22 +147,16 @@ def main() -> int:
     args = parser.parse_args()
 
     root = args.data_dir.resolve()
-    api_url = os.environ.get("NNTUNE_API_URL", "https://api.nntune.com")
-    api_token = os.environ.get("NNTUNE_INGEST_TOKEN", "")
 
     while True:
         rc = process_once(
             inbox_dir=root / "inbox",
             ready_dir=root / "ready",
             needs_review_dir=root / "needs-review",
-            uploaded_dir=root / "uploaded",
             beets_config=args.beets_config.resolve(),
             validator_path=args.validator.resolve(),
-            mode=args.mode,
             skip_beets=args.skip_beets,
             settle_seconds=args.settle_seconds,
-            api_url=api_url,
-            api_token=api_token,
         )
         if args.once:
             return rc
