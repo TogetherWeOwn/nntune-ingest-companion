@@ -344,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(request, dict):
                 raise ApiError(400, "invalid_prepare", "Invalid preparation request.")
             count = request.get("trackCount")
-            release = request.get("mb_release_id", request.get("releaseId"))
+            release = request.get("mb_release_id")
             if (
                 type(count) is not int
                 or count != len(batch.tracks)
@@ -353,12 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(
                     409, "upload_incomplete", "The album upload is incomplete."
                 )
-            if (
-                "mb_release_id" in request
-                and "releaseId" in request
-                and release != request["releaseId"]
-                or release is not None
-                and (not isinstance(release, str) or not re.fullmatch(UUID, release))
+            if release is not None and (
+                not isinstance(release, str) or not re.fullmatch(UUID, release)
             ):
                 raise ApiError(
                     400,
