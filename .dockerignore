@@ -7,3 +7,6 @@
 !tests/
 !tests/pqc_tls_test.py
 !tests/cover_test.py
+!tests/submission_test.py
+!tests/fixture/
+!tests/fixture/sitecustomize.py
