@@ -18,6 +18,14 @@ from uuid import uuid4
 CHUNK_BYTES = 32 * 1024 * 1024
 TRACK_BYTES = 1024**3
 MAX_RESPONSE = 1024 * 1024
+# The drop box still holds every accepted chunk after these, so the same request can be sent again.
+RETRY_CODES = {
+    "batch_active",
+    "request_busy",
+    "incomplete_body",
+    "upload_timeout",
+    "prepare_timeout",
+}
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
@@ -123,9 +131,7 @@ class Client:
             if status == 200 and result:
                 return result
             code = result.get("code")
-            retryable = status == 503 or (
-                status == 409 and code in ("batch_active", "request_busy")
-            )
+            retryable = status == 503 or code in RETRY_CODES
             if retryable and attempt + 1 < attempts:
                 delay = (
                     int(retry_after)

@@ -35,7 +35,7 @@ Each upload uses `Content-Type: application/octet-stream` and the following head
 | `X-Chunk-Offset` | Byte offset into the track, starting at 0 and increasing by 33,554,432 |
 | `X-Chunk-SHA256` | Lowercase hexadecimal SHA-256 digest of the request body |
 
-Retry a transient failure with the same batch, track, offset, and bytes. The server can acknowledge a previously accepted chunk using its digest. After five minutes of upload inactivity, staged data expires. Start at track `0` with a fresh UUID after `410 batch_expired`.
+Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. After five minutes of upload inactivity, staged data expires. Start at track `0` with a fresh UUID after `410 batch_expired`.
 
 ### Prepare and review
 
@@ -47,7 +47,7 @@ Send `Content-Type: application/json`, `Content-Length` of 1–1024 bytes, and a
 | `needs-review` | `reason` and `candidates`, the ranked list of MusicBrainz releases returned by matching. The list can be empty. |
 | `failed` | `reason`, with `code` for pipeline execution errors |
 
-Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. The release ID selects an edition. A match that contradicts source positions or MusicBrainz IDs still returns `needs-review`. Repeated titles require `TRACKNUMBER` and, on multi-disc releases, `DISCNUMBER`. Check those tags on copies before retrying. Every final outcome, including `needs-review`, follows the scratch wipe.
+Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. The release ID selects an edition. A match that contradicts source positions or MusicBrainz IDs still returns `needs-review`. Disc or track totals in the source tags must also match the release. For example, files tagged `DISCTOTAL=2` do not match a one-disc edition. Repeated titles require `TRACKNUMBER` and, on multi-disc releases, `DISCNUMBER`. Check those tags on copies before retrying. Every final outcome, including `needs-review`, follows the scratch wipe.
 
 ### Errors and retries
 
@@ -57,10 +57,11 @@ Every response carries an `X-Request-Id` header. Error bodies repeat it as `requ
 
 | HTTP | Codes | Caller action |
 | --- | --- | --- |
-| `400` | `invalid_chunk_headers`, `invalid_header`, `invalid_chunk`, `incomplete_body`, `invalid_prepare`, `invalid_release_id` | Correct the request. |
+| `400` | `invalid_chunk_headers`, `invalid_header`, `invalid_chunk`, `invalid_prepare`, `invalid_release_id` | Correct the request. |
+| `400` | `incomplete_body` | The request body was cut short. Send the same request again. |
 | `403` | `access_required`, `origin_required`, `invalid_subject` | Check the Access application, credentials, and Origin rules. |
 | `404`, `405` | `unknown_route`, `method_not_allowed` | Check the path and method. |
-| `408` | `upload_timeout`, `prepare_timeout` | Start a fresh batch. |
+| `408` | `upload_timeout`, `prepare_timeout` | Send the same request again. |
 | `409` | `batch_active`, `request_busy` | Retry the same request after `Retry-After`. |
 | `409` | `upload_order`, `chunk_conflict`, `upload_incomplete` | Correct the workflow and upload a fresh batch. |
 | `410` | `batch_expired` | The batch is absent for this identity. Upload again under a new UUID if needed. |
@@ -69,7 +70,7 @@ Every response carries an `X-Request-Id` header. Error bodies repeat it as `requ
 | `500` | `internal_error` | Check the session before retrying. |
 | `503` | `container_unavailable` | Retry after `Retry-After`. A subsequent `410` means the batch needs to be uploaded again. |
 
-If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated. A `410` on cancel means the caller has no staged data for that batch.
+The drop box prepares a batch at most once. It keeps the batch when a prepare request is interrupted before its complete body arrives. After that, the batch ends with the request, even if the connection is lost. If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated. A `410` on cancel means the caller has no staged data for that batch.
 
 ## Python CLI
 
@@ -83,4 +84,4 @@ python3 scripts/dropbox-client.py --json upload ./album-one --mb-release-id 1111
 python3 scripts/dropbox-client.py --json cancel aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
 ```
 
-Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.
+Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted or timed-out request bodies, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.

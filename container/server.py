@@ -39,6 +39,10 @@ class ApiError(Exception):
         self.retry_after = retry_after
 
 
+class BodyInterrupted(ApiError):
+    """The request body stopped early. Chunks accepted before it are intact."""
+
+
 @dataclass
 class Track:
     size: int
@@ -103,6 +107,18 @@ class Scratch:
         if self.batch:
             shutil.rmtree(self.batch.path)
             self.batch = None
+
+    def wipe_own(self, key):
+        if self.batch and self.batch.key == key:
+            self.wipe()
+
+    def keep_accepted(self, key):
+        """Give the caller another idle period to resume, if there is anything to resume."""
+        if self.batch and self.batch.key == key:
+            if any(track.received for track in self.batch.tracks.values()):
+                self.refresh()
+            else:
+                self.wipe()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -178,6 +194,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         rejected = None
+        key = (subject, route["batch"])
         try:
             if scratch.stopping.is_set():
                 raise ApiError(
@@ -186,15 +203,19 @@ class Handler(BaseHTTPRequestHandler):
                     "The drop box is stopping. Retry shortly.",
                     5,
                 )
-            handle((subject, route["batch"]), route)
+            handle(key, route)
+        except BodyInterrupted as exc:
+            scratch.keep_accepted(key)
+            rejected = exc
         except ApiError as exc:
-            if scratch.batch and scratch.batch.key == (subject, route["batch"]):
-                scratch.wipe()
+            scratch.wipe_own(key)
             rejected = exc
         except (ConnectionError, TimeoutError):
+            scratch.keep_accepted(key)
             self.close_connection = True
         except Exception:
             logging.exception("Drop-box request failed")
+            scratch.wipe_own(key)
             if not self.started_stream:
                 self.json_response(
                     500,
@@ -263,47 +284,43 @@ class Handler(BaseHTTPRequestHandler):
                 400, "invalid_chunk", "Invalid chunk number, size or SHA-256."
             )
         batch = scratch.get(key, create=index == 0 and offset == 0)
-        ready = False
-        try:
-            track = batch.tracks.get(index)
-            if track is None:
-                if (
-                    index != len(batch.tracks)
-                    or offset != 0
-                    or any(t.received != t.size for t in batch.tracks.values())
-                ):
-                    raise ApiError(
-                        409, "upload_order", "Upload each track and chunk in order."
-                    )
-                if batch.total + size > BATCH_BYTES:
-                    raise ApiError(
-                        413, "album_too_large", "Album exceeds the 2 GiB scratch limit."
-                    )
-                track = batch.tracks[index] = Track(size)
-                batch.total += size
-            if size != track.size or offset > track.received:
+        track = batch.tracks.get(index)
+        if track is None:
+            if (
+                index != len(batch.tracks)
+                or offset != 0
+                or any(t.received != t.size for t in batch.tracks.values())
+            ):
                 raise ApiError(
-                    409, "chunk_conflict", "The chunk does not match the staged track."
+                    409, "upload_order", "Upload each track and chunk in order."
                 )
+            if batch.total + size > BATCH_BYTES:
+                raise ApiError(
+                    413, "album_too_large", "Album exceeds the 2 GiB scratch limit."
+                )
+            track = batch.tracks[index] = Track(size)
+            batch.total += size
+        if size != track.size or offset > track.received:
+            raise ApiError(
+                409, "chunk_conflict", "The chunk does not match the staged track."
+            )
 
-            duplicate = offset < track.received
-            if duplicate and track.chunks.get(offset) != expected:
-                raise ApiError(
-                    409,
-                    "chunk_conflict",
-                    "The retried chunk differs from the staged chunk.",
-                )
-            path = batch.path / f"{index:03}.flac"
-            with path.open("ab") as output:
-                self.read_chunk(length, expected, None if duplicate else output)
-            if not duplicate:
-                track.chunks[offset] = expected
-                track.received += length
-            scratch.refresh()
-            ready = True
-        finally:
-            if not ready:
-                scratch.wipe()
+        duplicate = offset < track.received
+        if duplicate and track.chunks.get(offset) != expected:
+            raise ApiError(
+                409,
+                "chunk_conflict",
+                "The retried chunk differs from the staged chunk.",
+            )
+        path = batch.path / f"{index:03}.flac"
+        with path.open("ab") as output:
+            # Drop what an interrupted attempt wrote after the last accepted chunk.
+            output.truncate(track.received)
+            self.read_chunk(length, expected, None if duplicate else output)
+        if not duplicate:
+            track.chunks[offset] = expected
+            track.received += length
+        scratch.refresh()
         self.json_response(200, received=track.received)
 
     def read_chunk(self, length, expected, output):
@@ -311,10 +328,10 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + UPLOAD_SECONDS
         while length:
             if time.monotonic() >= deadline or self.server.scratch.stopping.is_set():
-                raise ApiError(408, "upload_timeout", "Upload timed out.")
+                raise BodyInterrupted(408, "upload_timeout", "Upload timed out.")
             data = self.rfile.read1(min(length, 1024 * 1024))
             if not data:
-                raise ApiError(
+                raise BodyInterrupted(
                     400, "incomplete_body", "Chunk ended before its declared length."
                 )
             length -= len(data)
@@ -336,10 +353,11 @@ class Handler(BaseHTTPRequestHandler):
     def prepare(self, key, _route):
         scratch = self.server.scratch
         batch = scratch.get(key)
+        body = self.read_prepare(self.number_header("Content-Length", 1, 1024))
+        # The complete request uses up the batch, so one upload is prepared at most once.
         try:
-            length = self.number_header("Content-Length", 1, 1024)
             try:
-                request = json.loads(self.read_prepare(length))
+                request = json.loads(body)
             except (ValueError, RecursionError):
                 raise ApiError(
                     400, "invalid_prepare", "Invalid preparation request."
@@ -394,10 +412,12 @@ class Handler(BaseHTTPRequestHandler):
         data = bytearray()
         while len(data) < length:
             if time.monotonic() >= deadline or self.server.scratch.stopping.is_set():
-                raise ApiError(408, "prepare_timeout", "Preparation request timed out.")
+                raise BodyInterrupted(
+                    408, "prepare_timeout", "Preparation request timed out."
+                )
             part = self.rfile.read1(length - len(data))
             if not part:
-                raise ApiError(
+                raise BodyInterrupted(
                     400,
                     "incomplete_body",
                     "Preparation request ended before its declared length.",

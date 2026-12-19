@@ -1,6 +1,16 @@
 const CHUNK_BYTES = 32 * 1024 * 1024;
 const TRACK_BYTES = 1024 * 1024 * 1024;
 const REVIEW_MS = 5 * 60 * 1000;
+const RETRIES = 6;
+const RETRY_MS = 5000;
+// The drop box still holds every accepted chunk after these, so the same request can be sent again.
+const RETRY_CODES = [
+  "request_busy",
+  "container_unavailable",
+  "incomplete_body",
+  "upload_timeout",
+  "prepare_timeout",
+];
 const byId = (id) => document.getElementById(id);
 const drop = byId("drop");
 const folder = byId("folder");
@@ -133,6 +143,29 @@ function renderTrack({ file, path }, index) {
   return bar;
 }
 
+const requestError = (result, fallback, lost) =>
+  Object.assign(new Error(result?.reason || fallback), {
+    retry: lost || RETRY_CODES.includes(result?.code),
+  });
+
+async function withRetry(signal, send) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (error) {
+      if (signal.aborted || !error.retry || attempt === RETRIES) throw error;
+    }
+    const message = status.textContent;
+    status.textContent = "The upload was interrupted. Resuming…";
+    await new Promise((resolve) => {
+      setTimeout(resolve, RETRY_MS);
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+    signal.throwIfAborted();
+    status.textContent = message;
+  }
+}
+
 async function uploadTrack(url, { file }, bar, signal) {
   for (let offset = 0; offset < file.size; offset += CHUNK_BYTES) {
     signal.throwIfAborted();
@@ -145,7 +178,9 @@ async function uploadTrack(url, { file }, bar, signal) {
     const hash = Array.from(new Uint8Array(digest), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    await sendChunk(url, chunk, { offset, size: file.size, hash, signal, bar });
+    await withRetry(signal, () =>
+      sendChunk(url, chunk, { offset, size: file.size, hash, signal, bar }),
+    );
     bar.value = offset + chunk.size;
   }
 }
@@ -173,9 +208,10 @@ function sendChunk(url, chunk, { offset, size, hash, signal, bar }) {
         resolve();
       else
         reject(
-          new Error(
-            xhr.response?.reason ||
-              "Upload failed. Check your Access session and try again.",
+          requestError(
+            xhr.response,
+            "Upload failed. Check your Access session and try again.",
+            xhr.status === 0,
           ),
         );
     });
@@ -199,9 +235,9 @@ async function preparation(url, releaseId, signal) {
     !response.headers.get("Content-Type")?.startsWith("application/x-ndjson")
   ) {
     const result = await response.json().catch(() => null);
-    throw new Error(
-      result?.reason ||
-        "Preparation failed. Check your Access session and try again.",
+    throw requestError(
+      result,
+      "Preparation failed. Check your Access session and try again.",
     );
   }
   let buffer = "";
@@ -282,7 +318,9 @@ async function uploadAlbum(releaseId) {
       await uploadTrack(`${url}/tracks/${index}`, entry, bars[index], signal);
     }
     status.textContent = "Checking audio and matching the release…";
-    const result = await preparation(url, releaseId, signal);
+    const result = await withRetry(signal, () =>
+      preparation(url, releaseId, signal),
+    );
     receivedResult = true;
     if (result.status === "needs-review") {
       needsReview = true;

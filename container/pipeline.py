@@ -120,6 +120,16 @@ def review_reason(proposal, release_id, source_tags):
         }
         if any(tags[key] != expected[key] for key in tags.keys() & expected.keys()):
             return "The match conflicts with the original disc, track or MusicBrainz IDs. Check the edition and source tags before retrying."
+        if any(
+            declared and declared != total
+            for declared, total in (
+                (item.disctotal, first.info.mediums),
+                (tags.get("DISCTOTAL"), first.info.mediums),
+                (item.tracktotal, track.medium_total),
+                (tags.get("TRACKTOTAL"), track.medium_total),
+            )
+        ):
+            return "The source tags declare a different total of discs or tracks than this release has. Add the missing files or choose the matching edition."
     return None
 
 
@@ -215,9 +225,12 @@ def prepare(path, release_id, acoustid_key, *, write_track=write_flac):
         if errors:
             raise BadAlbum(f"Track {track}: {errors[0]}.")
         tags = {key: values[0] for key, values in fields.items()}
-        for key in ("DISCNUMBER", "TRACKNUMBER"):
+        for key, total in (("DISCNUMBER", "DISCTOTAL"), ("TRACKNUMBER", "TRACKTOTAL")):
             if key in tags:
+                declared = tags[key].partition("/")[2]
                 tags[key] = parse_position(tags[key])
+                if tags[key] and declared:
+                    tags[total] = int(declared)
         source_tags[file] = tags
 
     items = [Item.from_path(file) for file in files]

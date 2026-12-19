@@ -6,7 +6,7 @@ The drop box is one Cloudflare Worker (`worker/`) with static assets (`public/`)
 
 - Cloudflare Access is the outer gate. The Worker verifies the Access application JWT (signature, issuer, audience, expiry, issued-at) on every request, including static assets, and ties each batch to the verified identity that created it. See [Drop-box API · Authentication](../api.md#authentication).
 - Browser writes (upload, prepare, cancel, explicit wake) need an `Origin` that exactly matches the drop-box origin. Service tokens may omit `Origin` only when they carry no `CF_Authorization` cookie.
-- The container holds uploaded audio only in scratch (`DROPBOX_SCRATCH`, `/scratch`). It wipes the album directory and beets DB before returning any outcome, including `needs-review`, and on failure, cancellation, expiry and restart.
+- The container holds uploaded audio only in scratch (`DROPBOX_SCRATCH`, `/scratch`). It wipes the album directory and beets DB before returning any outcome, including `needs-review`, and on failure, cancellation, expiry and restart. An interrupted request is not an outcome: accepted chunks stay for one more idle period so the same caller can resume. If no chunk was accepted yet, the batch is wiped to free the drop box.
 - `prep-only` is the only mode deployed. The companion has no NNTune DB, KV or KEK bindings; publishing to the library waits for the live Rank 158 ingest API (Scheme-2 AEAD and ciphertext upload).
 
 ## Durable decisions
