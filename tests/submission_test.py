@@ -32,8 +32,8 @@ class SubmissionTests(unittest.TestCase):
         self.source.mkdir()
         self.outbox = root / "outbox"
         self.target = self.outbox / RELEASE
-        release = fixture.release(RELEASE)
-        media = release["media"]
+        self.release = fixture.release(RELEASE)
+        media = self.release["media"]
         media.append(deepcopy(media[0]))
         self.files = []
         for disc, medium in enumerate(media, 1):
@@ -63,14 +63,14 @@ class SubmissionTests(unittest.TestCase):
                 input=bytes([disc, 0]) * 8000,
                 check=True,
             )
-        self.enterContext(patch.object(fixture, "release", return_value=release))
+        self.enterContext(patch.object(fixture, "release", return_value=self.release))
 
     def test_release_override_cannot_assign_untagged_repeated_titles(self):
         result = pipeline.prepare(self.source, RELEASE, None)
         self.assertEqual(result["status"], "needs-review")
         self.assertIn("DISCNUMBER", result["reason"])
 
-    def test_resume_rejects_replaced_audio_and_delivers_the_original_once(self):
+    def tag_source(self):
         for disc, path in enumerate(self.files, 1):
             audio = fixture.FLAC(path)
             audio["title"], audio["album"], audio["artist"] = (
@@ -82,11 +82,25 @@ class SubmissionTests(unittest.TestCase):
             audio["musicbrainz_albumid"] = RELEASE
             audio["musicbrainz_trackid"] = RECORDINGS[disc - 1]
             audio.save()
-        reference = submission.manifest(self.source)
+        return submission.manifest(self.source)
 
-        def submit():
-            return submission.submit_local(self.source, reference, self.outbox)
+    def test_single_disc_needs_an_explicit_disc_number(self):
+        self.release["media"].pop()
+        self.files.pop().unlink()
+        self.tag_source()
+        audio = fixture.FLAC(self.files[0])
+        del audio["discnumber"]
+        audio.save()
+        implicit = submission.manifest(self.source)
+        self.assertEqual(implicit["tracks"][0]["disc_number"], 1)
+        with self.assertRaisesRegex(pipeline.BadAlbum, "position"):
+            submission.submit_local(self.source, implicit, self.outbox)
+        self.assertFalse(self.outbox.exists())
+        self.assertTrue(
+            submission.submit_local(self.source, self.tag_source(), self.outbox)
+        )
 
+    def interrupt_after_first_track(self, reference):
         write = pipeline.write_flac
 
         def interrupt(item, picture):
@@ -98,8 +112,36 @@ class SubmissionTests(unittest.TestCase):
             patch.object(pipeline, "write_flac", interrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
-            submit()
+            submission.submit_local(self.source, reference, self.outbox)
         self.assertFalse(self.target.exists())
+
+    def resume_tracks(self, reference):
+        self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
+        tracks = [fixture.FLAC(path) for path in self.target.glob("*.flac")]
+        self.assertEqual(len(tracks), len(self.files))
+        return tracks
+
+    def test_resume_embeds_newly_available_cover_on_every_track(self):
+        reference = self.tag_source()
+        with patch.object(pipeline, "fetch_cover", return_value=None):
+            self.interrupt_after_first_track(reference)
+        expected = pipeline.fetch_cover(RELEASE).write()
+        for track in self.resume_tracks(reference):
+            self.assertEqual([p.write() for p in track.pictures], [expected])
+
+    def test_resume_applies_revised_album_title_on_every_track(self):
+        reference = self.tag_source()
+        self.interrupt_after_first_track(reference)
+        self.release["title"] = "Revised Signals"
+        for track in self.resume_tracks(reference):
+            self.assertEqual(track["album"], ["Revised Signals"])
+
+    def test_resume_rejects_replaced_audio_and_delivers_the_original_once(self):
+        reference = self.tag_source()
+        self.interrupt_after_first_track(reference)
+
+        def submit():
+            return submission.submit_local(self.source, reference, self.outbox)
 
         first, second = self.files
         original = first.read_bytes()
@@ -118,7 +160,7 @@ class SubmissionTests(unittest.TestCase):
         first.write_bytes(original)
         self.assertFalse(self.target.exists())
 
-        with patch.object(pipeline, "write_flac", wraps=write) as writes:
+        with patch.object(pipeline, "write_flac", wraps=pipeline.write_flac) as writes:
             self.assertTrue(submit())
             self.assertEqual(writes.call_count, 1)
         self.assertFalse(submit())
