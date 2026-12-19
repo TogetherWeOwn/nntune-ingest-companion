@@ -3,21 +3,31 @@ import importlib.util
 import io
 import json
 import os
+import socket
+import struct
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from email.message import Message
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, build_opener
 
-spec = importlib.util.spec_from_file_location(
-    "dropbox_client",
-    Path(__file__).resolve().parents[1] / "scripts" / "dropbox-client.py",
-)
-cli = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cli)
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).resolve().parents[1] / path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cli = load("dropbox_client", "scripts/dropbox-client.py")
+server = load("server", "container/server.py")
 
 ORIGIN = "https://drop.example"
 RELEASE_ID = "11111111-aaaa-4444-8888-555555555555"
@@ -106,13 +116,18 @@ class ClientTests(unittest.TestCase):
             response({"code": "batch_active"}, 409, 5),
             response({"code": "request_busy"}, 409, 1),
             response({"code": "container_unavailable"}, 503),
+            response({"code": "upload_timeout"}, 408),
+            response({"code": "incomplete_body"}, 400),
             response({"received": 3}),
         ]
+        self.client.retries = 5
         self.client.opener.open.side_effect = retryable
         with patch.object(cli.time, "sleep") as sleep:
             result = self.client.request("PUT", "/api/batches/fixture/tracks/0", b"abc")
         self.assertEqual(result, {"received": 3})
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 1, 4])
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list], [5, 1, 4, 8, 16]
+        )
         self.assertTrue(
             all(
                 call.args[0].data == b"abc"
@@ -277,6 +292,233 @@ class ClientTests(unittest.TestCase):
             with self.subTest(url=url):
                 client = cli.Client(url, "fixture.access", "fixture-secret", 0)
                 self.assertEqual(client.headers["Origin"], origin)
+
+
+PIPELINE = """
+import hashlib, json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+digests = [hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(path.glob("*.flac"))]
+with open({runs!r}, "a") as runs:
+    runs.write(json.dumps(digests) + "\\n")
+(path / "result.json").write_text(json.dumps({{"status": "prepared", "trackCount": len(digests)}}))
+"""
+
+
+class InterruptionTests(unittest.TestCase):
+    """Run the CLI against the container server with a stand-in pipeline."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.album, self.scratch = root / "album", root / "scratch"
+        self.runs = root / "runs"
+        self.album.mkdir()
+        self.runs.touch()
+        self.source = {"1.flac": b"track-one", "2.flac": b"track-two!"}
+        for name, data in self.source.items():
+            (self.album / name).write_bytes(data)
+        pipeline = root / "pipeline.py"
+        pipeline.write_text(PIPELINE.format(runs=str(self.runs)))
+        for target, name, value in (
+            (cli, "CHUNK_BYTES", 4),
+            (server, "CHUNK_BYTES", 4),
+            (server, "PIPELINE", pipeline),
+            (cli, "time", Mock()),
+        ):
+            self.enterContext(patch.object(target, name, value))
+        self.start()
+
+    def start(self):
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.http.scratch = server.Scratch(self.scratch)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop, self.http)
+        self.client = self.connect("operator")
+
+    def stop(self, http):
+        http.shutdown()
+        http.server_close()
+        if http.scratch.timer:
+            http.scratch.timer.cancel()
+
+    def connect(self, subject):
+        client = cli.Client(ORIGIN, "fixture.access", "fixture-secret", 3)
+        client.url = f"http://127.0.0.1:{self.http.server_port}"
+        client.headers["X-Dropbox-Subject"] = subject
+        return client
+
+    def put(self, client, batch, track, offset, data, size):
+        return client.request(
+            "PUT",
+            f"/api/batches/{batch}/tracks/{track}",
+            data,
+            {
+                "X-Chunk-Offset": str(offset),
+                "X-Track-Size": str(size),
+                "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
+            },
+        )
+
+    def interrupt(self, request, fault):
+        """Deliver all but the last body byte, then end the connection."""
+        scratch = self.http.scratch
+        address = ("127.0.0.1", self.http.server_port)
+        with socket.create_connection(address) as connection:
+            head = [f"{request.get_method()} {request.selector} HTTP/1.1"]
+            head += [f"{name}: {value}" for name, value in request.header_items()]
+            head += [f"Content-Length: {len(request.data)}", "", ""]
+            connection.sendall("\r\n".join(head).encode() + request.data[:-1])
+            while not scratch.lock.locked():
+                pass
+            if fault == "reset":
+                linger = struct.pack("ii", 1, 0)
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            elif fault == "stalled":
+                if scratch.batch:
+                    scratch.batch.deadline = 0  # A stall can outlast the idle limit.
+                self.assertEqual(connection.recv(1), b"")
+        with scratch.lock:
+            pass
+
+    def interrupt_once(self, client, method, path, offset, fault):
+        """Record each request. Cut the first match and answer as the Worker does."""
+        deliver, sent, pending = client.opener.open, [], [fault]
+
+        def send(request, *, timeout):
+            key = (
+                request.get_method(),
+                request.selector.split("/", 4)[-1],
+                request.get_header("X-chunk-offset"),
+            )
+            sent.append(key)
+            if key == (method, path, offset) and pending:
+                self.interrupt(request, pending.pop())
+                return response({"code": "container_unavailable"}, 503)
+            return deliver(request, timeout=timeout)
+
+        client.opener = Mock(open=send)
+        return sent
+
+    def prepared(self):
+        return [json.loads(line) for line in self.runs.read_text().splitlines()]
+
+    def test_interrupted_track_or_prepare_resumes_with_every_accepted_chunk(self):
+        uploads = [
+            ("PUT", f"tracks/{track}", offset)
+            for track in (0, 1)
+            for offset in ("0", "4", "8")
+        ]
+        requests = [*uploads, ("POST", "prepare", None)]
+        digests = [hashlib.sha256(data).hexdigest() for data in self.source.values()]
+        setup = server.Handler.setup
+
+        def impatient(handler):
+            setup(handler)
+            handler.connection.settimeout(0.5)
+
+        for cut in (3, 4, 5, 6):
+            for fault in ("closed", "reset", "stalled"):
+                with (
+                    self.subTest(request=requests[cut], fault=fault),
+                    patch.object(server.Handler, "setup", impatient),
+                ):
+                    self.runs.write_text("")
+                    client = self.connect("operator")
+                    sent = self.interrupt_once(client, *requests[cut], fault)
+                    result = cli.upload_album(client, self.album, None)
+                    self.assertEqual(result["status"], "prepared", result)
+                    self.assertEqual(result["trackCount"], 2)
+                    self.assertEqual(self.prepared(), [digests])
+                    self.assertEqual(
+                        sent,
+                        [*requests[: cut + 1], requests[cut], *requests[cut + 1 :]],
+                    )
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+        for name, data in self.source.items():
+            self.assertEqual((self.album / name).read_bytes(), data)
+
+    def test_interrupted_batch_still_ends_on_every_terminal_path(self):
+        def cancel(batch):
+            self.client.request("DELETE", f"/api/batches/{batch}")
+
+        def expire(_batch):
+            with self.http.scratch.lock:
+                self.http.scratch.batch.deadline = 0
+            self.http.scratch.expire()
+
+        def restart(_batch):
+            self.stop(self.http)
+            self.start()
+
+        def wrong_digest(batch):
+            headers = {"X-Chunk-Offset": "0", "X-Track-Size": "3"}
+            headers["X-Chunk-SHA256"] = "0" * 64
+            path = f"/api/batches/{batch}/tracks/1"
+            self.client.request("PUT", path, b"two", headers)
+
+        for end, code in (
+            (cancel, None),
+            (expire, None),
+            (restart, None),
+            (wrong_digest, "checksum_mismatch"),
+            (
+                lambda batch: self.put(self.client, batch, 0, 0, b"new", 3),
+                "chunk_conflict",
+            ),
+            (
+                lambda batch: self.put(self.client, batch, 1, 0, b"two!", 4),
+                "chunk_conflict",
+            ),
+            (
+                lambda batch: self.put(self.client, batch, 2, 0, b"six", 3),
+                "upload_order",
+            ),
+            *(
+                (
+                    lambda batch, count=count: self.client.request(
+                        "POST",
+                        f"/api/batches/{batch}/prepare",
+                        json.dumps({"trackCount": count}).encode(),
+                    ),
+                    "upload_incomplete",
+                )
+                for count in (1, 2, 3)
+            ),
+        ):
+            with self.subTest(code=code or end.__name__):
+                self.client = self.connect("operator")
+                batch = cli.uuid4()
+                self.put(self.client, batch, 0, 0, b"one", 3)
+                sent = self.interrupt_once(
+                    self.client, "PUT", "tracks/1", "0", "closed"
+                )
+                self.client.retries = 0
+                with self.assertRaises(cli.ClientError):
+                    self.put(self.client, batch, 1, 0, b"two", 3)
+                self.assertEqual(len(sent), 1)
+                self.assertNotEqual(list(self.scratch.iterdir()), [])
+                if code:
+                    with self.assertRaises(cli.ClientError) as raised:
+                        end(batch)
+                    self.assertEqual(raised.exception.result["code"], code)
+                else:
+                    end(batch)
+                self.assertEqual(list(self.scratch.iterdir()), [])
+                with self.assertRaises(cli.ClientError) as raised:
+                    self.put(self.client, batch, 1, 0, b"two", 3)
+                self.assertEqual(raised.exception.result["code"], "batch_expired")
+                self.assertEqual(self.prepared(), [])
+
+    def test_interruption_before_any_accepted_chunk_frees_the_drop_box(self):
+        self.interrupt_once(self.client, "PUT", "tracks/0", "0", "closed")
+        self.client.retries = 0
+        with self.assertRaises(cli.ClientError):
+            self.put(self.client, cli.uuid4(), 0, 0, b"one", 3)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        other = self.connect("colleague")
+        self.assertEqual(self.put(other, cli.uuid4(), 0, 0, b"one", 3), {"received": 3})
 
 
 if __name__ == "__main__":

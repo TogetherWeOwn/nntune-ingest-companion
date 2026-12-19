@@ -1,5 +1,6 @@
 import io
 import json
+from copy import deepcopy
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -11,6 +12,8 @@ RELEASES = [
     "87654321-bbbb-4444-8888-123456789012",
 ]
 RECORDING = "12345678-cccc-4444-8888-123456789012"
+REPEATED = "12345678-ffff-4444-8888-123456789012"
+REPEATED_RECORDINGS = [RECORDING, "12345678-cccc-4444-8888-123456789013"]
 CREDITS = [
     {
         "name": name,
@@ -76,6 +79,22 @@ def release(release_id):
     }
 
 
+def repeated_titles(release_id):
+    """Return a two-disc edition with a different recording of one title on each disc."""
+    result = release(release_id)
+    media = result["media"]
+    media.append(deepcopy(media[0]))
+    for disc, medium in enumerate(media, 1):
+        medium["position"] = disc
+        track = medium["tracks"][0]
+        recording = track["recording"]
+        track["title"] = recording["title"] = "Echo"
+        track["length"] = recording["length"] = 1000
+        track["id"] = track["id"][:-1] + str(disc)
+        recording["id"] = REPEATED_RECORDINGS[disc - 1]
+    return result
+
+
 def adapter_send(_adapter, request, **_kwargs):
     url = urlsplit(request.url)
     response = requests.Response()
@@ -109,6 +128,8 @@ def adapter_send(_adapter, request, **_kwargs):
         identifier = url.path.rsplit("/", 1)[1]
         if identifier in RELEASES:
             body = release(identifier)
+        elif identifier == REPEATED:
+            body = repeated_titles(identifier)
         else:
             response.status_code, body = 404, {}
     elif url.netloc == "coverartarchive.org" and url.path.endswith("/front-500"):
@@ -143,6 +164,16 @@ def check_prepared_flac(audio, *args, **kwargs):
             saved.pictures[0].height,
         ) == (50, 60)
         print("Prepared FLAC retained artist frames, MBIDs and cover art.", flush=True)
+        position = [
+            saved[tag][0]
+            for tag in (
+                "MUSICBRAINZ_ALBUMID",
+                "DISCNUMBER",
+                "TRACKNUMBER",
+                "MUSICBRAINZ_TRACKID",
+            )
+        ]
+        print("Prepared", *position, f"{saved.info.md5_signature:032x}", flush=True)
 
 
 FLAC.save = check_prepared_flac
