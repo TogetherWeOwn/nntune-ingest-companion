@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+from collections import Counter
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -18,7 +19,9 @@ from PIL import Image, UnidentifiedImageError
 from validate_flac import (
     MAX_TAG_PREFIX_BYTES,
     UUID_RE,
+    audio_sha256,
     normalize_fields,
+    parse_position,
     read_flac_metadata,
     validate_album_directory,
     verify_flac_audio,
@@ -76,7 +79,7 @@ def find_matches(items, release_id, key):
     return tag_album(source, search_ids=[release_id] if release_id else [])
 
 
-def review_reason(proposal, release_id):
+def review_reason(proposal, release_id, source_tags):
     if not proposal.candidates:
         if release_id:
             return f"MusicBrainz did not return a release for {release_id}."
@@ -96,6 +99,27 @@ def review_reason(proposal, release_id):
                 return "Beets found multiple releases with similar match scores."
         if proposal.recommendation != Recommendation.strong:
             return f"Beets rated the best release match {proposal.recommendation.name}, below the required strong match."
+
+    if not UUID_RE.fullmatch(first.info.album_id or ""):
+        raise BadAlbum("Beets did not resolve a valid MusicBrainz release ID.")
+    titles = Counter(track.name.strip().casefold() for track in first.info.tracks)
+    for item, track in first.mapping.items():
+        if not UUID_RE.fullmatch(track.track_id or ""):
+            raise BadAlbum("Beets did not resolve a valid MusicBrainz recording ID.")
+        tags = source_tags[Path(os.fsdecode(item.path))]
+        if titles[track.name.strip().casefold()] > 1 and (
+            "TRACKNUMBER" not in tags
+            or (first.info.mediums != 1 and "DISCNUMBER" not in tags)
+        ):
+            return "This release has repeated titles. Check DISCNUMBER and TRACKNUMBER on copies of the files, then select those copies. A release ID alone cannot place these tracks."
+        expected = {
+            "DISCNUMBER": track.medium,
+            "TRACKNUMBER": track.medium_index,
+            "MUSICBRAINZ_ALBUMID": first.info.album_id.lower(),
+            "MUSICBRAINZ_TRACKID": track.track_id.lower(),
+        }
+        if any(tags[key] != expected[key] for key in tags.keys() & expected.keys()):
+            return "The match conflicts with the original disc, track or MusicBrainz IDs. Check the edition and source tags before retrying."
     return None
 
 
@@ -174,10 +198,12 @@ def write_flac(item, picture):
     audio.save(padding=lambda _: 0)
 
 
-def prepare(path, release_id, acoustid_key):
+def prepare(path, release_id, acoustid_key, *, write_track=write_flac):
+    path = path.resolve()
     files = sorted(path.glob("*.flac"))
     if not files:
         raise BadAlbum("The album has no uploaded FLAC tracks.")
+    source_tags = {}
     for track, file in enumerate(files, 1):
         if verify_flac_audio(file):
             raise BadAlbum(f"Track {track} failed flac -t integrity verification.")
@@ -185,13 +211,18 @@ def prepare(path, release_id, acoustid_key):
             _, raw = read_flac_metadata(file, require_comments=False)
         except ValueError as exc:
             raise BadAlbum(f"Track {track}: {exc}") from None
-        _, errors = normalize_fields(raw)
+        fields, errors = normalize_fields(raw)
         if errors:
             raise BadAlbum(f"Track {track}: {errors[0]}.")
+        tags = {key: values[0] for key, values in fields.items()}
+        for key in ("DISCNUMBER", "TRACKNUMBER"):
+            if key in tags:
+                tags[key] = parse_position(tags[key])
+        source_tags[file] = tags
 
     items = [Item.from_path(file) for file in files]
     proposal = find_matches(items, release_id, acoustid_key)
-    reason = review_reason(proposal, release_id)
+    reason = review_reason(proposal, release_id, source_tags)
     if reason:
         return {
             "status": "needs-review",
@@ -204,8 +235,16 @@ def prepare(path, release_id, acoustid_key):
         }
 
     match = proposal.candidates[0]
-    if not UUID_RE.fullmatch(match.info.album_id or ""):
-        raise BadAlbum("Beets did not resolve a valid MusicBrainz release ID.")
+    expected = {}
+    for item, track in match.mapping.items():
+        file = Path(os.fsdecode(item.path))
+        expected[file] = (
+            match.info.album_id.lower(),
+            track.medium,
+            track.medium_index,
+            track.track_id.lower(),
+            audio_sha256(file),
+        )
     match.apply_metadata()
     library = Library(str(path / "beets.db"))
     album = library.add_album(items)
@@ -213,7 +252,7 @@ def prepare(path, release_id, acoustid_key):
     album.store()
     picture = fetch_cover(match.info.album_id)
     for item in items:
-        write_flac(item, picture)
+        write_track(item, picture)
 
     reports, errors = validate_album_directory(
         path, fix_multivalue=True, skip_audio_test=True
@@ -225,13 +264,20 @@ def prepare(path, release_id, acoustid_key):
     )
     if errors:
         raise BadAlbum(f"Prepared tags failed validation: {errors[0]}")
-    if any(
-        report.clean_fields.get("MUSICBRAINZ_ALBUMID") != match.info.album_id.lower()
-        for report in reports
-    ):
-        raise BadAlbum(
-            "Prepared tags do not contain the selected MusicBrainz release ID on every track."
+    if len(reports) != len(files) or len(expected) != len(files):
+        raise BadAlbum("Prepared album is incomplete.")
+    for report in reports:
+        actual = (
+            report.clean_fields.get("MUSICBRAINZ_ALBUMID"),
+            report.disc_no,
+            report.track_no,
+            report.clean_fields.get("MUSICBRAINZ_TRACKID"),
+            audio_sha256(report.path),
         )
+        if actual != expected.get(report.path):
+            raise BadAlbum(
+                "Prepared audio or tags do not match the selected release and source track."
+            )
     return {
         "status": "prepared",
         "mode": "prep-only",

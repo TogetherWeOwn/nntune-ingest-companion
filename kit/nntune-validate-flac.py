@@ -154,6 +154,23 @@ def read_flac_metadata(
 ) -> Tuple[Optional[int], Dict[str, List[str]]]:
     with path.open("rb") as fh:
         prefix = fh.read(MAX_TAG_PREFIX_BYTES)
+    duration, fields, _ = _parse_prefix(prefix, require_comments)
+    return duration, fields
+
+
+def audio_sha256(path: Path) -> str:
+    """Hash STREAMINFO and encoded frames, excluding tags, artwork and padding."""
+    with path.open("rb") as fh:
+        prefix = fh.read(MAX_TAG_PREFIX_BYTES)
+        _, _, offset = _parse_prefix(prefix, False)
+        digest = hashlib.sha256(prefix[8:42])
+        digest.update(memoryview(prefix)[offset:])
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_prefix(prefix: bytes, require_comments: bool):
     if len(prefix) < 4 or prefix[:4] != b"fLaC":
         raise ValueError("Not a valid FLAC file (missing fLaC header)")
 
@@ -201,7 +218,7 @@ def read_flac_metadata(
         if is_last:
             if require_comments and not seen_comments:
                 raise ValueError("Missing VORBIS_COMMENT metadata block")
-            return duration_ms, fields
+            return duration_ms, fields, pos
 
     raise ValueError("Exceeded maximum FLAC metadata block count")
 

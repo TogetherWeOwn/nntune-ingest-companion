@@ -22,6 +22,9 @@ COPY tests/pqc_tls_test.py /tmp/pqc_tls_test.py
 RUN python3 -I /tmp/pqc_tls_test.py
 
 FROM runtime AS cover-test
+COPY tests/fixture/sitecustomize.py /app/provider_fixture.py
+COPY container/submission.py tests/submission_test.py /app/
+RUN HOME=/tmp BEETSDIR=/tmp python3 -I /app/submission_test.py
 COPY tests/cover_test.py /tmp/cover_test.py
 RUN python3 -I /tmp/cover_test.py
 
