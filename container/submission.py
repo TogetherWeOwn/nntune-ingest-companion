@@ -1,6 +1,8 @@
 import fcntl
+import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,19 +68,34 @@ def check_output(source, reference, folder):
 def resume_track(item, picture, pending, inputs):
     path = Path(os.fsdecode(item.path))
     digest = inputs[int(path.stem)]
+    # Match the fields beets writes, excluding scratch paths and timestamps.
+    tags = {k: v for k, v in dict(item).items() if k in item._media_fields}
+    metadata = hashlib.sha256(json.dumps(tags, sort_keys=True).encode())
+    if picture:
+        metadata.update(picture.write())
+    key = f"{digest}.{metadata.hexdigest()}"
+    partial = path.with_suffix(".part")
     cached = list(pending.glob(f"{digest}.*.flac"))
     if cached:
         if len(cached) != 1 or cached[0].is_symlink():
             raise BadAlbum("Invalid preparation checkpoint.")
-        shutil.copyfile(cached[0], path)
-        if cached[0].name != f"{digest}.{compute_sha256_and_size(path)[0]}.flac":
+        saved_key, _, prepared = cached[0].stem.rpartition(".")
+        # Older checkpoints have only the source and prepared digests.
+        if saved_key != digest and not re.fullmatch(
+            r"[0-9a-f]{64}", saved_key.removeprefix(f"{digest}.")
+        ):
+            raise BadAlbum("Invalid preparation checkpoint.")
+        shutil.copyfile(cached[0], partial)
+        if compute_sha256_and_size(partial)[0] != prepared:
             raise BadAlbum("Damaged preparation checkpoint.")
-        return
+        if saved_key == key:
+            partial.replace(path)
+            return
+        cached[0].unlink()
     pipeline.write_flac(item, picture)
     prepared = compute_sha256_and_size(path)[0]
-    partial = path.with_suffix(".part")
     shutil.copyfile(path, partial)
-    partial.rename(pending / f"{digest}.{prepared}.flac")
+    partial.rename(pending / f"{key}.{prepared}.flac")
 
 
 def submit_local(source, reference, outbox):
