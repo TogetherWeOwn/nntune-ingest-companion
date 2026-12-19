@@ -220,6 +220,7 @@ class ValidatorTests(unittest.TestCase):
         report = flac.validate_track(path, fix_multivalue=True, skip_audio_test=False)
         self.assertIn("Conflicting values for singular tag 'TITLE'", report.errors)
         self.assertIn("Conflicting values for singular tag 'DISCNUMBER'", report.errors)
+        self.assertNotIn("Missing required tag 'TITLE'", report.errors)
         self.assertEqual(report.raw_fields["TITLE"], ["Track", "Other title", "Track"])
 
     def test_disc_and_track_sequences_must_be_contiguous(self):
@@ -247,6 +248,16 @@ class ValidatorTests(unittest.TestCase):
         subprocess.run(["metaflac", "--remove-tag=DISCNUMBER", third], check=True)
         _, errors = flac.validate_album_directory(self.path, False, False)
         self.assertTrue(any("Inconsistent DISCNUMBER" in error for error in errors))
+        # A file whose tags can't be read fails alone; the album is not blamed for it.
+        subprocess.run(["metaflac", "--set-tag=DISCNUMBER=2", third], check=True)
+        data = third.read_bytes()
+        third.write_bytes(data.replace(b"DISCNUMBER=2", b"\xff" * 12))
+        reports, errors = flac.validate_album_directory(self.path, False, False)
+        self.assertEqual(errors, [])
+        unreadable = next(r for r in reports if r.path == third)
+        self.assertEqual(
+            unreadable.errors, ["Tags are not valid UTF-8, so they can't be read"]
+        )
 
     def test_metadata_is_read_from_a_bounded_prefix_in_stream_order(self):
         padded = self.audio("padded.flac")
