@@ -61,6 +61,7 @@ class TrackReport:
     multi_value_fields: Dict[str, List[str]] = field(default_factory=dict)
     track_no: Optional[int] = None
     disc_no: Optional[int] = None
+    tags_read: bool = False
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -98,6 +99,13 @@ def compute_sha256_and_size(path: Path) -> Tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def utf8(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Tags are not valid UTF-8, so they can't be read") from None
+
+
 def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     """Decode a FLAC VORBIS_COMMENT block strictly like NNTune's comments()."""
     pos = 0
@@ -107,7 +115,7 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
     pos += 4
     if pos + vendor_len + 4 > len(body):
         raise ValueError("Truncated Vorbis vendor string")
-    body[pos : pos + vendor_len].decode("utf-8")
+    utf8(body[pos : pos + vendor_len])
     pos += vendor_len
     count = struct.unpack_from("<I", body, pos)[0]
     pos += 4
@@ -125,7 +133,7 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
         pos += 4
         if pos + item_len > len(body):
             raise ValueError("Truncated comment payload")
-        raw = body[pos : pos + item_len].decode("utf-8")
+        raw = utf8(body[pos : pos + item_len])
         pos += item_len
         if "=" not in raw:
             raise ValueError("Comment missing '=' delimiter")
@@ -304,6 +312,7 @@ def validate_track(
         report.errors.append(str(exc))
         return report
 
+    report.tags_read = True
     normalized, errors = normalize_fields(raw_fields)
     report.errors.extend(errors)
     if fix_multivalue and not errors:
@@ -324,8 +333,14 @@ def validate_track(
         key: values for key, values in normalized.items() if key in MULTI_VALUE_FIELDS
     }
 
+    def missing(key: str) -> bool:
+        # A singular tag that is present but refused above already has its own error.
+        return key not in report.clean_fields and (
+            key in MULTI_VALUE_FIELDS or key not in raw_fields
+        )
+
     for required in ("TITLE", "ALBUM", "ARTIST"):
-        if required not in report.clean_fields:
+        if missing(required):
             report.errors.append(f"Missing required tag '{required}'")
 
     if "ALBUMARTIST" not in report.clean_fields:
@@ -334,14 +349,14 @@ def validate_track(
         )
 
     for mb_req in ("MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_TRACKID"):
-        if mb_req not in report.clean_fields:
+        if missing(mb_req):
             report.warnings.append(
                 f"Missing {mb_req} (auto-publish matching works best with MusicBrainz IDs)"
             )
 
-    if "TRACKNUMBER" not in report.clean_fields:
+    if missing("TRACKNUMBER"):
         report.errors.append("Missing TRACKNUMBER")
-    else:
+    elif "TRACKNUMBER" in report.clean_fields:
         tno = parse_position(report.clean_fields["TRACKNUMBER"])
         if tno is None:
             report.errors.append(
@@ -378,8 +393,10 @@ def validate_album_directory(
         for p in flacs
     ]
     album_errors: List[str] = []
+    # A file whose tags could not be read already fails; judging its missing positions would blame the album.
+    read = [r for r in reports if r.tags_read]
 
-    disc_values = [r.disc_no for r in reports]
+    disc_values = [r.disc_no for r in read]
     any_disc = any(d is not None for d in disc_values)
     all_disc = all(d is not None for d in disc_values)
     if any_disc and not all_disc:
