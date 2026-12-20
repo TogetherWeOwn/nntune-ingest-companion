@@ -125,7 +125,7 @@ async function startContainer(id) {
   });
 }
 
-// Sits between the Worker and the container so a test can cut one request mid-body.
+// Sits between the Worker and the container so a test can hold and cut one request mid-body.
 async function faultProxy(port) {
   let cut;
   let ended;
@@ -139,28 +139,33 @@ async function faultProxy(port) {
     }
     let held;
     worker.on("data", (data) => {
-      if (!held && cut?.test(data.toString("latin1", 0, 200)))
+      if (!held && cut?.request.test(data.toString("latin1", 0, 200)))
         held = Buffer.alloc(0);
       if (!held) return container.write(data);
       held = Buffer.concat([held, data]);
       const body = held.indexOf("\r\n\r\n") + 4;
       if (body < 4 || body === held.length || !cut) return;
+      const { released } = cut;
       cut = undefined;
       container.on("close", ended);
-      container.end(held.subarray(0, -1));
-      worker.destroy();
+      container.write(held.subarray(0, -1));
+      void released.then(() => {
+        container.end();
+        worker.destroy();
+      });
     });
     container.on("data", (data) => worker.write(data));
     container.on("end", () => worker.end());
-    worker.on("end", () => container.end());
+    // The client may leave while the test still holds its request open.
+    worker.on("end", () => held || container.end());
   });
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   return {
     origin: "http://127.0.0.1:" + proxy.address().port,
     // Resolves once the container has finished with the request that was cut.
-    cutNext: (request) =>
+    cutNext: (request, released = Promise.resolve()) =>
       new Promise((resolve) => {
-        cut = request;
+        cut = { request, released };
         ended = resolve;
       }),
     close: () => {
@@ -573,9 +578,95 @@ test(
       const cancelAlbum = page.getByRole("button", { name: "Cancel album" });
       await cancelAlbum.click();
       await status.getByText("Album cancelled.").waitFor();
-      // The button goes away once the drop box has answered the cancel request.
-      await cancelAlbum.waitFor({ state: "hidden" });
       assert.equal(scratch(), "", "cancelling an interrupted upload wipes it");
+
+      let release;
+      const ended = proxy.cutNext(
+        /^PUT \S+\/tracks\/1 /,
+        new Promise((resolve) => (release = resolve)),
+      );
+      await page.locator("#files").setInputFiles(discs);
+      await prepareAlbum.click();
+      // Any other request is busy once the container is reading the held chunk.
+      while ((await script(scriptBatch(), "DELETE")).status !== 409);
+      const reply = page.waitForResponse(
+        (response) => response.request().method() === "DELETE",
+      );
+      await cancelAlbum.click();
+      assert.equal((await reply).status(), 409);
+      assert.equal(
+        await status.textContent(),
+        "Cancelling album. Deleting the uploaded audio…",
+      );
+      assert.ok(staged().subarray(0, sources[0].length).equals(sources[0]));
+      release();
+      await ended;
+      await status.getByText("Album cancelled.").waitFor();
+      assert.equal(
+        scratch(),
+        "",
+        "a confirmed cancel follows the scratch wipe",
+      );
+
+      const unconfirmed = status.getByText("may still be in the drop box");
+      const stillStaged = async () => {
+        await page.unrouteAll();
+        assert.doesNotMatch(await status.textContent(), /Album cancelled/);
+        assert.ok(staged().equals(sources[0]), "the audio was not deleted");
+        const [batch] = chunkRequests.at(-1).url().split("/tracks/");
+        const wiped = await page.request.delete(batch, {
+          headers: { Origin: origin },
+        });
+        assert.deepEqual(await wiped.json(), { status: "cancelled" });
+      };
+      const failure = "The second track failed. (reference fixture)";
+      for (const [respond, cause] of [
+        [(route) => route.abort(), "The drop box did not answer."],
+        [
+          (route) =>
+            route.fulfill({ status: 500, json: { reason: "Broken." } }),
+          "Broken.",
+        ],
+        ...[200, 410].map((code) => [
+          (route) => route.fulfill({ status: code, json: {} }),
+          "The drop box sent an unexpected reply.",
+        ]),
+      ]) {
+        await page.route("**/tracks/1", (route) =>
+          route.fulfill({ status: 500, json: { reason: failure } }),
+        );
+        await page.route("**/api/batches/*", respond);
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        await unconfirmed.waitFor();
+        const text = await status.textContent();
+        assert.ok(text.startsWith(failure) && text.endsWith(cause), text);
+        await stillStaged();
+      }
+
+      let attempts = 0;
+      await page.route("**/tracks/1", () => {});
+      await page.route("**/api/batches/*", (route) => {
+        attempts += 1;
+        return route.fulfill({
+          status: 409,
+          // The second wait would outlast the time that the page allows.
+          headers: { "Retry-After": attempts === 1 ? "1" : "120" },
+          json: { code: "request_busy", reason: "Still busy." },
+        });
+      });
+      const second = page.waitForRequest("**/tracks/1");
+      await page.locator("#files").setInputFiles(discs);
+      await prepareAlbum.click();
+      await second;
+      await cancelAlbum.click();
+      await unconfirmed.waitFor();
+      assert.match(
+        await status.textContent(),
+        /^Cancellation is not confirmed\..*Still busy\.$/,
+      );
+      assert.equal(attempts, 2, "the page waits as long as it is asked to");
+      await stillStaged();
       assert.deepEqual(
         await Promise.all(discs.map((path) => readFile(path))),
         sources,

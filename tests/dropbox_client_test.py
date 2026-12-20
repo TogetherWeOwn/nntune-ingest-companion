@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -497,6 +498,58 @@ class InterruptionTests(unittest.TestCase):
                         self.put(self.client, batch, 1, 0, TWO, len(TWO))
                     self.assertEqual(raised.exception.result["code"], "batch_expired")
                 else:
+                    self.http.scratch.expire()
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_active_request_delays_expiry_and_only_an_acknowledged_one_renews(self):
+        read_chunk = server.Handler.read_chunk
+        path = "/api/batches/{}/tracks/0"
+        headers = {
+            "X-Dropbox-Subject": "operator",
+            "X-Chunk-Offset": "0",
+            "X-Track-Size": str(len(ONE)),
+            "X-Chunk-SHA256": hashlib.sha256(ONE).hexdigest(),
+            "Content-Length": str(len(ONE)),
+        }
+        for acknowledged in (True, False):
+            reading = threading.Event()
+
+            def read(*args, reading=reading):
+                reading.set()
+                read_chunk(*args)
+
+            with self.subTest(acknowledged=acknowledged):
+                self.restart()
+                batch = cli.uuid4()
+                self.put(self.client, batch, 0, 0, ONE, len(ONE))
+                duplicate = http.client.HTTPConnection(
+                    "127.0.0.1", self.http.server_port
+                )
+                self.addCleanup(duplicate.close)
+                with patch.object(server.Handler, "read_chunk", read):
+                    duplicate.putrequest("PUT", path.format(batch))
+                    for name, value in headers.items():
+                        duplicate.putheader(name, value)
+                    duplicate.endheaders(ONE[:-1])
+                    self.assertTrue(reading.wait(10))
+                self.elapsed += server.IDLE_SECONDS
+                expiry = threading.Thread(target=self.http.scratch.expire)
+                expiry.start()
+                self.assertTrue(self.http.scratch.lock.locked())
+                self.assertEqual(self.staged(), ONE)
+                if acknowledged:
+                    duplicate.send(ONE[-1:])
+                    self.assertEqual(duplicate.getresponse().status, 200)
+                else:
+                    duplicate.sock.shutdown(socket.SHUT_WR)
+                    self.assertEqual(duplicate.getresponse().status, 400)
+                expiry.join()
+                self.assertEqual(self.staged(), ONE if acknowledged else b"")
+                if acknowledged:
+                    self.elapsed += server.IDLE_SECONDS - 5
+                    self.http.scratch.expire()
+                    self.assertEqual(self.staged(), ONE)
+                    self.elapsed += 5
                     self.http.scratch.expire()
                 self.assertEqual(list(self.scratch.iterdir()), [])
 
