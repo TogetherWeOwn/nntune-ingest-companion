@@ -14,7 +14,15 @@ Keep the tab open. The page tries again for about 30 seconds and resumes from th
 
 ## Is my audio kept?
 
-No. Scratch space is wiped when preparation ends, fails or is cancelled.
+Only for a short time. The drop box deletes your audio before it shows a preparation result.
+
+If an upload stops before that, the parts already accepted stay so that you can resume. They expire five minutes after the drop box last confirmed a part. Resending a part that it already has restarts the five minutes. A failed attempt does not. If a request is still running when the time is up, the audio stays until that request ends. If that request delivers a part, the five minutes restart.
+
+The five minutes you have to choose a match are separate. By then the drop box has deleted the audio, and the page resends the files from your computer.
+
+## How do I know that a cancelled album is gone?
+
+The page shows "Album cancelled." only after the drop box confirms that the audio is deleted. Until then it shows "Deleting the uploaded audio…" and retries for up to two minutes if the drop box is busy. If it cannot get a confirmation, it says that audio may still be in the drop box. That audio expires as described above. Closing the tab does not cancel an album.
 
 ## Can I script uploads?
 

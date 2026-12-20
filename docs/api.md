@@ -18,7 +18,7 @@ Cloudflare documents the assertion fields and Service Auth policy setup in its a
 | `GET /api/info?wake=1` | `200` JSON | Starts the container if needed and adds `container: "ready"` to the capabilities response once the port responds. |
 | `PUT /api/batches/{batch}/tracks/{index}` | `200` JSON | Accepts one binary chunk. Returns `{"received": N}` with the total staged bytes for the track. |
 | `POST /api/batches/{batch}/prepare` | `200` NDJSON or JSON | Prepares the complete album and wipes scratch before delivering the final outcome. |
-| `DELETE /api/batches/{batch}` | `200` JSON | Wipes a staged batch owned by the caller and returns `{"status":"cancelled"}`. A request holding the scratch lock can temporarily return `409 request_busy`. |
+| `DELETE /api/batches/{batch}` | `200` JSON | Wipes a staged batch owned by the caller and returns `{"status":"cancelled"}`. While another request is active, it returns `409 request_busy` and deletes nothing. |
 
 All application responses are private and uncached. Static files and the browser page are also Access-gated.
 
@@ -35,7 +35,18 @@ Each upload uses `Content-Type: application/octet-stream` and the following head
 | `X-Chunk-Offset` | Byte offset into the track, starting at 0 and increasing by 33,554,432 |
 | `X-Chunk-SHA256` | Lowercase hexadecimal SHA-256 digest of the request body |
 
-Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes, as soon as it ends. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. Staged data expires five minutes after the last accepted chunk. Failed requests do not extend that time. Start at track `0` with a fresh UUID after `410 batch_expired`.
+Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes, as soon as it ends. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. Start at track `0` with a fresh UUID after `410 batch_expired`.
+
+### How long staged audio stays
+
+Audio from an unfinished batch expires five minutes after the last chunk that returned `200`.
+
+- A resent chunk that the server already holds also returns `200`, so it restarts the five minutes.
+- A request that is cut short or times out does not restart them.
+- The drop box cannot delete audio while a request is active. If the five minutes end first, the audio stays until that request ends. A chunk upload can run for about ten minutes and a preparation for about 20 minutes.
+- If that active request is a chunk that then returns `200`, the batch stays and the five minutes restart.
+
+Closing the connection does not delete accepted chunks. Send `DELETE` to delete them sooner.
 
 ### Prepare and review
 
@@ -71,7 +82,7 @@ Every response carries an `X-Request-Id` header. Error bodies repeat it as `requ
 | `500` | `internal_error` | Check the session before retrying. |
 | `503` | `container_unavailable` | Retry after `Retry-After`. A subsequent `410` means the batch needs to be uploaded again. |
 
-The drop box prepares a batch at most once. It keeps the batch when a prepare request is interrupted before its complete body arrives. After that, the batch ends with the request, even if the connection is lost. If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated. A `410` on cancel means the caller has no staged data for that batch.
+The drop box prepares a batch at most once. It keeps the batch when a prepare request is interrupted before its complete body arrives. After that, the batch ends with the request, even if the connection is lost. If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated. Only `200` with `{"status":"cancelled"}` or `410 batch_expired` confirms that the drop box holds no audio for that batch. After any other reply, or none, the audio can still be staged.
 
 ## Python CLI
 
@@ -85,4 +96,4 @@ python3 scripts/dropbox-client.py --json upload ./album-one --mb-release-id 1111
 python3 scripts/dropbox-client.py --json cancel aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
 ```
 
-Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted request bodies, prepare requests that time out, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.
+Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted request bodies, prepare requests that time out, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. When an upload fails or is interrupted, the client sends `DELETE` but does not report whether the drop box confirmed it. Unconfirmed audio stays until it expires. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.

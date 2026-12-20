@@ -3,6 +3,8 @@ const TRACK_BYTES = 1024 * 1024 * 1024;
 const REVIEW_MS = 5 * 60 * 1000;
 const RETRIES = 6;
 const RETRY_MS = 5000;
+// The container can take several 15-second heartbeats to notice a cancelled preparation.
+const CLEANUP_MS = 2 * 60 * 1000;
 // The drop box still holds every accepted chunk after these, so the same request can be sent again.
 const RETRY_CODES = [
   "request_busy",
@@ -290,6 +292,46 @@ function showReview(result) {
   }, REVIEW_MS);
 }
 
+// Resolves only when the drop box confirms that it holds no audio for the batch.
+async function deleteBatch(url) {
+  const deadline = Date.now() + CLEANUP_MS;
+  for (let backoff = 1000; ; backoff = Math.min(backoff * 2, 8000)) {
+    const response = await fetch(url, {
+      method: "DELETE",
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => null);
+    if (!response) throw new Error("The drop box did not answer.");
+    const result = await response.json().catch(() => null);
+    if (response.status === 200 && result?.status === "cancelled") return;
+    if (response.status === 410 && result?.code === "batch_expired") return;
+    const retryAfter = Number(response.headers.get("Retry-After")) * 1000 || 0;
+    const wait = Math.max(backoff, retryAfter);
+    if (
+      !["request_busy", "container_unavailable"].includes(result?.code) ||
+      Date.now() + wait > deadline
+    )
+      throw new Error(
+        result?.reason || "The drop box sent an unexpected reply.",
+      );
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+}
+
+async function discardAlbum(url, failure) {
+  status.textContent = `${failure ?? "Cancelling album."} Deleting the uploaded audio…`;
+  try {
+    await deleteBatch(url);
+    status.textContent = failure ?? "Album cancelled.";
+  } catch (error) {
+    status.textContent = `${failure ?? "Cancellation is not confirmed."} Uploaded audio may still be in the drop box. It expires five minutes after the drop box last confirmed a part, or later if a request is still running. Cause: ${error.message}`;
+  }
+}
+
+function hideCancel() {
+  if (document.activeElement === cancel) status.focus();
+  cancel.hidden = true;
+}
+
 async function uploadAlbum(releaseId) {
   if (controller || !selection.length) return;
   clearTimeout(reviewTimer);
@@ -343,18 +385,14 @@ async function uploadAlbum(releaseId) {
       throw new Error(result.reason);
     }
   } catch (error) {
-    status.textContent = signal.aborted ? "Album cancelled." : error.message;
+    hideCancel();
+    // The drop box deletes the audio before it sends a final result.
+    if (receivedResult) status.textContent = error.message;
+    else await discardAlbum(url, signal.aborted ? undefined : error.message);
   } finally {
-    if (!receivedResult) {
-      await fetch(url, {
-        method: "DELETE",
-        signal: AbortSignal.timeout(5000),
-      }).catch(() => {});
-    }
     if (!needsReview) selection = [];
     controller = undefined;
-    if (document.activeElement === cancel) status.focus();
-    cancel.hidden = true;
+    hideCancel();
     folder.disabled = files.disabled = false;
     if (needsReview && document.activeElement === status)
       byId("review-title").focus();

@@ -200,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             handle(key, route)
         except BodyInterrupted as exc:
-            # Only an accepted chunk renews the idle window. A failed request must not.
+            # Only an acknowledged chunk renews the idle window. A failed request must not.
             scratch.wipe_expired()
             rejected = exc
         except ApiError as exc:
