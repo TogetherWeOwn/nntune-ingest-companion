@@ -632,7 +632,8 @@ test(
           const result = JSON.parse(stdout);
           assert.equal(code, 130);
           assert.equal(result.status, "cancelled");
-          assert.equal(result.cleanup, "confirmed", stdout);
+          assert.equal(result.cleanup, "unconfirmed", stdout);
+          assert.match(result.cleanupReason, /may still arrive/);
         };
       };
       const stopPage = async () => {
@@ -640,7 +641,7 @@ test(
         await prepareAlbum.click();
         return async () => {
           await cancelAlbum.click();
-          await status.getByText("Album cancelled.").waitFor();
+          await status.getByText(/not confirmed.*may still arrive/).waitFor();
         };
       };
       for (const startUpload of [stopCli, stopPage]) {
@@ -650,7 +651,7 @@ test(
         await stop();
         first.release();
         await first.ended;
-        assert.equal(scratch(), "", "a late first chunk leaves nothing behind");
+        assert.equal(scratch(), "", "the container refuses a late first chunk");
       }
 
       const unconfirmed = status.getByText("may still be in the drop box");
@@ -689,13 +690,17 @@ test(
         await stillStaged();
       }
 
-      // A stopped container also answers 410, but it cannot close the batch ID.
-      for (const [track, outcome] of [
-        ["0", "An interrupted part may still arrive."],
-        ["1", failure],
+      // A 410 is proof only when the first chunk got a definite reply.
+      for (const [track, code, outcome] of [
+        ["0", 500, "The first part got no reply and may still arrive."],
+        ["0", 409, failure],
+        ["1", 500, failure],
       ]) {
         await page.route(`**/tracks/${track}`, (route) =>
-          route.fulfill({ status: 500, json: { reason: failure } }),
+          route.fulfill({
+            status: code,
+            json: { code: "fixture", reason: failure },
+          }),
         );
         await page.route("**/api/batches/*", (route) =>
           route.fulfill({
@@ -710,7 +715,7 @@ test(
         await status.getByText(/^(?!.*Deleting)/).waitFor();
         const text = await status.textContent();
         assert.ok(text.startsWith(failure) && text.endsWith(outcome), text);
-        assert.equal(await unconfirmed.isVisible(), track === "0");
+        assert.equal(await unconfirmed.isVisible(), outcome !== failure);
         await page.unrouteAll();
         const [batch] = chunkRequests.at(-1).url().split("/tracks/");
         await page.request.delete(batch, { headers: { Origin: origin } });

@@ -284,8 +284,12 @@ class ClientTests(unittest.TestCase):
                 request.get_header("User-agent"), "nntune-dropbox-client/1.0"
             )
             self.assertEqual(request.get_header("Origin"), ORIGIN)
-            cleanup = {"cleanup": "confirmed"} if method == "DELETE" else {}
-            self.assertEqual(json.loads(stdout.getvalue()), {**payload, **cleanup})
+            result = json.loads(stdout.getvalue())
+            if method == "DELETE":
+                # The command cannot know whether the upload left a chunk on its way.
+                self.assertEqual(result.pop("cleanup"), "unconfirmed")
+                self.assertIn("still on its way", result.pop("cleanupReason"))
+            self.assertEqual(result, payload)
 
     def test_origin_matches_the_workers_url_origin(self):
         for url, origin in [
@@ -443,17 +447,21 @@ class InterruptionTests(unittest.TestCase):
         client.opener = Mock(open=send)
         return sent
 
-    def run_upload(self, track, fault, deletes=(), *, as_json=True):
-        """Run the CLI with each chunk of one track kept back and DELETE answered from a list."""
+    def run_upload(self, faults, deletes=(), *, as_json=True):
+        """Run the CLI. Keep back chunks of a track while it has faults, and answer DELETE first
+        from a list."""
         deliver, held, deletes = self.client.opener.open, [], iter(deletes)
+        faults = {str(track): iter(replies) for track, replies in faults.items()}
 
         def send(request, *, timeout):
-            reply = None
-            if request.selector.endswith(f"/tracks/{track}"):
-                held.append(request)
-                reply = fault
-            elif request.get_method() == "DELETE":
+            if request.get_method() == "DELETE":
                 reply = next(deletes, None)
+            else:
+                reply = next(
+                    faults.get(request.selector.split("/")[-1], iter(())), None
+                )
+                if reply is not None:
+                    held.append(request)
             if reply is None:
                 return deliver(request, timeout=timeout)
             if isinstance(reply, BaseException):
@@ -699,31 +707,67 @@ class InterruptionTests(unittest.TestCase):
                 colleague.request("DELETE", f"/api/batches/{other}")
                 self.assertEqual(list(self.scratch.iterdir()), [])
 
-    def test_stopped_upload_leaves_nothing_when_its_first_chunk_arrives_late(self):
-        for fault, code, status in (
-            (KeyboardInterrupt(), 130, "cancelled"),
-            (ConnectionResetError(), 1, "failed"),
+    def deliver(self, requests):
+        """Send requests that were kept back, and return the error codes."""
+        codes = set()
+        for request in requests:
+            request.full_url = self.client.url + request.selector
+            try:
+                self.client.opener.open(request, timeout=10).close()
+                codes.add(None)
+            except HTTPError as error:
+                codes.add(json.load(error)["code"])
+        return codes
+
+    def test_late_first_chunk_is_never_reported_as_confirmed_cleanup(self):
+        def evict():
+            for _ in range(self.http.scratch.closed.maxlen):
+                with self.assertRaises(cli.ClientError):
+                    self.client.request("DELETE", f"/api/batches/{cli.uuid4()}")
+
+        for (fault, code, status), forget in itertools.product(
+            (
+                (KeyboardInterrupt(), 130, "cancelled"),
+                (ConnectionResetError(), 1, "failed"),
+            ),
+            (None, self.restart, evict),
         ):
-            with self.subTest(status=status):
+            name = forget and forget.__name__
+            with self.subTest(status=status, forget=name):
                 self.restart()
-                exit_code, stdout, _, late = self.run_upload(0, fault)
-                for request in late:
-                    with suppress(HTTPError):
-                        self.client.opener.open(request, timeout=10)
+                exit_code, stdout, _, late = self.run_upload(
+                    {0: itertools.repeat(fault)}
+                )
                 self.assertGreater(len(late), 0)
-                self.assertEqual(self.staged(), b"")
-                self.assertEqual(list(self.scratch.iterdir()), [])
                 result = json.loads(stdout)
                 result = result.get("albums", [result])[0]
                 self.assertEqual((exit_code, result["status"]), (code, status))
-                self.assertEqual(result["cleanup"], "confirmed")
+                self.assertEqual(result["cleanup"], "unconfirmed")
+                self.assertIn("may still arrive", result["cleanupReason"])
+                self.assertEqual(self.sleeps[-1:], [4] if code == 1 else [])
+
+                if forget is None:
+                    self.assertEqual(self.deliver(late), {"batch_expired"})
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+                    continue
+                forget()
+                colleague, other = self.connect("colleague"), cli.uuid4()
+                self.put(colleague, other, 0, 0, TWO, len(TWO))
+                self.assertEqual(self.deliver(late), {"batch_active"})
+                self.assertEqual(self.staged(), TWO)
+                colleague.request("DELETE", f"/api/batches/{other}")
+                self.assertEqual(self.deliver(late), {None})
+                self.assertEqual(self.staged(), late[0].data)
+                self.elapsed += server.IDLE_SECONDS
+                self.http.scratch.expire()
+                self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_cli_reports_cleanup_as_confirmed_only_with_proof(self):
         def busy(retry_after):
             return {"code": "request_busy", "reason": "Busy."}, 409, retry_after
 
         gone = {"code": "batch_expired", "reason": "Gone."}, 410
-        late = "An interrupted part may still arrive."
+        late = "The first part got no reply and may still arrive."
         reset = "The drop-box response could not be read."
         again = itertools.repeat
         stops = (
@@ -740,7 +784,7 @@ class InterruptionTests(unittest.TestCase):
             (1, [gone], None, []),
             (0, again(gone), late, [1, 2, 4, *[8] * 14]),
             (0, again(({"status": "cancelled"},)), late, [1, 2, 4, *[8] * 14]),
-            (0, [gone, gone], None, [1, 2]),
+            (0, [gone, gone], late, [1, 2]),
             (1, [KeyboardInterrupt()], "The cleanup was interrupted.", []),
         ):
             deletes = deletes if isinstance(deletes, again) else [*deletes]
@@ -748,7 +792,7 @@ class InterruptionTests(unittest.TestCase):
                 with self.subTest(track=track, cause=cause, waits=waits, stop=status):
                     self.restart()
                     stopped = cause == "The cleanup was interrupted."
-                    code, stdout, _, _ = self.run_upload(track, fault, deletes)
+                    code, stdout, _, _ = self.run_upload({track: again(fault)}, deletes)
                     self.assertEqual(code, 130 if stopped else exit_code)
                     result = json.loads(stdout)
                     if stopped and not error:
@@ -772,8 +816,29 @@ class InterruptionTests(unittest.TestCase):
                         self.assertEqual(self.staged(), b"")
         for fault, *_ in stops:
             self.restart()
-            _, stdout, stderr, _ = self.run_upload(1, fault, [busy(121)], as_json=False)
+            _, stdout, stderr, _ = self.run_upload(
+                {1: again(fault)}, [busy(121)], as_json=False
+            )
             self.assertRegex(stdout + stderr, "may still be in the drop box.*Busy")
+
+    def test_cleanup_is_confirmed_when_every_first_chunk_got_a_definite_reply(self):
+        broken = {"code": "internal_error", "reason": "Broken."}, 500
+        for first, cleanup in (
+            ([], "confirmed"),
+            ([({"code": "batch_active"}, 409)], "confirmed"),
+            ([({"code": "checksum_mismatch"}, 422)], "confirmed"),
+            ([({"code": "container_unavailable"}, 503)], "unconfirmed"),
+            ([ConnectionResetError()], "unconfirmed"),
+            ([({}, 403)], "unconfirmed"),
+            ([({"received": 1},)], "unconfirmed"),
+        ):
+            with self.subTest(first=first):
+                self.restart()
+                faults = {0: first, 1: itertools.repeat(broken)}
+                code, stdout, _, _ = self.run_upload(faults)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(stdout)["albums"][0]["cleanup"], cleanup)
+                self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_interruption_before_any_accepted_chunk_frees_the_drop_box(self):
         self.interrupt_once(self.client, "PUT", "tracks/0", "0", "closed")
