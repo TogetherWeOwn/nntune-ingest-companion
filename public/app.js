@@ -8,7 +8,6 @@ const RETRY_CODES = [
   "request_busy",
   "container_unavailable",
   "incomplete_body",
-  "upload_timeout",
   "prepare_timeout",
 ];
 const byId = (id) => document.getElementById(id);

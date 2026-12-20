@@ -35,7 +35,7 @@ Each upload uses `Content-Type: application/octet-stream` and the following head
 | `X-Chunk-Offset` | Byte offset into the track, starting at 0 and increasing by 33,554,432 |
 | `X-Chunk-SHA256` | Lowercase hexadecimal SHA-256 digest of the request body |
 
-Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. After five minutes of upload inactivity, staged data expires. Start at track `0` with a fresh UUID after `410 batch_expired`.
+Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes, as soon as it ends. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. Staged data expires five minutes after the last accepted chunk. Failed requests do not extend that time. Start at track `0` with a fresh UUID after `410 batch_expired`.
 
 ### Prepare and review
 
@@ -61,7 +61,8 @@ Every response carries an `X-Request-Id` header. Error bodies repeat it as `requ
 | `400` | `incomplete_body` | The request body was cut short. Send the same request again. |
 | `403` | `access_required`, `origin_required`, `invalid_subject` | Check the Access application, credentials, and Origin rules. |
 | `404`, `405` | `unknown_route`, `method_not_allowed` | Check the path and method. |
-| `408` | `upload_timeout`, `prepare_timeout` | Send the same request again. |
+| `408` | `upload_timeout` | The chunk took more than ten minutes, so the batch has expired. Start a fresh batch. |
+| `408` | `prepare_timeout` | Send the same request again. |
 | `409` | `batch_active`, `request_busy` | Retry the same request after `Retry-After`. |
 | `409` | `upload_order`, `chunk_conflict`, `upload_incomplete` | Correct the workflow and upload a fresh batch. |
 | `410` | `batch_expired` | The batch is absent for this identity. Upload again under a new UUID if needed. |
@@ -84,4 +85,4 @@ python3 scripts/dropbox-client.py --json upload ./album-one --mb-release-id 1111
 python3 scripts/dropbox-client.py --json cancel aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
 ```
 
-Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted or timed-out request bodies, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.
+Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted request bodies, prepare requests that time out, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.

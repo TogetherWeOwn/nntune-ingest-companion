@@ -72,8 +72,7 @@ class Scratch:
             shutil.rmtree(abandoned)
 
     def get(self, key, create=False):
-        if self.batch and time.monotonic() >= self.batch.deadline:
-            self.wipe()
+        self.wipe_expired()
         if not self.batch and create:
             path = Path(tempfile.mkdtemp(prefix="batch-", dir=self.root))
             self.batch = Batch(key, path)
@@ -97,8 +96,7 @@ class Scratch:
 
     def expire(self):
         with self.lock:
-            if self.batch and time.monotonic() >= self.batch.deadline:
-                self.wipe()
+            self.wipe_expired()
 
     def wipe(self):
         if self.timer:
@@ -112,13 +110,10 @@ class Scratch:
         if self.batch and self.batch.key == key:
             self.wipe()
 
-    def keep_accepted(self, key):
-        """Give the caller another idle period to resume, if there is anything to resume."""
-        if self.batch and self.batch.key == key:
-            if any(track.received for track in self.batch.tracks.values()):
-                self.refresh()
-            else:
-                self.wipe()
+    def wipe_expired(self):
+        # The deadline is 0 until the first chunk is accepted.
+        if self.batch and time.monotonic() >= self.batch.deadline:
+            self.wipe()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -205,13 +200,14 @@ class Handler(BaseHTTPRequestHandler):
                 )
             handle(key, route)
         except BodyInterrupted as exc:
-            scratch.keep_accepted(key)
+            # Only an accepted chunk renews the idle window. A failed request must not.
+            scratch.wipe_expired()
             rejected = exc
         except ApiError as exc:
             scratch.wipe_own(key)
             rejected = exc
         except (ConnectionError, TimeoutError):
-            scratch.keep_accepted(key)
+            scratch.wipe_expired()
             self.close_connection = True
         except Exception:
             logging.exception("Drop-box request failed")
@@ -314,12 +310,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         path = batch.path / f"{index:03}.flac"
         with path.open("ab") as output:
-            # Drop what an interrupted attempt wrote after the last accepted chunk.
-            output.truncate(track.received)
-            self.read_chunk(length, expected, None if duplicate else output)
-        if not duplicate:
-            track.chunks[offset] = expected
-            track.received += length
+            try:
+                self.read_chunk(length, expected, None if duplicate else output)
+                if not duplicate:
+                    track.chunks[offset] = expected
+                    track.received += length
+            finally:
+                # An interrupted chunk leaves no bytes behind, even if nobody retries.
+                output.truncate(track.received)
         scratch.refresh()
         self.json_response(200, received=track.received)
 

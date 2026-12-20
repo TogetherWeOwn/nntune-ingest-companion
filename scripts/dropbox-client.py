@@ -23,7 +23,6 @@ RETRY_CODES = {
     "batch_active",
     "request_busy",
     "incomplete_body",
-    "upload_timeout",
     "prepare_timeout",
 }
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
