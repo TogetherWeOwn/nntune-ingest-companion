@@ -87,7 +87,8 @@ class DropboxProtocolTests(unittest.TestCase):
         status, _, body = self.request("DELETE", self.batch, "fixture")
         self.assertEqual((status, body["code"]), (410, "batch_expired"))
         self.assertEqual(
-            self.request("DELETE", self.batch), (200, None, {"status": "cancelled"})
+            self.request("DELETE", self.batch),
+            (200, None, {"status": "cancelled", "closed": True}),
         )
         self.assertIsNone(self.server.scratch.batch)
 

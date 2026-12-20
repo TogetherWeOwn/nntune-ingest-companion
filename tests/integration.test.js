@@ -125,10 +125,9 @@ async function startContainer(id) {
   });
 }
 
-// Sits between the Worker and the container so a test can hold and cut one request mid-body.
+// Sits between the Worker and the container so a test can cut or delay one request.
 async function faultProxy(port) {
-  let cut;
-  let ended;
+  let fault;
   const sockets = new Set();
   const proxy = createServer((worker) => {
     const container = connect(port, "127.0.0.1");
@@ -139,17 +138,22 @@ async function faultProxy(port) {
     }
     let held;
     worker.on("data", (data) => {
-      if (!held && cut?.request.test(data.toString("latin1", 0, 200)))
+      if (!held && fault?.request.test(data.toString("latin1", 0, 200)))
         held = Buffer.alloc(0);
       if (!held) return container.write(data);
       held = Buffer.concat([held, data]);
       const body = held.indexOf("\r\n\r\n") + 4;
-      if (body < 4 || body === held.length || !cut) return;
-      const { released } = cut;
-      cut = undefined;
+      if (body < 4 || body === held.length || !fault) return;
+      const { whole, released, arrived, ended } = fault;
+      const head = held.toString("latin1", 0, body);
+      const [, length] = /content-length: (\d+)/i.exec(head);
+      if (whole && held.length < body + +length) return;
+      fault = undefined;
       container.on("close", ended);
-      container.write(held.subarray(0, -1));
+      arrived?.();
+      if (!whole) container.write(held.subarray(0, -1));
       void released.then(() => {
+        if (whole) return container.write(held);
         container.end();
         worker.destroy();
       });
@@ -164,10 +168,20 @@ async function faultProxy(port) {
     origin: "http://127.0.0.1:" + proxy.address().port,
     // Resolves once the container has finished with the request that was cut.
     cutNext: (request, released = Promise.resolve()) =>
-      new Promise((resolve) => {
-        cut = { request, released };
-        ended = resolve;
+      new Promise((ended) => {
+        fault = { request, released, ended };
       }),
+    // Keeps a complete request back until the test releases it.
+    delayNext: (request) => {
+      const delayed = {};
+      const released = new Promise((resolve) => (delayed.release = resolve));
+      delayed.arrived = new Promise((arrived) => {
+        delayed.ended = new Promise((ended) => {
+          fault = { request, whole: true, released, arrived, ended };
+        });
+      });
+      return delayed;
+    },
     close: () => {
       for (const socket of sockets) socket.destroy();
       proxy.close();
@@ -177,8 +191,7 @@ async function faultProxy(port) {
 
 // The CLI accepts only HTTPS origins, and Access adds the assertion at the edge.
 const cliUpload = `
-import importlib.util, json, sys
-from pathlib import Path
+import importlib.util, sys
 spec = importlib.util.spec_from_file_location("cli", "scripts/dropbox-client.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
@@ -186,7 +199,8 @@ origin, assertion, client_id, release, folder = sys.argv[1:]
 client = cli.Client("https://drop.example", client_id, "test-fixture-secret", 8)
 client.url = origin
 client.headers.update({"Origin": origin, "Cf-Access-Jwt-Assertion": assertion})
-print(json.dumps(cli.upload_album(client, Path(folder), release)))
+cli.Client = lambda *_: client
+sys.exit(cli.main(["--json", "upload", folder, "--mb-release-id", release]))
 `;
 
 async function dropNestedFolder(page, file) {
@@ -435,6 +449,7 @@ test(
       assert.equal((await busy.json()).code, "batch_active");
       assert.deepEqual(await (await script(cancelled, "DELETE")).json(), {
         status: "cancelled",
+        closed: true,
       });
       assert.equal(scratch(), "");
 
@@ -512,15 +527,16 @@ test(
         containerCommand("logs", dockerId)
           .split("\n")
           .filter((line) => line.startsWith(`Prepared ${repeated}`));
-      const cliAlbum = async (folder) =>
-        JSON.parse(
-          (
-            await promisify(execFile)("python3", [
-              ...["-I", "-S", "-c", cliUpload, origin, assertion],
-              ...[serviceClientId, repeated, folder],
-            ])
-          ).stdout,
-        );
+      const runCli = (folder) =>
+        promisify(execFile)("python3", [
+          ...["-I", "-S", "-c", cliUpload, origin, assertion],
+          ...[serviceClientId, repeated, folder],
+        ]);
+      const cliAlbum = async (folder) => {
+        // The exit code is not 0 when an album needs review.
+        const { stdout } = await runCli(folder).catch((error) => error);
+        return JSON.parse(stdout).albums[0];
+      };
 
       for (const request of [/^PUT \S+\/tracks\/1 /, /^POST \S+\/prepare /]) {
         const accepted = Buffer.concat(
@@ -608,6 +624,35 @@ test(
         "a confirmed cancel follows the scratch wipe",
       );
 
+      const stopCli = () => {
+        const running = runCli(echo);
+        return async () => {
+          running.child.kill("SIGINT");
+          const { code, stdout } = await running.catch((error) => error);
+          const result = JSON.parse(stdout);
+          assert.equal(code, 130);
+          assert.equal(result.status, "cancelled");
+          assert.equal(result.cleanup, "confirmed", stdout);
+        };
+      };
+      const stopPage = async () => {
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        return async () => {
+          await cancelAlbum.click();
+          await status.getByText("Album cancelled.").waitFor();
+        };
+      };
+      for (const startUpload of [stopCli, stopPage]) {
+        const first = proxy.delayNext(/^PUT \S+\/tracks\/0 /);
+        const stop = await startUpload();
+        await first.arrived;
+        await stop();
+        first.release();
+        await first.ended;
+        assert.equal(scratch(), "", "a late first chunk leaves nothing behind");
+      }
+
       const unconfirmed = status.getByText("may still be in the drop box");
       const stillStaged = async () => {
         await page.unrouteAll();
@@ -617,7 +662,7 @@ test(
         const wiped = await page.request.delete(batch, {
           headers: { Origin: origin },
         });
-        assert.deepEqual(await wiped.json(), { status: "cancelled" });
+        assert.equal((await wiped.json()).status, "cancelled");
       };
       const failure = "The second track failed. (reference fixture)";
       for (const [respond, cause] of [
@@ -642,6 +687,34 @@ test(
         const text = await status.textContent();
         assert.ok(text.startsWith(failure) && text.endsWith(cause), text);
         await stillStaged();
+      }
+
+      // A stopped container also answers 410, but it cannot close the batch ID.
+      for (const [track, outcome] of [
+        ["0", "An interrupted part may still arrive."],
+        ["1", failure],
+      ]) {
+        await page.route(`**/tracks/${track}`, (route) =>
+          route.fulfill({ status: 500, json: { reason: failure } }),
+        );
+        await page.route("**/api/batches/*", (route) =>
+          route.fulfill({
+            status: 410,
+            headers: { "Retry-After": "120" },
+            json: { code: "batch_expired", reason: "Gone." },
+          }),
+        );
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        await cancelAlbum.waitFor({ state: "hidden" });
+        await status.getByText(/^(?!.*Deleting)/).waitFor();
+        const text = await status.textContent();
+        assert.ok(text.startsWith(failure) && text.endsWith(outcome), text);
+        assert.equal(await unconfirmed.isVisible(), track === "0");
+        await page.unrouteAll();
+        const [batch] = chunkRequests.at(-1).url().split("/tracks/");
+        await page.request.delete(batch, { headers: { Origin: origin } });
+        assert.equal(scratch(), "");
       }
 
       let attempts = 0;
