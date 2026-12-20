@@ -18,13 +18,13 @@ Cloudflare documents the assertion fields and Service Auth policy setup in its a
 | `GET /api/info?wake=1` | `200` JSON | Starts the container if needed and adds `container: "ready"` to the capabilities response once the port responds. |
 | `PUT /api/batches/{batch}/tracks/{index}` | `200` JSON | Accepts one binary chunk. Returns `{"received": N}` with the total staged bytes for the track. |
 | `POST /api/batches/{batch}/prepare` | `200` NDJSON or JSON | Prepares the complete album and wipes scratch before delivering the final outcome. |
-| `DELETE /api/batches/{batch}` | `200` JSON | Wipes a staged batch owned by the caller and returns `{"status":"cancelled"}`. A request holding the scratch lock can temporarily return `409 request_busy`. |
+| `DELETE /api/batches/{batch}` | `200` JSON | Wipes a staged batch owned by the caller, closes its ID and returns `{"status":"cancelled","closed":true}`. If nothing is staged, it closes the ID and returns `410 batch_expired` with `"closed":true`. While another request is active, it returns `409 request_busy` and does neither. |
 
 All application responses are private and uncached. Static files and the browser page are also Access-gated.
 
 ### Upload an album
 
-Generate a lowercase UUID for `{batch}`. Send the first chunk to track `0` to open the batch and start the container if it is asleep. Number tracks from zero in album order. Finish each track before starting the next. Limits are 256 tracks, 1 GiB per track, and 2 GiB total.
+Generate a lowercase UUID for `{batch}`. Use each ID for one upload only. Once a batch that accepted a chunk ends, or you cancel it, its ID is closed and later requests with it return `410 batch_expired`. The container can [forget a closed ID](#confirm-that-audio-is-gone). Send the first chunk to track `0` to open the batch and start the container if it is asleep. Number tracks from zero in album order. Finish each track before starting the next. Limits are 256 tracks, 1 GiB per track, and 2 GiB total.
 
 Each upload uses `Content-Type: application/octet-stream` and the following headers. Send exactly 32 MiB per chunk until the final chunk of a track, which can be smaller.
 
@@ -35,7 +35,18 @@ Each upload uses `Content-Type: application/octet-stream` and the following head
 | `X-Chunk-Offset` | Byte offset into the track, starting at 0 and increasing by 33,554,432 |
 | `X-Chunk-SHA256` | Lowercase hexadecimal SHA-256 digest of the request body |
 
-Retry a transient failure with the same batch, track, offset, and bytes. The server can acknowledge a previously accepted chunk using its digest. After five minutes of upload inactivity, staged data expires. Start at track `0` with a fresh UUID after `410 batch_expired`.
+Retry a transient failure with the same batch, track, offset, and bytes. An interrupted request discards only its own bytes, as soon as it ends. Every chunk that returned `200` stays staged, so resume with the request that failed. The server can acknowledge a previously accepted chunk using its digest. Start at track `0` with a fresh UUID after `410 batch_expired`.
+
+### How long staged audio stays
+
+Audio from an unfinished batch expires five minutes after the last chunk that returned `200`.
+
+- A resent chunk that the server already holds also returns `200`, so it restarts the five minutes.
+- A request that is cut short or times out does not restart them.
+- The drop box cannot delete audio while a request is active. If the five minutes end first, the audio stays until that request ends. A chunk upload can run for about ten minutes and a preparation for about 20 minutes.
+- If that active request is a chunk that then returns `200`, the batch stays and the five minutes restart.
+
+Closing the connection does not delete accepted chunks. Send `DELETE` to delete them sooner.
 
 ### Prepare and review
 
@@ -47,7 +58,7 @@ Send `Content-Type: application/json`, `Content-Length` of 1–1024 bytes, and a
 | `needs-review` | `reason` and `candidates`, the ranked list of MusicBrainz releases returned by matching. The list can be empty. |
 | `failed` | `reason`, with `code` for pipeline execution errors |
 
-Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. The release ID selects an edition. A match that contradicts source positions or MusicBrainz IDs still returns `needs-review`. Repeated titles require `TRACKNUMBER` and, on multi-disc releases, `DISCNUMBER`. Check those tags on copies before retrying. Every final outcome, including `needs-review`, follows the scratch wipe.
+Each candidate and prepared `release` has `id` (MusicBrainz release UUID), `artist`, `title`, `edition`, and `tracks`. To override a match, choose a candidate or supply the exact MusicBrainz release UUID, upload the original FLACs under a new batch UUID, and prepare with `{"trackCount":10,"mb_release_id":"11111111-aaaa-4444-8888-555555555555"}`. The release ID selects an edition. A match that contradicts source positions or MusicBrainz IDs still returns `needs-review`. Disc or track totals in the source tags must also match the release. For example, files tagged `DISCTOTAL=2` do not match a one-disc edition. Repeated titles require `TRACKNUMBER` and, on multi-disc releases, `DISCNUMBER`. Check those tags on copies before retrying. Every final outcome, including `needs-review`, follows the scratch wipe.
 
 ### Errors and retries
 
@@ -57,19 +68,33 @@ Every response carries an `X-Request-Id` header. Error bodies repeat it as `requ
 
 | HTTP | Codes | Caller action |
 | --- | --- | --- |
-| `400` | `invalid_chunk_headers`, `invalid_header`, `invalid_chunk`, `incomplete_body`, `invalid_prepare`, `invalid_release_id` | Correct the request. |
+| `400` | `invalid_chunk_headers`, `invalid_header`, `invalid_chunk`, `invalid_prepare`, `invalid_release_id` | Correct the request. |
+| `400` | `incomplete_body` | The request body was cut short. Send the same request again. |
 | `403` | `access_required`, `origin_required`, `invalid_subject` | Check the Access application, credentials, and Origin rules. |
 | `404`, `405` | `unknown_route`, `method_not_allowed` | Check the path and method. |
-| `408` | `upload_timeout`, `prepare_timeout` | Start a fresh batch. |
+| `408` | `upload_timeout` | The chunk took more than ten minutes, so the batch has expired. Start a fresh batch. |
+| `408` | `prepare_timeout` | Send the same request again. |
 | `409` | `batch_active`, `request_busy` | Retry the same request after `Retry-After`. |
 | `409` | `upload_order`, `chunk_conflict`, `upload_incomplete` | Correct the workflow and upload a fresh batch. |
-| `410` | `batch_expired` | The batch is absent for this identity. Upload again under a new UUID if needed. |
+| `410` | `batch_expired` | The batch is absent for this identity, or its ID is closed. Upload again under a new UUID if needed. |
 | `413` | `invalid_body_length`, `album_too_large` | Check content lengths and limits. |
 | `422` | `checksum_mismatch` | Verify the source bytes and upload a fresh batch. |
 | `500` | `internal_error` | Check the session before retrying. |
 | `503` | `container_unavailable` | Retry after `Retry-After`. A subsequent `410` means the batch needs to be uploaded again. |
 
-If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated. A `410` on cancel means the caller has no staged data for that batch.
+The drop box prepares a batch at most once. It keeps the batch when a prepare request is interrupted before its complete body arrives. After that, the batch ends with the request, even if the connection is lost. If a prepare response ends without a final object, its outcome is unknown. If you choose to prepare again, start a fresh batch. To cancel an in-flight preparation you initiated, close the response stream and use `DELETE`, retrying `request_busy` as indicated.
+
+### Confirm that audio is gone
+
+`200` with `"status":"cancelled"` or `410 batch_expired` means that the drop box holds no audio for the batch now. After any other reply, or none, the audio can still be staged.
+
+A first chunk can still be on its way when `DELETE` arrives, and it could open the batch again. So the reply proves that the audio is gone only if every first chunk that you sent, including each retry, got a definite reply. A definite reply is `200` or a JSON error below `500`.
+
+If a first chunk got no definite reply, treat the cleanup as unconfirmed:
+
+- `"closed":true` means that the container refuses a late first chunk for this ID. This is protection, not proof. The container keeps only the last 1,024 closed IDs in memory and loses them when it restarts.
+- A reply without `closed` gives no such protection. A stopped container answers `410` this way. Retry `DELETE`.
+- If a late first chunk is stored, it [expires](#how-long-staged-audio-stays) like any other.
 
 ## Python CLI
 
@@ -83,4 +108,16 @@ python3 scripts/dropbox-client.py --json upload ./album-one --mb-release-id 1111
 python3 scripts/dropbox-client.py --json cancel aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
 ```
 
-Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated. Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.
+Use `--url` to select an origin and `--retries` to change the per-request retry count (default 8). The client retries transient `409` and `503` responses, interrupted request bodies, prepare requests that time out, and connection resets on reads and chunk uploads. It keeps the batch ID and bytes stable across retries. With `--json`, uploads return one object with a top-level `status` and an `albums` array containing each folder's outcome and its `batchId` when one was allocated.
+
+When an upload fails or you press Ctrl-C, the client sends `DELETE` and retries a busy or unavailable drop box for up to two minutes. It waits at least as long as `Retry-After`, whatever `--retries` says. The result then includes these fields:
+
+| Field | Value |
+| --- | --- |
+| `cleanup` | `confirmed` when the audio is proven gone under the rules above, otherwise `unconfirmed` |
+| `cleanupReason` | Why the cleanup is unconfirmed |
+| `failure` | The original error, when Ctrl-C stopped the cleanup after a failed upload |
+
+After Ctrl-C the result is one object with `"status":"cancelled"` and `"code":"interrupted"`. That status means only that the command stopped. Read `cleanup` to learn whether the audio is gone. The `cancel` command follows `--retries`. It always returns `unconfirmed`, because it does not know what the upload sent. Its `status` and `cleanupReason` say whether the drop box holds the batch now.
+
+Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.

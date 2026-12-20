@@ -11,6 +11,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -124,6 +125,84 @@ async function startContainer(id) {
   });
 }
 
+// Sits between the Worker and the container so a test can cut or delay one request.
+async function faultProxy(port) {
+  let fault;
+  const sockets = new Set();
+  const proxy = createServer((worker) => {
+    const container = connect(port, "127.0.0.1");
+    for (const socket of [worker, container]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+    }
+    let held;
+    worker.on("data", (data) => {
+      if (!held && fault?.request.test(data.toString("latin1", 0, 200)))
+        held = Buffer.alloc(0);
+      if (!held) return container.write(data);
+      held = Buffer.concat([held, data]);
+      const body = held.indexOf("\r\n\r\n") + 4;
+      if (body < 4 || body === held.length || !fault) return;
+      const { whole, released, arrived, ended } = fault;
+      const head = held.toString("latin1", 0, body);
+      const [, length] = /content-length: (\d+)/i.exec(head);
+      if (whole && held.length < body + +length) return;
+      fault = undefined;
+      container.on("close", ended);
+      arrived?.();
+      if (!whole) container.write(held.subarray(0, -1));
+      void released.then(() => {
+        if (whole) return container.write(held);
+        container.end();
+        worker.destroy();
+      });
+    });
+    container.on("data", (data) => worker.write(data));
+    container.on("end", () => worker.end());
+    // The client may leave while the test still holds its request open.
+    worker.on("end", () => held || container.end());
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: "http://127.0.0.1:" + proxy.address().port,
+    // Resolves once the container has finished with the request that was cut.
+    cutNext: (request, released = Promise.resolve()) =>
+      new Promise((ended) => {
+        fault = { request, released, ended };
+      }),
+    // Keeps a complete request back until the test releases it.
+    delayNext: (request) => {
+      const delayed = {};
+      const released = new Promise((resolve) => (delayed.release = resolve));
+      delayed.arrived = new Promise((arrived) => {
+        delayed.ended = new Promise((ended) => {
+          fault = { request, whole: true, released, arrived, ended };
+        });
+      });
+      return delayed;
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
+    },
+  };
+}
+
+// The CLI accepts only HTTPS origins, and Access adds the assertion at the edge.
+const cliUpload = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cli", "scripts/dropbox-client.py")
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+origin, assertion, client_id, release, folder = sys.argv[1:]
+client = cli.Client("https://drop.example", client_id, "test-fixture-secret", 8)
+client.url = origin
+client.headers.update({"Origin": origin, "Cf-Access-Jwt-Assertion": assertion})
+cli.Client = lambda *_: client
+sys.exit(cli.main(["--json", "upload", folder, "--mb-release-id", release]))
+`;
+
 async function dropNestedFolder(page, file) {
   await page.evaluate(() => {
     const input = document.createElement("input");
@@ -175,12 +254,13 @@ async function dropNestedFolder(page, file) {
 
 test(
   "Browser and service-token clients can prepare, review, retry and wipe a chunked album",
-  { timeout: 240_000 },
+  { timeout: 300_000 },
   async () => {
     const root = await mkdtemp(join(tmpdir(), "nntune-dropbox-test-"));
     let worker;
     let browser;
     let dockerId;
+    let proxy;
     const image = "nntune-dropbox-fixture:" + randomUUID();
     try {
       const { keys, sign, signService } = await accessFixture();
@@ -197,9 +277,11 @@ test(
         image,
       );
       await startContainer(dockerId);
-      const backend =
-        "http://" + containerCommand("port", dockerId, "8080/tcp");
-      worker = await fixtureWorker(root, keys, backend);
+      const [, port] = containerCommand("port", dockerId, "8080/tcp").split(
+        ":",
+      );
+      proxy = await faultProxy(+port);
+      worker = await fixtureWorker(root, keys, proxy.origin);
       const origin = (await worker.url).origin;
       assert.equal((await fetch(origin + "/app.js")).status, 403);
       const token = await sign();
@@ -367,6 +449,7 @@ test(
       assert.equal((await busy.json()).code, "batch_active");
       assert.deepEqual(await (await script(cancelled, "DELETE")).json(), {
         status: "cancelled",
+        closed: true,
       });
       assert.equal(scratch(), "");
 
@@ -409,6 +492,267 @@ test(
       assert.equal(prepared.trackCount, 1);
       assert.equal(prepared.coverEmbedded, true);
 
+      const repeated = "12345678-ffff-4444-8888-123456789012";
+      const echo = join(root, "echo");
+      const lastDisc = join(root, "last-disc");
+      await mkdir(echo);
+      await mkdir(lastDisc);
+      const discs = [1, 2].map((disc) => join(echo, `${disc}.flac`));
+      const identities = discs.map((path, index) => {
+        const disc = index + 1;
+        execFileSync("ffmpeg", [
+          ...["-v", "error", "-f", "lavfi"],
+          ...["-i", `sine=f=${440 * disc}:r=44100:d=1`, path],
+        ]);
+        execFileSync("metaflac", [
+          "--set-tag=ALBUM=Synthetic Signals",
+          "--set-tag=TITLE=Echo",
+          "--set-tag=ARTIST=Alice",
+          `--set-tag=DISCNUMBER=${disc}/2`,
+          "--set-tag=TRACKNUMBER=1/1",
+          path,
+        ]);
+        const audio = execFileSync("metaflac", ["--show-md5sum", path], {
+          encoding: "utf8",
+        }).trim();
+        return `Prepared ${repeated} ${disc} 1 12345678-cccc-4444-8888-12345678901${disc + 1} ${audio}`;
+      });
+      await cp(discs[1], join(lastDisc, "2.flac"));
+      const sources = await Promise.all(discs.map((path) => readFile(path)));
+      const staged = () =>
+        execFileSync("docker", [
+          ...["exec", dockerId, "sh", "-c", "cat /scratch/*/*.flac"],
+        ]);
+      const submitted = () =>
+        containerCommand("logs", dockerId)
+          .split("\n")
+          .filter((line) => line.startsWith(`Prepared ${repeated}`));
+      const runCli = (folder) =>
+        promisify(execFile)("python3", [
+          ...["-I", "-S", "-c", cliUpload, origin, assertion],
+          ...[serviceClientId, repeated, folder],
+        ]);
+      const cliAlbum = async (folder) => {
+        // The exit code is not 0 when an album needs review.
+        const { stdout } = await runCli(folder).catch((error) => error);
+        return JSON.parse(stdout).albums[0];
+      };
+
+      for (const request of [/^PUT \S+\/tracks\/1 /, /^POST \S+\/prepare /]) {
+        const accepted = Buffer.concat(
+          request.source.startsWith("^PUT") ? sources.slice(0, 1) : sources,
+        );
+        const before = submitted().length;
+        let cut = proxy.cutNext(request);
+        const resuming = cliAlbum(echo);
+        await cut;
+        assert.ok(
+          staged().equals(accepted),
+          "only accepted tracks stay staged",
+        );
+        const resumed = await resuming;
+        assert.equal(resumed.status, "prepared", JSON.stringify(resumed));
+        assert.deepEqual(submitted().slice(before).sort(), identities);
+
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        await status.getByText("This album needs review.").waitFor();
+        cut = proxy.cutNext(request);
+        chunkRequests.length = 0;
+        await page.locator("#release-id").fill(repeated);
+        await page.locator("#release-id").press("Enter");
+        await cut;
+        assert.ok(
+          staged().equals(accepted),
+          "only accepted tracks stay staged",
+        );
+        await status
+          .getByText("Prepared 2 tracks.")
+          .waitFor({ timeout: 45_000 });
+        assert.deepEqual(
+          chunkRequests.map((sent) => sent.url().split("/").at(-1)),
+          request.source.startsWith("^PUT") ? ["0", "1", "1"] : ["0", "1"],
+          "only the interrupted track is sent again",
+        );
+        assert.deepEqual(
+          submitted()
+            .slice(before + 2)
+            .sort(),
+          identities,
+        );
+        assert.equal(scratch(), "");
+      }
+      const cut = proxy.cutNext(/^PUT \S+\/tracks\/1 /);
+      await page.locator("#files").setInputFiles(discs);
+      await prepareAlbum.click();
+      await status.getByText("The upload was interrupted.").waitFor();
+      await cut;
+      assert.ok(
+        staged().equals(sources[0]),
+        "the accepted track is still staged",
+      );
+      const cancelAlbum = page.getByRole("button", { name: "Cancel album" });
+      await cancelAlbum.click();
+      await status.getByText("Album cancelled.").waitFor();
+      assert.equal(scratch(), "", "cancelling an interrupted upload wipes it");
+
+      let release;
+      const ended = proxy.cutNext(
+        /^PUT \S+\/tracks\/1 /,
+        new Promise((resolve) => (release = resolve)),
+      );
+      await page.locator("#files").setInputFiles(discs);
+      await prepareAlbum.click();
+      // Any other request is busy once the container is reading the held chunk.
+      while ((await script(scriptBatch(), "DELETE")).status !== 409);
+      const reply = page.waitForResponse(
+        (response) => response.request().method() === "DELETE",
+      );
+      await cancelAlbum.click();
+      assert.equal((await reply).status(), 409);
+      assert.equal(
+        await status.textContent(),
+        "Cancelling album. Deleting the uploaded audio…",
+      );
+      assert.ok(staged().subarray(0, sources[0].length).equals(sources[0]));
+      release();
+      await ended;
+      await status.getByText("Album cancelled.").waitFor();
+      assert.equal(
+        scratch(),
+        "",
+        "a confirmed cancel follows the scratch wipe",
+      );
+
+      const stopCli = () => {
+        const running = runCli(echo);
+        return async () => {
+          running.child.kill("SIGINT");
+          const { code, stdout } = await running.catch((error) => error);
+          const result = JSON.parse(stdout);
+          assert.equal(code, 130);
+          assert.equal(result.status, "cancelled");
+          assert.equal(result.cleanup, "unconfirmed", stdout);
+          assert.match(result.cleanupReason, /may still arrive/);
+        };
+      };
+      const stopPage = async () => {
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        return async () => {
+          await cancelAlbum.click();
+          await status.getByText(/not confirmed.*may still arrive/).waitFor();
+        };
+      };
+      for (const startUpload of [stopCli, stopPage]) {
+        const first = proxy.delayNext(/^PUT \S+\/tracks\/0 /);
+        const stop = await startUpload();
+        await first.arrived;
+        await stop();
+        first.release();
+        await first.ended;
+        assert.equal(scratch(), "", "the container refuses a late first chunk");
+      }
+
+      const unconfirmed = status.getByText("may still be in the drop box");
+      const stillStaged = async () => {
+        await page.unrouteAll();
+        assert.doesNotMatch(await status.textContent(), /Album cancelled/);
+        assert.ok(staged().equals(sources[0]), "the audio was not deleted");
+        const [batch] = chunkRequests.at(-1).url().split("/tracks/");
+        const wiped = await page.request.delete(batch, {
+          headers: { Origin: origin },
+        });
+        assert.equal((await wiped.json()).status, "cancelled");
+      };
+      const failure = "The second track failed. (reference fixture)";
+      for (const [respond, cause] of [
+        [(route) => route.abort(), "The drop box did not answer."],
+        [
+          (route) =>
+            route.fulfill({ status: 500, json: { reason: "Broken." } }),
+          "Broken.",
+        ],
+        ...[200, 410].map((code) => [
+          (route) => route.fulfill({ status: code, json: {} }),
+          "The drop box sent an unexpected reply.",
+        ]),
+      ]) {
+        await page.route("**/tracks/1", (route) =>
+          route.fulfill({ status: 500, json: { reason: failure } }),
+        );
+        await page.route("**/api/batches/*", respond);
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        await unconfirmed.waitFor();
+        const text = await status.textContent();
+        assert.ok(text.startsWith(failure) && text.endsWith(cause), text);
+        await stillStaged();
+      }
+
+      // A 410 is proof only when the first chunk got a definite reply.
+      for (const [track, code, outcome] of [
+        ["0", 500, "The first part got no reply and may still arrive."],
+        ["0", 409, failure],
+        ["1", 500, failure],
+      ]) {
+        await page.route(`**/tracks/${track}`, (route) =>
+          route.fulfill({
+            status: code,
+            json: { code: "fixture", reason: failure },
+          }),
+        );
+        await page.route("**/api/batches/*", (route) =>
+          route.fulfill({
+            status: 410,
+            headers: { "Retry-After": "120" },
+            json: { code: "batch_expired", reason: "Gone." },
+          }),
+        );
+        await page.locator("#files").setInputFiles(discs);
+        await prepareAlbum.click();
+        await cancelAlbum.waitFor({ state: "hidden" });
+        await status.getByText(/^(?!.*Deleting)/).waitFor();
+        const text = await status.textContent();
+        assert.ok(text.startsWith(failure) && text.endsWith(outcome), text);
+        assert.equal(await unconfirmed.isVisible(), outcome !== failure);
+        await page.unrouteAll();
+        const [batch] = chunkRequests.at(-1).url().split("/tracks/");
+        await page.request.delete(batch, { headers: { Origin: origin } });
+        assert.equal(scratch(), "");
+      }
+
+      let attempts = 0;
+      await page.route("**/tracks/1", () => {});
+      await page.route("**/api/batches/*", (route) => {
+        attempts += 1;
+        return route.fulfill({
+          status: 409,
+          // The second wait would outlast the time that the page allows.
+          headers: { "Retry-After": attempts === 1 ? "1" : "120" },
+          json: { code: "request_busy", reason: "Still busy." },
+        });
+      });
+      const second = page.waitForRequest("**/tracks/1");
+      await page.locator("#files").setInputFiles(discs);
+      await prepareAlbum.click();
+      await second;
+      await cancelAlbum.click();
+      await unconfirmed.waitFor();
+      assert.match(
+        await status.textContent(),
+        /^Cancellation is not confirmed\..*Still busy\.$/,
+      );
+      assert.equal(attempts, 2, "the page waits as long as it is asked to");
+      await stillStaged();
+      assert.deepEqual(
+        await Promise.all(discs.map((path) => readFile(path))),
+        sources,
+      );
+      const incomplete = await cliAlbum(lastDisc);
+      assert.equal(incomplete.status, "needs-review");
+      assert.match(incomplete.reason, /1 release track\(s\) missing/);
+
       const wrong = await page.request.put(
         origin + "/api/batches/" + randomUUID() + "/tracks/0",
         {
@@ -435,6 +779,7 @@ test(
     } finally {
       await browser?.close();
       await worker?.dispose();
+      proxy?.close();
       if (dockerId) containerCommand("rm", "-f", dockerId);
       await promisify(execFile)("docker", ["image", "rm", image]).catch(
         () => {},

@@ -1,10 +1,10 @@
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +14,7 @@ import pipeline
 import submission
 
 RELEASE = fixture.RELEASES[0]
-RECORDINGS = [fixture.RECORDING, "12345678-cccc-4444-8888-123456789013"]
+RECORDINGS = fixture.REPEATED_RECORDINGS
 
 
 def pcm(path):
@@ -32,18 +32,9 @@ class SubmissionTests(unittest.TestCase):
         self.source.mkdir()
         self.outbox = root / "outbox"
         self.target = self.outbox / RELEASE
-        self.release = fixture.release(RELEASE)
-        media = self.release["media"]
-        media.append(deepcopy(media[0]))
+        self.release = fixture.repeated_titles(RELEASE)
         self.files = []
-        for disc, medium in enumerate(media, 1):
-            medium["position"] = disc
-            track = medium["tracks"][0]
-            recording = track["recording"]
-            track["title"] = recording["title"] = "Echo"
-            track["length"] = recording["length"] = 1000
-            track["id"] = track["id"][:-1] + str(disc)
-            recording["id"] = RECORDINGS[disc - 1]
+        for disc in (1, 2):
             path = self.source / f"{disc}.flac"
             self.files.append(path)
             subprocess.run(
@@ -99,6 +90,42 @@ class SubmissionTests(unittest.TestCase):
         self.assertTrue(
             submission.submit_local(self.source, self.tag_source(), self.outbox)
         )
+
+    def declare(self, **totals):
+        for path in self.files:
+            audio = fixture.FLAC(path)
+            for tag, value in totals.items():
+                audio[tag] = value
+            audio.save()
+
+    def test_declared_totals_must_agree_with_the_selected_release(self):
+        self.tag_source()
+        for totals, status in (
+            ({"disctotal": "2", "tracktotal": "1"}, "prepared"),
+            ({"disctotal": "3"}, "needs-review"),
+            ({"disctotal": "2", "tracktotal": "4"}, "needs-review"),
+            ({"tracktotal": "1", "tracknumber": "1/2"}, "needs-review"),
+            ({"tracknumber": "1/1"}, "prepared"),
+        ):
+            with self.subTest(totals), tempfile.TemporaryDirectory() as tmp:
+                self.declare(**totals)
+                for path in self.files:
+                    shutil.copy(path, tmp)
+                result = pipeline.prepare(Path(tmp), RELEASE, None)
+                self.assertEqual(result["status"], status, result)
+
+    def test_missing_disc_is_rejected_even_when_a_smaller_edition_fits(self):
+        self.files.pop().unlink()
+        self.tag_source()
+        self.declare(disctotal="2")
+        reference = submission.manifest(self.source)
+        with self.assertRaisesRegex(pipeline.BadAlbum, "missing"):
+            submission.submit_local(self.source, reference, self.outbox)
+        self.release["media"].pop()
+        with self.assertRaisesRegex(pipeline.BadAlbum, "total"):
+            submission.submit_local(self.source, reference, self.outbox)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(reference, submission.manifest(self.source))
 
     def interrupt_after_first_track(self, reference):
         write = pipeline.write_flac
