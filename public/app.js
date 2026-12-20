@@ -167,7 +167,8 @@ async function withRetry(signal, send) {
   }
 }
 
-async function uploadTrack(url, { file }, bar, signal) {
+async function uploadTrack(batch, index, { file }, bar, signal) {
+  const url = `${batch.url}/tracks/${index}`;
   for (let offset = 0; offset < file.size; offset += CHUNK_BYTES) {
     signal.throwIfAborted();
     const chunk = file.slice(offset, offset + CHUNK_BYTES);
@@ -179,9 +180,18 @@ async function uploadTrack(url, { file }, bar, signal) {
     const hash = Array.from(new Uint8Array(digest), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    await withRetry(signal, () =>
-      sendChunk(url, chunk, { offset, size: file.size, hash, signal, bar }),
-    );
+    const opens = index === 0 && offset === 0 ? 1 : 0;
+    await withRetry(signal, async () => {
+      batch.unansweredOpens += opens;
+      await sendChunk(url, chunk, {
+        offset,
+        size: file.size,
+        hash,
+        signal,
+        bar,
+      });
+      batch.unansweredOpens -= opens;
+    });
     bar.value = offset + chunk.size;
   }
 }
@@ -292,8 +302,8 @@ function showReview(result) {
   }, REVIEW_MS);
 }
 
-// Resolves only when the drop box confirms that it holds no audio for the batch.
-async function deleteBatch(url) {
+// Resolves only when the drop box holds no audio for the batch and none can still arrive.
+async function deleteBatch({ url, unansweredOpens }) {
   const deadline = Date.now() + CLEANUP_MS;
   for (let backoff = 1000; ; backoff = Math.min(backoff * 2, 8000)) {
     const response = await fetch(url, {
@@ -302,28 +312,34 @@ async function deleteBatch(url) {
     }).catch(() => null);
     if (!response) throw new Error("The drop box did not answer.");
     const result = await response.json().catch(() => null);
-    if (response.status === 200 && result?.status === "cancelled") return;
-    if (response.status === 410 && result?.code === "batch_expired") return;
+    const absent =
+      (response.status === 200 && result?.status === "cancelled") ||
+      (response.status === 410 && result?.code === "batch_expired");
+    // A first chunk that is still on its way opens the batch again unless the ID is closed.
+    if (absent && (result.closed === true || !unansweredOpens)) return;
     const retryAfter = Number(response.headers.get("Retry-After")) * 1000 || 0;
     const wait = Math.max(backoff, retryAfter);
     if (
-      !["request_busy", "container_unavailable"].includes(result?.code) ||
+      (!absent &&
+        !["request_busy", "container_unavailable"].includes(result?.code)) ||
       Date.now() + wait > deadline
     )
       throw new Error(
-        result?.reason || "The drop box sent an unexpected reply.",
+        absent
+          ? "An interrupted part may still arrive."
+          : result?.reason || "The drop box sent an unexpected reply.",
       );
     await new Promise((resolve) => setTimeout(resolve, wait));
   }
 }
 
-async function discardAlbum(url, failure) {
+async function discardAlbum(batch, failure) {
   status.textContent = `${failure ?? "Cancelling album."} Deleting the uploaded audio…`;
   try {
-    await deleteBatch(url);
+    await deleteBatch(batch);
     status.textContent = failure ?? "Album cancelled.";
   } catch (error) {
-    status.textContent = `${failure ?? "Cancellation is not confirmed."} Uploaded audio may still be in the drop box. It expires five minutes after the drop box last confirmed a part, or later if a request is still running. Cause: ${error.message}`;
+    status.textContent = `${failure ?? "Cancellation is not confirmed."} Uploaded audio may still be in the drop box. It expires five minutes after the last part arrives, or later if a request is still running. Cause: ${error.message}`;
   }
 }
 
@@ -344,7 +360,11 @@ async function uploadAlbum(releaseId) {
   tracks.replaceChildren();
   controller = new AbortController();
   const { signal } = controller;
-  const url = "/api/batches/" + crypto.randomUUID();
+  const batch = {
+    url: "/api/batches/" + crypto.randomUUID(),
+    // First chunks that were sent but not acknowledged. Each could still open the batch.
+    unansweredOpens: 0,
+  };
   cancel.hidden = false;
   folder.disabled = files.disabled = true;
   let needsReview = false;
@@ -356,11 +376,11 @@ async function uploadAlbum(releaseId) {
     const bars = selection.map(renderTrack);
     tracks.hidden = false;
     for (const [index, entry] of selection.entries()) {
-      await uploadTrack(`${url}/tracks/${index}`, entry, bars[index], signal);
+      await uploadTrack(batch, index, entry, bars[index], signal);
     }
     status.textContent = "Checking audio and matching the release…";
     const result = await withRetry(signal, () =>
-      preparation(url, releaseId, signal),
+      preparation(batch.url, releaseId, signal),
     );
     receivedResult = true;
     if (result.status === "needs-review") {
@@ -388,7 +408,7 @@ async function uploadAlbum(releaseId) {
     hideCancel();
     // The drop box deletes the audio before it sends a final result.
     if (receivedResult) status.textContent = error.message;
-    else await discardAlbum(url, signal.aborted ? undefined : error.message);
+    else await discardAlbum(batch, signal.aborted ? undefined : error.message);
   } finally {
     if (!needsReview) selection = [];
     controller = undefined;

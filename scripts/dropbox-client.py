@@ -18,6 +18,8 @@ from uuid import uuid4
 CHUNK_BYTES = 32 * 1024 * 1024
 TRACK_BYTES = 1024**3
 MAX_RESPONSE = 1024 * 1024
+# The container can take several 15-second heartbeats to notice a cancelled preparation.
+CLEANUP_SECONDS = 2 * 60
 # The drop box still holds every accepted chunk after these, so the same request can be sent again.
 RETRY_CODES = {
     "batch_active",
@@ -28,12 +30,34 @@ RETRY_CODES = {
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
+# "cancelled" means that this command stopped. "cleanup" says whether the audio is gone.
+INTERRUPTED = {
+    "status": "cancelled",
+    "code": "interrupted",
+    "reason": "The command was interrupted.",
+}
+CLEANUP_INTERRUPTED = {
+    "cleanup": "unconfirmed",
+    "cleanupReason": "The cleanup was interrupted.",
+}
+
+
 class ClientError(Exception):
-    def __init__(self, code, reason, status=None):
+    def __init__(self, code, reason, status=None, *, retry_after=None, closed=False):
         super().__init__(reason)
+        self.retry_after = retry_after
+        self.closed = closed
         self.result = {"status": "failed", "code": code, "reason": reason}
         if status is not None:
             self.result["httpStatus"] = status
+
+
+class Interrupted(KeyboardInterrupt):
+    """Ctrl-C during an upload. `result` says whether the cleanup was confirmed."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -84,6 +108,7 @@ class Client:
         }
         self.opener = build_opener(NoRedirect())
         self.retries = retries
+        self.sent = 0
 
     def request(self, method, path, body=None, headers=None, *, retries=None):
         attempts = 1 + (self.retries if retries is None else retries)
@@ -91,6 +116,7 @@ class Client:
         for attempt in range(attempts):
             request = Request(self.url + path, body, headers, method=method)
             backoff = min(30, 2 ** min(attempt, 5))
+            self.sent += 1
             try:
                 try:
                     response = self.opener.open(request, timeout=60)
@@ -131,13 +157,11 @@ class Client:
                 return result
             code = result.get("code")
             retryable = status == 503 or code in RETRY_CODES
+            retry_after = (
+                int(retry_after) if re.fullmatch(r"[0-9]{1,6}", retry_after) else None
+            )
             if retryable and attempt + 1 < attempts:
-                delay = (
-                    int(retry_after)
-                    if re.fullmatch(r"[0-9]{1,6}", retry_after)
-                    else backoff
-                )
-                time.sleep(min(delay, 60))
+                time.sleep(min(backoff if retry_after is None else retry_after, 60))
                 continue
             if status == 200:
                 raise ClientError(
@@ -152,7 +176,52 @@ class Client:
                 code or "http_error",
                 reason or f"Drop box returned HTTP {status}.",
                 status,
+                retry_after=retry_after,
+                closed=result.get("closed") is True,
             )
+
+
+def delete_batch(client, base, unanswered_open):
+    """Delete what an unfinished upload left. Say whether the drop box confirmed it."""
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    backoff = 1
+    while True:
+        wait = backoff
+        try:
+            reply = client.request("DELETE", base, retries=0)
+            absent = reply.get("status") == "cancelled"
+            closed = reply.get("closed") is True
+            retry = False
+            reason = "The drop box sent an unexpected reply."
+        except ClientError as error:
+            code, status = error.result["code"], error.result.get("httpStatus")
+            absent = status == 410 and code == "batch_expired"
+            closed = error.closed
+            retry = code in ("request_busy", "container_unavailable")
+            reason = str(error)
+            wait = max(wait, error.retry_after or 0)
+        # A first chunk that is still on its way opens the batch again unless the ID is closed.
+        if absent and (closed or not unanswered_open):
+            return {"cleanup": "confirmed"}
+        if absent:
+            reason = "An interrupted part may still arrive."
+        if not (absent or retry) or time.monotonic() + wait > deadline:
+            return {"cleanup": "unconfirmed", "cleanupReason": reason}
+        time.sleep(wait)
+        backoff = min(backoff * 2, 8)
+
+
+def cancel_batch(client, batch):
+    """Cancel a batch by ID. Its upload may have run elsewhere, so only a closed ID is proof."""
+    try:
+        result = client.request("DELETE", f"/api/batches/{batch}")
+        closed = result.get("status") == "cancelled" and result.get("closed") is True
+        reason = "An interrupted part may still arrive."
+    except ClientError as error:
+        result, closed, reason = error.result, error.closed, str(error)
+    if closed:
+        return {**result, "cleanup": "confirmed"}
+    return {**result, "cleanup": "unconfirmed", "cleanupReason": reason}
 
 
 def album_tracks(folder):
@@ -199,6 +268,8 @@ def upload_album(client, folder, release):
     tracks = album_tracks(folder)
     batch = str(uuid4())
     base = f"/api/batches/{batch}"
+    # A first chunk that was sent but not acknowledged could still open the batch.
+    unanswered_open = False
     try:
         for index, (path, size) in enumerate(tracks):
             with path.open("rb") as source:
@@ -209,6 +280,9 @@ def upload_album(client, folder, release):
                         raise ClientError(
                             "track_changed", f"{path.name} changed size during upload."
                         )
+                    first = index == offset == 0
+                    unanswered_open = unanswered_open or first
+                    sent = client.sent
                     chunk = client.request(
                         "PUT",
                         f"{base}/tracks/{index}",
@@ -225,6 +299,8 @@ def upload_album(client, folder, release):
                             "invalid_response",
                             "The drop box did not acknowledge the uploaded chunk.",
                         )
+                    if first:
+                        unanswered_open = client.sent - sent > 1
                 if source.read(1):
                     raise ClientError(
                         "track_changed", f"{path.name} changed size during upload."
@@ -243,21 +319,21 @@ def upload_album(client, folder, release):
                 "invalid_response", "The drop box did not return a preparation result."
             )
     except (ClientError, OSError, KeyboardInterrupt) as exc:
-        try:
-            client.request(
-                "DELETE",
-                base,
-                retries=None if isinstance(exc, KeyboardInterrupt) else 0,
-            )
-        except ClientError:
-            pass
         if isinstance(exc, KeyboardInterrupt):
-            raise
-        result = (
-            exc.result
-            if isinstance(exc, ClientError)
-            else {"status": "failed", "code": "local_io", "reason": str(exc)}
-        )
+            result = INTERRUPTED
+        elif isinstance(exc, ClientError):
+            result = exc.result
+        else:
+            result = {"status": "failed", "code": "local_io", "reason": str(exc)}
+        try:
+            result = {**result, **delete_batch(client, base, unanswered_open)}
+        except KeyboardInterrupt:
+            if result is not INTERRUPTED:
+                result = {**INTERRUPTED, "failure": result}
+            result = {**result, **CLEANUP_INTERRUPTED}
+        if result["code"] == INTERRUPTED["code"]:
+            result.update(folder=str(folder), batchId=batch)
+            raise Interrupted(result) from None
     return {**result, "folder": str(folder), "batchId": batch}
 
 
@@ -268,14 +344,28 @@ def uuid_arg(value):
     return value
 
 
+def cleanup_text(result):
+    if result["cleanup"] == "confirmed":
+        return "The drop box confirmed that it holds no audio from this upload."
+    return (
+        "Uploaded audio may still be in the drop box. It expires five minutes after the "
+        "last part arrives, or later if a request is still running. "
+        f"Cause: {result['cleanupReason']}"
+    )
+
+
 def print_result(result, as_json):
     if as_json or "albums" not in result:
         print(json.dumps(result, ensure_ascii=True))
+        if not as_json and "cleanup" in result:
+            print(cleanup_text(result), file=sys.stderr)
         return
     for album in result["albums"]:
         print(f"{album['folder']}: {album['status']}")
         if album.get("reason"):
             print(f"  {album['reason']}")
+        if "cleanup" in album:
+            print(f"  {cleanup_text(album)}")
         if album["status"] == "needs-review":
             for candidate in album["candidates"]:
                 print(
@@ -335,7 +425,7 @@ def main(argv=None):
                 "GET", "/api/info?wake=1" if args.wake else "/api/info"
             )
         elif args.command == "cancel":
-            result = client.request("DELETE", f"/api/batches/{args.batch}")
+            result = cancel_batch(client, args.batch)
         else:
             albums = []
             for folder in args.folders:
@@ -363,8 +453,11 @@ def main(argv=None):
             result = {"status": status, "albums": albums}
     except ClientError as error:
         result = error.result
-    except KeyboardInterrupt:
-        print_result({"status": "cancelled", "code": "interrupted"}, args.json)
+    except KeyboardInterrupt as exc:
+        result = getattr(exc, "result", INTERRUPTED)
+        if args.command == "cancel":
+            result = {**result, **CLEANUP_INTERRUPTED}
+        print_result(result, args.json)
         return 130
     print_result(result, args.json)
     return {"needs-review": 2, "failed": 1}.get(result.get("status"), 0)

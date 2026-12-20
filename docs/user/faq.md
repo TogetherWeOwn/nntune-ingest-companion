@@ -22,7 +22,7 @@ The five minutes you have to choose a match are separate. By then the drop box h
 
 ## How do I know that a cancelled album is gone?
 
-The page shows "Album cancelled." only after the drop box confirms that the audio is deleted. Until then it shows "Deleting the uploaded audio…" and retries for up to two minutes if the drop box is busy. If it cannot get a confirmation, it says that audio may still be in the drop box. That audio expires as described above. Closing the tab does not cancel an album.
+The page shows "Album cancelled." only after the drop box confirms that it holds no audio from the album and accepts no more of it. Until then it shows "Deleting the uploaded audio…" and retries for up to two minutes if the drop box is busy. If it cannot get a confirmation, it says that audio may still be in the drop box. A part that was still on its way can arrive after you cancel. That audio expires as described above. Closing the tab does not cancel an album.
 
 ## Can I script uploads?
 

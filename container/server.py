@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,6 +38,12 @@ class ApiError(Exception):
         self.code = code
         self.reason = reason
         self.retry_after = retry_after
+
+
+def batch_expired():
+    return ApiError(
+        410, "batch_expired", "Upload session expired. Upload the album again."
+    )
 
 
 class BodyInterrupted(ApiError):
@@ -65,6 +72,9 @@ class Scratch:
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.batch = None
+        # A first chunk can arrive after its batch has ended. These IDs never open again.
+        # They last only as long as this process.
+        self.closed = deque(maxlen=1024)
         self.timer = None
         self.root.mkdir(mode=0o700, exist_ok=True)
         # A hard kill cannot execute finally. Clear abandoned data before accepting traffic.
@@ -73,6 +83,8 @@ class Scratch:
 
     def get(self, key, create=False):
         self.wipe_expired()
+        if key in self.closed:
+            raise batch_expired()
         if not self.batch and create:
             path = Path(tempfile.mkdtemp(prefix="batch-", dir=self.root))
             self.batch = Batch(key, path)
@@ -81,9 +93,7 @@ class Scratch:
                 raise ApiError(
                     409, "batch_active", "Another album is active. Retry shortly.", 5
                 )
-            raise ApiError(
-                410, "batch_expired", "Upload session expired. Upload the album again."
-            )
+            raise batch_expired()
         return self.batch
 
     def refresh(self):
@@ -104,11 +114,19 @@ class Scratch:
             self.timer = None
         if self.batch:
             shutil.rmtree(self.batch.path)
+            # Until a chunk is accepted, the client can still resend the first one.
+            if self.batch.deadline:
+                self.closed.append(self.batch.key)
             self.batch = None
 
     def wipe_own(self, key):
         if self.batch and self.batch.key == key:
             self.wipe()
+
+    def close(self, key):
+        self.wipe_own(key)
+        if key not in self.closed:
+            self.closed.append(key)
 
     def wipe_expired(self):
         # The deadline is 0 until the first chunk is accepted.
@@ -344,9 +362,17 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def cancel(self, key, _route):
-        self.server.scratch.get(key)
-        self.server.scratch.wipe()
-        self.json_response(200, status="cancelled")
+        scratch = self.server.scratch
+        try:
+            scratch.get(key)
+        except ApiError as error:
+            scratch.close(key)
+            self.json_response(
+                error.status, code=error.code, reason=error.reason, closed=True
+            )
+        else:
+            scratch.close(key)
+            self.json_response(200, status="cancelled", closed=True)
 
     def prepare(self, key, _route):
         scratch = self.server.scratch
