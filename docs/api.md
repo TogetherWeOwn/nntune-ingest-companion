@@ -24,7 +24,7 @@ All application responses are private and uncached. Static files and the browser
 
 ### Upload an album
 
-Generate a lowercase UUID for `{batch}`. Use each ID for one upload only. Once a batch that accepted a chunk ends, or you cancel it, its ID is closed and every later request with it returns `410 batch_expired`. Send the first chunk to track `0` to open the batch and start the container if it is asleep. Number tracks from zero in album order. Finish each track before starting the next. Limits are 256 tracks, 1 GiB per track, and 2 GiB total.
+Generate a lowercase UUID for `{batch}`. Use each ID for one upload only. Once a batch that accepted a chunk ends, or you cancel it, its ID is closed and later requests with it return `410 batch_expired`. The container can [forget a closed ID](#confirm-that-audio-is-gone). Send the first chunk to track `0` to open the batch and start the container if it is asleep. Number tracks from zero in album order. Finish each track before starting the next. Limits are 256 tracks, 1 GiB per track, and 2 GiB total.
 
 Each upload uses `Content-Type: application/octet-stream` and the following headers. Send exactly 32 MiB per chunk until the final chunk of a track, which can be smaller.
 
@@ -86,13 +86,15 @@ The drop box prepares a batch at most once. It keeps the batch when a prepare re
 
 ### Confirm that audio is gone
 
-A first chunk can still be on its way when `DELETE` arrives, and it would open the batch again. `DELETE` therefore closes the ID, and the reply says so.
+`200` with `"status":"cancelled"` or `410 batch_expired` means that the drop box holds no audio for the batch now. After any other reply, or none, the audio can still be staged.
 
-- `200` with `"status":"cancelled"` or `410 batch_expired`, with `"closed":true`, confirms that the drop box holds no audio for the batch and accepts no more.
-- The same reply without `closed` means only that nothing is staged now. A stopped container answers `410` this way. It is proof only if every first chunk that you sent returned `200`. Otherwise, retry `DELETE`.
-- After any other reply, or none, the audio can still be staged.
+A first chunk can still be on its way when `DELETE` arrives, and it could open the batch again. So the reply proves that the audio is gone only if every first chunk that you sent, including each retry, got a definite reply. A definite reply is `200` or a JSON error below `500`.
 
-The container keeps closed IDs in memory, for at most the last 1,024 batches. If it restarts before a delayed first chunk arrives, that chunk can be staged again until it expires.
+If a first chunk got no definite reply, treat the cleanup as unconfirmed:
+
+- `"closed":true` means that the container refuses a late first chunk for this ID. This is protection, not proof. The container keeps only the last 1,024 closed IDs in memory and loses them when it restarts.
+- A reply without `closed` gives no such protection. A stopped container answers `410` this way. Retry `DELETE`.
+- If a late first chunk is stored, it [expires](#how-long-staged-audio-stays) like any other.
 
 ## Python CLI
 
@@ -112,10 +114,10 @@ When an upload fails or you press Ctrl-C, the client sends `DELETE` and retries 
 
 | Field | Value |
 | --- | --- |
-| `cleanup` | `confirmed` when the audio is gone under the rules above, otherwise `unconfirmed` |
+| `cleanup` | `confirmed` when the audio is proven gone under the rules above, otherwise `unconfirmed` |
 | `cleanupReason` | Why the cleanup is unconfirmed |
 | `failure` | The original error, when Ctrl-C stopped the cleanup after a failed upload |
 
-After Ctrl-C the result is one object with `"status":"cancelled"` and `"code":"interrupted"`. That status means only that the command stopped. Read `cleanup` to learn whether the audio is gone. The `cancel` command also returns `cleanup`. It follows `--retries`, and confirms only a closed ID.
+After Ctrl-C the result is one object with `"status":"cancelled"` and `"code":"interrupted"`. That status means only that the command stopped. Read `cleanup` to learn whether the audio is gone. The `cancel` command follows `--retries`. It always returns `unconfirmed`, because it does not know what the upload sent. Its `status` and `cleanupReason` say whether the drop box holds the batch now.
 
 Exit codes are `0` for success, `2` for needs review or command-line usage errors, `1` for a failed request or album, and `130` for interruption.

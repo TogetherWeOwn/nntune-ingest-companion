@@ -72,8 +72,8 @@ class Scratch:
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.batch = None
-        # A first chunk can arrive after its batch has ended. These IDs never open again.
-        # They last only as long as this process.
+        # A first chunk can arrive after its batch has ended. These IDs do not open again.
+        # A restart or 1024 newer IDs remove an entry, so a closed ID is not proof to a client.
         self.closed = deque(maxlen=1024)
         self.timer = None
         self.root.mkdir(mode=0o700, exist_ok=True)

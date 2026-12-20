@@ -108,7 +108,8 @@ class Client:
         }
         self.opener = build_opener(NoRedirect())
         self.retries = retries
-        self.sent = 0
+        # Requests without a definite reply. The drop box could still receive them.
+        self.unanswered = 0
 
     def request(self, method, path, body=None, headers=None, *, retries=None):
         attempts = 1 + (self.retries if retries is None else retries)
@@ -116,7 +117,7 @@ class Client:
         for attempt in range(attempts):
             request = Request(self.url + path, body, headers, method=method)
             backoff = min(30, 2 ** min(attempt, 5))
-            self.sent += 1
+            self.unanswered += 1
             try:
                 try:
                     response = self.opener.open(request, timeout=60)
@@ -153,6 +154,8 @@ class Client:
 
             if not isinstance(result, dict):
                 result = {}
+            if (status == 200 and result) or (status < 500 and result.get("code")):
+                self.unanswered -= 1
             if status == 200 and result:
                 return result
             code = result.get("code")
@@ -182,7 +185,10 @@ class Client:
 
 
 def delete_batch(client, base, unanswered_open):
-    """Delete what an unfinished upload left. Say whether the drop box confirmed it."""
+    """Delete what an unfinished upload left. Say whether that is proven.
+
+    A closed ID refuses a late first chunk, but the container can forget it.
+    """
     deadline = time.monotonic() + CLEANUP_SECONDS
     backoff = 1
     while True:
@@ -191,36 +197,39 @@ def delete_batch(client, base, unanswered_open):
             reply = client.request("DELETE", base, retries=0)
             absent = reply.get("status") == "cancelled"
             closed = reply.get("closed") is True
-            retry = False
+            retry = absent and not closed
             reason = "The drop box sent an unexpected reply."
         except ClientError as error:
             code, status = error.result["code"], error.result.get("httpStatus")
             absent = status == 410 and code == "batch_expired"
             closed = error.closed
-            retry = code in ("request_busy", "container_unavailable")
+            retry = (absent and not closed) or code in (
+                "request_busy",
+                "container_unavailable",
+            )
             reason = str(error)
             wait = max(wait, error.retry_after or 0)
-        # A first chunk that is still on its way opens the batch again unless the ID is closed.
-        if absent and (closed or not unanswered_open):
+        if absent and not unanswered_open:
             return {"cleanup": "confirmed"}
         if absent:
-            reason = "An interrupted part may still arrive."
-        if not (absent or retry) or time.monotonic() + wait > deadline:
+            reason = "The first part got no reply and may still arrive."
+        if not retry or time.monotonic() + wait > deadline:
             return {"cleanup": "unconfirmed", "cleanupReason": reason}
         time.sleep(wait)
         backoff = min(backoff * 2, 8)
 
 
 def cancel_batch(client, batch):
-    """Cancel a batch by ID. Its upload may have run elsewhere, so only a closed ID is proof."""
+    """Cancel a batch by ID. Without its send history, the cleanup cannot be proven."""
     try:
         result = client.request("DELETE", f"/api/batches/{batch}")
-        closed = result.get("status") == "cancelled" and result.get("closed") is True
-        reason = "An interrupted part may still arrive."
+        absent = result.get("status") == "cancelled"
+        reason = "The drop box sent an unexpected reply."
     except ClientError as error:
-        result, closed, reason = error.result, error.closed, str(error)
-    if closed:
-        return {**result, "cleanup": "confirmed"}
+        result, reason = error.result, str(error)
+        absent = result["code"] == "batch_expired"
+    if absent:
+        reason = "This command cannot tell whether a first part is still on its way."
     return {**result, "cleanup": "unconfirmed", "cleanupReason": reason}
 
 
@@ -268,7 +277,7 @@ def upload_album(client, folder, release):
     tracks = album_tracks(folder)
     batch = str(uuid4())
     base = f"/api/batches/{batch}"
-    # A first chunk that was sent but not acknowledged could still open the batch.
+    # A first chunk that was sent but got no definite reply could still open the batch.
     unanswered_open = False
     try:
         for index, (path, size) in enumerate(tracks):
@@ -280,27 +289,28 @@ def upload_album(client, folder, release):
                         raise ClientError(
                             "track_changed", f"{path.name} changed size during upload."
                         )
-                    first = index == offset == 0
-                    unanswered_open = unanswered_open or first
-                    sent = client.sent
-                    chunk = client.request(
-                        "PUT",
-                        f"{base}/tracks/{index}",
-                        data,
-                        {
-                            "Content-Type": "application/octet-stream",
-                            "X-Chunk-Offset": str(offset),
-                            "X-Track-Size": str(size),
-                            "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
-                        },
-                    )
+                    unanswered = client.unanswered
+                    try:
+                        chunk = client.request(
+                            "PUT",
+                            f"{base}/tracks/{index}",
+                            data,
+                            {
+                                "Content-Type": "application/octet-stream",
+                                "X-Chunk-Offset": str(offset),
+                                "X-Track-Size": str(size),
+                                "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
+                            },
+                        )
+                    finally:
+                        if index == offset == 0:
+                            unanswered_open = client.unanswered > unanswered
                     if chunk.get("received") != offset + length:
+                        unanswered_open = True
                         raise ClientError(
                             "invalid_response",
                             "The drop box did not acknowledge the uploaded chunk.",
                         )
-                    if first:
-                        unanswered_open = client.sent - sent > 1
                 if source.read(1):
                     raise ClientError(
                         "track_changed", f"{path.name} changed size during upload."

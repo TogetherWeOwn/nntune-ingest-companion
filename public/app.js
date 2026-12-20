@@ -183,13 +183,18 @@ async function uploadTrack(batch, index, { file }, bar, signal) {
     const opens = index === 0 && offset === 0 ? 1 : 0;
     await withRetry(signal, async () => {
       batch.unansweredOpens += opens;
-      await sendChunk(url, chunk, {
-        offset,
-        size: file.size,
-        hash,
-        signal,
-        bar,
-      });
+      try {
+        await sendChunk(url, chunk, {
+          offset,
+          size: file.size,
+          hash,
+          signal,
+          bar,
+        });
+      } catch (error) {
+        if (error.answered) batch.unansweredOpens -= opens;
+        throw error;
+      }
       batch.unansweredOpens -= opens;
     });
     bar.value = offset + chunk.size;
@@ -219,10 +224,14 @@ function sendChunk(url, chunk, { offset, size, hash, signal, bar }) {
         resolve();
       else
         reject(
-          requestError(
-            xhr.response,
-            "Upload failed. Check your Access session and try again.",
-            xhr.status === 0,
+          Object.assign(
+            requestError(
+              xhr.response,
+              "Upload failed. Check your Access session and try again.",
+              xhr.status === 0,
+            ),
+            // The drop box has finished with this request. After a 5xx it may not have.
+            { answered: xhr.status < 500 && Boolean(xhr.response?.code) },
           ),
         );
     });
@@ -303,6 +312,7 @@ function showReview(result) {
 }
 
 // Resolves only when the drop box holds no audio for the batch and none can still arrive.
+// A closed ID refuses a late first chunk, but the container can forget it.
 async function deleteBatch({ url, unansweredOpens }) {
   const deadline = Date.now() + CLEANUP_MS;
   for (let backoff = 1000; ; backoff = Math.min(backoff * 2, 8000)) {
@@ -315,18 +325,18 @@ async function deleteBatch({ url, unansweredOpens }) {
     const absent =
       (response.status === 200 && result?.status === "cancelled") ||
       (response.status === 410 && result?.code === "batch_expired");
-    // A first chunk that is still on its way opens the batch again unless the ID is closed.
-    if (absent && (result.closed === true || !unansweredOpens)) return;
+    if (absent && !unansweredOpens) return;
     const retryAfter = Number(response.headers.get("Retry-After")) * 1000 || 0;
     const wait = Math.max(backoff, retryAfter);
     if (
-      (!absent &&
-        !["request_busy", "container_unavailable"].includes(result?.code)) ||
+      (absent
+        ? result.closed
+        : !["request_busy", "container_unavailable"].includes(result?.code)) ||
       Date.now() + wait > deadline
     )
       throw new Error(
         absent
-          ? "An interrupted part may still arrive."
+          ? "The first part got no reply and may still arrive."
           : result?.reason || "The drop box sent an unexpected reply.",
       );
     await new Promise((resolve) => setTimeout(resolve, wait));
@@ -362,7 +372,7 @@ async function uploadAlbum(releaseId) {
   const { signal } = controller;
   const batch = {
     url: "/api/batches/" + crypto.randomUUID(),
-    // First chunks that were sent but not acknowledged. Each could still open the batch.
+    // First chunks that were sent but got no definite reply. Each could still open the batch.
     unansweredOpens: 0,
   };
   cancel.hidden = false;
