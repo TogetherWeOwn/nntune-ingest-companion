@@ -128,6 +128,7 @@ async function startContainer(id) {
 // Sits between the Worker and the container so a test can cut one request mid-body.
 async function faultProxy(port) {
   let cut;
+  let ended;
   const sockets = new Set();
   const proxy = createServer((worker) => {
     const container = connect(port, "127.0.0.1");
@@ -145,6 +146,7 @@ async function faultProxy(port) {
       const body = held.indexOf("\r\n\r\n") + 4;
       if (body < 4 || body === held.length || !cut) return;
       cut = undefined;
+      container.on("close", ended);
       container.end(held.subarray(0, -1));
       worker.destroy();
     });
@@ -155,8 +157,12 @@ async function faultProxy(port) {
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   return {
     origin: "http://127.0.0.1:" + proxy.address().port,
-    cutNext: (request) => (cut = request),
-    pending: () => cut !== undefined,
+    // Resolves once the container has finished with the request that was cut.
+    cutNext: (request) =>
+      new Promise((resolve) => {
+        cut = request;
+        ended = resolve;
+      }),
     close: () => {
       for (const socket of sockets) socket.destroy();
       proxy.close();
@@ -493,6 +499,10 @@ test(
       });
       await cp(discs[1], join(lastDisc, "2.flac"));
       const sources = await Promise.all(discs.map((path) => readFile(path)));
+      const staged = () =>
+        execFileSync("docker", [
+          ...["exec", dockerId, "sh", "-c", "cat /scratch/*/*.flac"],
+        ]);
       const submitted = () =>
         containerCommand("logs", dockerId)
           .split("\n")
@@ -508,20 +518,33 @@ test(
         );
 
       for (const request of [/^PUT \S+\/tracks\/1 /, /^POST \S+\/prepare /]) {
-        proxy.cutNext(request);
+        const accepted = Buffer.concat(
+          request.source.startsWith("^PUT") ? sources.slice(0, 1) : sources,
+        );
         const before = submitted().length;
-        const resumed = await cliAlbum(echo);
+        let cut = proxy.cutNext(request);
+        const resuming = cliAlbum(echo);
+        await cut;
+        assert.ok(
+          staged().equals(accepted),
+          "only accepted tracks stay staged",
+        );
+        const resumed = await resuming;
         assert.equal(resumed.status, "prepared", JSON.stringify(resumed));
-        assert.equal(proxy.pending(), false, "the request was cut");
         assert.deepEqual(submitted().slice(before).sort(), identities);
 
         await page.locator("#files").setInputFiles(discs);
         await prepareAlbum.click();
         await status.getByText("This album needs review.").waitFor();
-        proxy.cutNext(request);
+        cut = proxy.cutNext(request);
         chunkRequests.length = 0;
         await page.locator("#release-id").fill(repeated);
         await page.locator("#release-id").press("Enter");
+        await cut;
+        assert.ok(
+          staged().equals(accepted),
+          "only accepted tracks stay staged",
+        );
         await status
           .getByText("Prepared 2 tracks.")
           .waitFor({ timeout: 45_000 });
@@ -538,13 +561,20 @@ test(
         );
         assert.equal(scratch(), "");
       }
-      proxy.cutNext(/^PUT \S+\/tracks\/1 /);
+      const cut = proxy.cutNext(/^PUT \S+\/tracks\/1 /);
       await page.locator("#files").setInputFiles(discs);
       await prepareAlbum.click();
       await status.getByText("The upload was interrupted.").waitFor();
-      assert.notEqual(scratch(), "", "the accepted track is still staged");
-      await page.getByRole("button", { name: "Cancel" }).click();
+      await cut;
+      assert.ok(
+        staged().equals(sources[0]),
+        "the accepted track is still staged",
+      );
+      const cancelAlbum = page.getByRole("button", { name: "Cancel album" });
+      await cancelAlbum.click();
       await status.getByText("Album cancelled.").waitFor();
+      // The button goes away once the drop box has answered the cancel request.
+      await cancelAlbum.waitFor({ state: "hidden" });
       assert.equal(scratch(), "", "cancelling an interrupted upload wipes it");
       assert.deepEqual(
         await Promise.all(discs.map((path) => readFile(path))),

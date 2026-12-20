@@ -7,8 +7,9 @@ import socket
 import struct
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from email.message import Message
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -116,7 +117,7 @@ class ClientTests(unittest.TestCase):
             response({"code": "batch_active"}, 409, 5),
             response({"code": "request_busy"}, 409, 1),
             response({"code": "container_unavailable"}, 503),
-            response({"code": "upload_timeout"}, 408),
+            response({"code": "prepare_timeout"}, 408),
             response({"code": "incomplete_body"}, 400),
             response({"received": 3}),
         ]
@@ -305,6 +306,10 @@ with open({runs!r}, "a") as runs:
 """
 
 
+CHUNK = 64 * 1024
+ONE, TWO = b"one." * 8192, b"two!" * 8192
+
+
 class InterruptionTests(unittest.TestCase):
     """Run the CLI against the container server with a stand-in pipeline."""
 
@@ -316,19 +321,28 @@ class InterruptionTests(unittest.TestCase):
         self.runs = root / "runs"
         self.album.mkdir()
         self.runs.touch()
-        self.source = {"1.flac": b"track-one", "2.flac": b"track-two!"}
+        self.source = {"1.flac": ONE * 5, "2.flac": TWO * 5}
         for name, data in self.source.items():
             (self.album / name).write_bytes(data)
         pipeline = root / "pipeline.py"
         pipeline.write_text(PIPELINE.format(runs=str(self.runs)))
+        self.elapsed = self.tick = 0
         for target, name, value in (
-            (cli, "CHUNK_BYTES", 4),
-            (server, "CHUNK_BYTES", 4),
+            (cli, "CHUNK_BYTES", CHUNK),
+            (server, "CHUNK_BYTES", CHUNK),
+            (server, "time", Mock(monotonic=self.clock)),
             (server, "PIPELINE", pipeline),
             (cli, "time", Mock()),
         ):
             self.enterContext(patch.object(target, name, value))
         self.start()
+
+    def clock(self):
+        self.elapsed += self.tick
+        return time.monotonic() + self.elapsed
+
+    def staged(self):
+        return b"".join(f.read_bytes() for f in sorted(self.scratch.glob("*/*.flac")))
 
     def start(self):
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -342,6 +356,10 @@ class InterruptionTests(unittest.TestCase):
         http.server_close()
         if http.scratch.timer:
             http.scratch.timer.cancel()
+
+    def restart(self):
+        self.stop(self.http)
+        self.start()
 
     def connect(self, subject):
         client = cli.Client(ORIGIN, "fixture.access", "fixture-secret", 3)
@@ -362,25 +380,37 @@ class InterruptionTests(unittest.TestCase):
         )
 
     def interrupt(self, request, fault):
-        """Deliver all but the last body byte, then end the connection."""
+        """End the request mid-body and check that only accepted bytes stay on disk."""
         scratch = self.http.scratch
+        accepted = self.staged()
+        upload = request.get_method() == "PUT"
+        if fault == "timed out" and not upload:
+            self.tick = 16  # Each look at the clock passes the 15 second limit.
         address = ("127.0.0.1", self.http.server_port)
         with socket.create_connection(address) as connection:
             head = [f"{request.get_method()} {request.selector} HTTP/1.1"]
             head += [f"{name}: {value}" for name, value in request.header_items()]
             head += [f"Content-Length: {len(request.data)}", "", ""]
-            connection.sendall("\r\n".join(head).encode() + request.data[:-1])
-            while not scratch.lock.locked():
+            connection.sendall("\r\n".join(head).encode() + request.data[:-2])
+            while upload and len(self.staged()) == len(accepted):
+                pass  # Wait until part of the chunk is on disk.
+            while not upload and not (scratch.lock.locked() or self.elapsed):
                 pass
             if fault == "reset":
                 linger = struct.pack("ii", 1, 0)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
             elif fault == "stalled":
-                if scratch.batch:
-                    scratch.batch.deadline = 0  # A stall can outlast the idle limit.
                 self.assertEqual(connection.recv(1), b"")
+            elif fault == "timed out":
+                if upload:
+                    self.elapsed += server.UPLOAD_SECONDS
+                    connection.sendall(request.data[-2:-1])
+                with suppress(ConnectionError):
+                    connection.recv(1)
         with scratch.lock:
-            pass
+            self.tick = 0
+            expired = upload and fault == "timed out"
+            self.assertEqual(self.staged(), b"" if expired else accepted)
 
     def interrupt_once(self, client, method, path, offset, fault):
         """Record each request. Cut the first match and answer as the Worker does."""
@@ -394,7 +424,11 @@ class InterruptionTests(unittest.TestCase):
             )
             sent.append(key)
             if key == (method, path, offset) and pending:
-                self.interrupt(request, pending.pop())
+                fault = pending.pop()
+                self.interrupt(request, fault)
+                if fault == "timed out":
+                    step = "upload" if method == "PUT" else "prepare"
+                    return response({"code": f"{step}_timeout"}, 408)
                 return response({"code": "container_unavailable"}, 503)
             return deliver(request, timeout=timeout)
 
@@ -408,7 +442,7 @@ class InterruptionTests(unittest.TestCase):
         uploads = [
             ("PUT", f"tracks/{track}", offset)
             for track in (0, 1)
-            for offset in ("0", "4", "8")
+            for offset in ("0", str(CHUNK), str(2 * CHUNK))
         ]
         requests = [*uploads, ("POST", "prepare", None)]
         digests = [hashlib.sha256(data).hexdigest() for data in self.source.values()]
@@ -419,15 +453,17 @@ class InterruptionTests(unittest.TestCase):
             handler.connection.settimeout(0.5)
 
         for cut in (3, 4, 5, 6):
-            for fault in ("closed", "reset", "stalled"):
+            for fault in ("closed", "reset", "stalled", "timed out"):
+                if fault == "timed out" and cut != 6:
+                    continue  # A chunk times out after the idle window. See below.
                 with (
                     self.subTest(request=requests[cut], fault=fault),
                     patch.object(server.Handler, "setup", impatient),
                 ):
+                    self.restart()
                     self.runs.write_text("")
-                    client = self.connect("operator")
-                    sent = self.interrupt_once(client, *requests[cut], fault)
-                    result = cli.upload_album(client, self.album, None)
+                    sent = self.interrupt_once(self.client, *requests[cut], fault)
+                    result = cli.upload_album(self.client, self.album, None)
                     self.assertEqual(result["status"], "prepared", result)
                     self.assertEqual(result["trackCount"], 2)
                     self.assertEqual(self.prepared(), [digests])
@@ -439,40 +475,70 @@ class InterruptionTests(unittest.TestCase):
         for name, data in self.source.items():
             self.assertEqual((self.album / name).read_bytes(), data)
 
+    def test_failed_requests_never_extend_the_idle_window(self):
+        for retry_after_expiry in (False, True):
+            with self.subTest(retry_after_expiry=retry_after_expiry):
+                self.restart()
+                batch = cli.uuid4()
+                self.client.retries = 0
+                self.put(self.client, batch, 0, 0, ONE, len(ONE))
+                send = self.client.opener
+                for fault in ("closed", "reset", "closed"):
+                    self.elapsed += server.IDLE_SECONDS / 3 - 1
+                    self.client.opener = send
+                    self.interrupt_once(self.client, "PUT", "tracks/1", "0", fault)
+                    with self.assertRaises(cli.ClientError):
+                        self.put(self.client, batch, 1, 0, TWO, len(TWO))
+                    self.http.scratch.expire()
+                    self.assertEqual(self.staged(), ONE)
+                self.elapsed += 3
+                if retry_after_expiry:
+                    with self.assertRaises(cli.ClientError) as raised:
+                        self.put(self.client, batch, 1, 0, TWO, len(TWO))
+                    self.assertEqual(raised.exception.result["code"], "batch_expired")
+                else:
+                    self.http.scratch.expire()
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_chunk_that_times_out_after_the_idle_window_ends_the_batch(self):
+        sent = self.interrupt_once(self.client, "PUT", "tracks/1", "0", "timed out")
+        result = cli.upload_album(self.client, self.album, None)
+        self.assertEqual(result["code"], "upload_timeout")
+        self.assertEqual(
+            sent[-2:], [("PUT", "tracks/1", "0"), ("DELETE", sent[-1][1], None)]
+        )
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(self.prepared(), [])
+
     def test_interrupted_batch_still_ends_on_every_terminal_path(self):
         def cancel(batch):
             self.client.request("DELETE", f"/api/batches/{batch}")
 
         def expire(_batch):
-            with self.http.scratch.lock:
-                self.http.scratch.batch.deadline = 0
+            self.elapsed += server.IDLE_SECONDS
             self.http.scratch.expire()
 
-        def restart(_batch):
-            self.stop(self.http)
-            self.start()
-
         def wrong_digest(batch):
-            headers = {"X-Chunk-Offset": "0", "X-Track-Size": "3"}
+            headers = {"X-Chunk-Offset": "0", "X-Track-Size": str(len(TWO))}
             headers["X-Chunk-SHA256"] = "0" * 64
             path = f"/api/batches/{batch}/tracks/1"
-            self.client.request("PUT", path, b"two", headers)
+            self.client.request("PUT", path, TWO, headers)
 
         for end, code in (
             (cancel, None),
             (expire, None),
-            (restart, None),
+            (lambda _batch: self.restart(), None),
             (wrong_digest, "checksum_mismatch"),
             (
-                lambda batch: self.put(self.client, batch, 0, 0, b"new", 3),
+                lambda batch: self.put(self.client, batch, 0, 0, TWO, len(ONE)),
                 "chunk_conflict",
             ),
             (
-                lambda batch: self.put(self.client, batch, 1, 0, b"two!", 4),
+                lambda batch: self.put(self.client, batch, 1, 0, b"two", 3),
                 "chunk_conflict",
             ),
             (
-                lambda batch: self.put(self.client, batch, 2, 0, b"six", 3),
+                lambda batch: self.put(self.client, batch, 2, 0, TWO, len(TWO)),
                 "upload_order",
             ),
             *(
@@ -488,17 +554,17 @@ class InterruptionTests(unittest.TestCase):
             ),
         ):
             with self.subTest(code=code or end.__name__):
-                self.client = self.connect("operator")
+                self.restart()
                 batch = cli.uuid4()
-                self.put(self.client, batch, 0, 0, b"one", 3)
+                self.put(self.client, batch, 0, 0, ONE, len(ONE))
                 sent = self.interrupt_once(
                     self.client, "PUT", "tracks/1", "0", "closed"
                 )
                 self.client.retries = 0
                 with self.assertRaises(cli.ClientError):
-                    self.put(self.client, batch, 1, 0, b"two", 3)
+                    self.put(self.client, batch, 1, 0, TWO, len(TWO))
                 self.assertEqual(len(sent), 1)
-                self.assertNotEqual(list(self.scratch.iterdir()), [])
+                self.assertEqual(self.staged(), ONE)
                 if code:
                     with self.assertRaises(cli.ClientError) as raised:
                         end(batch)
@@ -507,7 +573,7 @@ class InterruptionTests(unittest.TestCase):
                     end(batch)
                 self.assertEqual(list(self.scratch.iterdir()), [])
                 with self.assertRaises(cli.ClientError) as raised:
-                    self.put(self.client, batch, 1, 0, b"two", 3)
+                    self.put(self.client, batch, 1, 0, TWO, len(TWO))
                 self.assertEqual(raised.exception.result["code"], "batch_expired")
                 self.assertEqual(self.prepared(), [])
 
@@ -515,7 +581,7 @@ class InterruptionTests(unittest.TestCase):
         self.interrupt_once(self.client, "PUT", "tracks/0", "0", "closed")
         self.client.retries = 0
         with self.assertRaises(cli.ClientError):
-            self.put(self.client, cli.uuid4(), 0, 0, b"one", 3)
+            self.put(self.client, cli.uuid4(), 0, 0, ONE, len(ONE))
         self.assertEqual(list(self.scratch.iterdir()), [])
         other = self.connect("colleague")
         self.assertEqual(self.put(other, cli.uuid4(), 0, 0, b"one", 3), {"received": 3})
