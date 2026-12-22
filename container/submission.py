@@ -3,9 +3,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pipeline
 from pipeline import BadAlbum
@@ -14,6 +14,19 @@ from validate_flac import (
     build_manifest,
     compute_sha256_and_size,
     validate_album_directory,
+)
+
+HASH = "[0-9a-f]{64}"
+# Source digest, metadata digest (older checkpoints have none), digest of the file itself.
+CHECKPOINT = re.compile(
+    rf"(?P<key>(?P<source>{HASH})(?:\.{HASH})?)\.(?P<prepared>{HASH})\.flac"
+)
+PINNED = re.compile(rf'\["{HASH}"(?:, "{HASH}")*\]'.encode())
+# Includes the temporary files of libFLAC and SQLite, and the backups that beets makes.
+WORKING = re.compile(
+    r"[0-9]{3}\.(?:part|flac(?:\.metadata_edit)?)"
+    r"|beets\.db(?:-before-\w+-\w+\.bak)?(?:-journal)?"
+    r"|(?:sources|nntune-manifest)\.json"
 )
 
 
@@ -77,18 +90,13 @@ def resume_track(item, picture, pending, inputs):
     partial = path.with_suffix(".part")
     cached = list(pending.glob(f"{digest}.*.flac"))
     if cached:
-        if len(cached) != 1 or cached[0].is_symlink():
-            raise BadAlbum("Invalid preparation checkpoint.")
-        saved_key, _, prepared = cached[0].stem.rpartition(".")
-        # Older checkpoints have only the source and prepared digests.
-        if saved_key != digest and not re.fullmatch(
-            r"[0-9a-f]{64}", saved_key.removeprefix(f"{digest}.")
-        ):
+        named = CHECKPOINT.fullmatch(cached[0].name)
+        if len(cached) != 1 or cached[0].is_symlink() or not named:
             raise BadAlbum("Invalid preparation checkpoint.")
         shutil.copyfile(cached[0], partial)
-        if compute_sha256_and_size(partial)[0] != prepared:
+        if compute_sha256_and_size(partial)[0] != named["prepared"]:
             raise BadAlbum("Damaged preparation checkpoint.")
-        if saved_key == key:
+        if named["key"] == key:
             partial.replace(path)
             return
         cached[0].unlink()
@@ -96,6 +104,61 @@ def resume_track(item, picture, pending, inputs):
     prepared = compute_sha256_and_size(path)[0]
     shutil.copyfile(path, partial)
     partial.rename(pending / f"{key}.{prepared}.flac")
+
+
+def is_regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def pinned_sources(path):
+    """Return the digests from a sources.json that submit_local wrote, else None."""
+    data = path.read_bytes() if is_regular(path) else b""
+    return json.loads(data) if PINNED.fullmatch(data) else None
+
+
+def work_name(release, token):
+    """The checksum tells a directory made here from one with a similar name."""
+    return f"{token}.{hashlib.sha256(f'{release}.{token}'.encode()).hexdigest()}.work"
+
+
+def remove_if_empty(folder):
+    if not any(folder.iterdir()):
+        folder.rmdir()
+
+
+def clear_work(pending, release):
+    """Delete the working files of this run and of interrupted runs. Keep any other file."""
+    for work in pending.glob("*.work"):
+        if work.name != work_name(release, work.name.partition(".")[0]):
+            continue
+        for folder in (work / "album", work):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if WORKING.fullmatch(path.name) and is_regular(path):
+                    path.unlink()
+            remove_if_empty(folder)
+
+
+def clear_pending(pending, release, inputs):
+    """Delete what is left of a delivered album. Keep any file not proven to be its copy."""
+    if not pending.is_dir():
+        return
+    clear_work(pending, release)
+    for path in pending.glob("*.flac"):
+        named = CHECKPOINT.fullmatch(path.name)
+        if (
+            named
+            and named["source"] in inputs
+            and is_regular(path)
+            and compute_sha256_and_size(path)[0] == named["prepared"]
+        ):
+            path.unlink()
+    # Last, because it ties any remaining checkpoint to its sources.
+    pinned = pending / "sources.json"
+    if pinned_sources(pinned) == inputs:
+        pinned.unlink()
+    remove_if_empty(pending)
 
 
 def submit_local(source, reference, outbox):
@@ -118,22 +181,27 @@ def submit_local(source, reference, outbox):
             if check_output(source, reference, target) != saved:
                 raise BadAlbum("The submitted album has changed.")
             # An interruption after delivery can leave the prepared copies behind.
-            if pending.exists():
-                shutil.rmtree(pending)
+            clear_pending(pending, release, inputs)
             return False
 
         pinned = pending / "sources.json"
-        if not any(pending.glob("*.flac")):
-            # Nothing is prepared yet, so a corrected album can start again.
-            if pending.exists():
-                shutil.rmtree(pending)
-            pending.mkdir(mode=0o700)
-            pinned.write_text(json.dumps(inputs))
-        elif not pinned.is_file() or json.loads(pinned.read_text()) != inputs:
+        saved = pinned_sources(pinned)
+        # Until a track is prepared, a corrected album can replace the saved digests.
+        if saved != inputs and (
+            pending.is_file()
+            or any(CHECKPOINT.fullmatch(path.name) for path in pending.glob("*.flac"))
+            or (saved is None and os.path.lexists(pinned))
+        ):
             raise BadAlbum("Pending source digests do not match this album.")
 
-        with TemporaryDirectory(dir=pending) as tmp:
-            work = Path(tmp)
+        pending.mkdir(mode=0o700, exist_ok=True)
+        work = pending / work_name(release, secrets.token_hex(8))
+        work.mkdir(mode=0o700)
+        try:
+            if saved != inputs:
+                staged = work / "sources.json"
+                staged.write_text(json.dumps(inputs))
+                staged.replace(pinned)
             for index, row in enumerate(reference["tracks"]):
                 copy = work / f"{index:03}.flac"
                 shutil.copyfile(source / row["filename"], copy)
@@ -157,5 +225,7 @@ def submit_local(source, reference, outbox):
                 json.dumps(output, indent=2) + "\n"
             )
             album.rename(target)
-        shutil.rmtree(pending)
+        finally:
+            clear_work(pending, release)
+        clear_pending(pending, release, inputs)
         return True
