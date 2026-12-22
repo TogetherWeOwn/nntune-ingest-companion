@@ -29,6 +29,7 @@ REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
+ORIGINALS = ".nntune-originals"
 FIELDS = {
     MOVE: {"folder", "away", "name", "source", "reason"},
     IMPORT: {"folder", "away", "name"},
@@ -41,6 +42,7 @@ SKIPPED = (
     "beets skipped auto-tagging (ambiguous match or missing AcoustID key/match). "
     "Tag manually with MusicBrainz Picard or `beet import` interactively."
 )
+CHANGED = "These tracks changed during the import."
 
 spec = importlib.util.spec_from_file_location("nntune_validate_flac", DEFAULT_VALIDATOR)
 validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
@@ -131,7 +133,7 @@ def wait_for_lock(file: IO[str]) -> None:
 def end_work(work: Work) -> None:
     names = ("copy", "reason", "move.json", "library.json", "library.db", "files.json")
     for name in names:
-        delete(entries(work.folder / name))
+        delete_copy(work.folder / name)
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
     (work.folder / RECORD).unlink()
@@ -171,42 +173,67 @@ def entries(root: Path) -> List[Path]:
     return [*sorted(inside, reverse=True), root]
 
 
-def in_copy(root: Path, copy: Path) -> List[Path]:
-    return [p for p in entries(root) if same_entry(p, copy / p.relative_to(root))]
+def make_writable(copy: Path) -> None:
+    """Allow work on a copy, also when the original is a read-only archive."""
+    for path in entries(copy):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | (0o700 if path.is_dir() else 0o600))
 
 
-def delete(listed: List[Path]) -> None:
-    for entry in listed:
+def delete_copy(copy: Path) -> None:
+    """Delete what the watcher made itself. What someone dropped is never deleted."""
+    make_writable(copy)
+    for entry in entries(copy):
         if entry.is_dir() and not entry.is_symlink():
-            with contextlib.suppress(OSError):  # Something new arrived in the folder.
-                entry.rmdir()
+            entry.rmdir()
         else:
             entry.unlink()
+
+
+def set_aside(album: Path, parent: Path, name: str) -> None:
+    """Keep what someone dropped, once the watcher has its own copy.
+
+    A program can have a file open and write to it at any time. No check and no pause can
+    rule that out. After a rename such a write is still kept, but not after a deletion.
+    """
+
+    def used(path: Path) -> bool:  # Someone else can have a file or link there.
+        return os.path.lexists(path) and (path.is_symlink() or not path.is_dir())
+
+    originals = free_path(parent / ORIGINALS, used)
+    originals.mkdir(exist_ok=True)
+    album.rename(free_path(originals / name))
+
+
+def copy_album(source: Path, copy: Path) -> bool:
+    """Copy an album. Return whether the copy is complete and nothing changed meanwhile."""
+    delete_copy(copy)
+    if not source.is_dir():
+        return False
+    shutil.copytree(source, copy, symlinks=True)
+    make_writable(copy)
+    listed = entries(source)
+    return all(same_entry(path, copy / path.relative_to(source)) for path in listed)
 
 
 def finish_move(work: Work) -> bool:
     """Carry on from any step. The folder has the album once it has all of it."""
     source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
     taken, album = work.away / "album", work.folder / "album"
-    copied = None
     if os.path.lexists(taken) and not os.path.lexists(album):
-        try:
-            taken.rename(album)
-        except OSError as error:
-            if error.errno != errno.EXDEV:
-                raise
-            # Docker mounts each folder separately, so the album has to be copied.
-            copy = work.folder / "copy"
-            delete(entries(copy))
-            if taken.is_symlink():
-                copy.symlink_to(os.readlink(taken))
-            else:
-                shutil.copytree(taken, copy, symlinks=True)
-            copied = in_copy(taken, copy)
-            if len(copied) == len(entries(taken)):
-                copy.rename(album)
-    if os.path.lexists(album):
-        delete(in_copy(taken, album) if copied is None else copied)
+        original, copy = taken, work.folder / "copy"
+        if taken.is_symlink():  # Work on the album must not change what it leads to.
+            original = (source.parent / os.readlink(taken)).resolve()
+        else:
+            try:
+                taken.rename(album)
+            except OSError as error:  # Docker mounts each folder separately.
+                if error.errno != errno.EXDEV:
+                    raise
+        if os.path.lexists(taken) and copy_album(original, copy):
+            copy.rename(album)
+    if os.path.lexists(album) and os.path.lexists(taken):
+        set_aside(taken, work.away.parent, work.record["name"])
     if os.path.lexists(taken):  # Someone was still writing in it.
         taken.rename(free_path(source))
     if not os.path.lexists(album):
@@ -254,7 +281,12 @@ def find_tracks(root: Path) -> List[Path]:
 
 
 def unpublished(ready_dir: Path) -> List[Path]:
-    return [p for p in find_tracks(ready_dir) if not (p.parent / MANIFEST).exists()]
+    return [
+        track
+        for track in find_tracks(ready_dir)
+        if not (track.parent / MANIFEST).exists()
+        and ORIGINALS not in str(track.relative_to(ready_dir))
+    ]
 
 
 def taken_album(work: Work) -> Path:
@@ -503,6 +535,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
 
     try:
         shutil.copytree(taken_album(work), source, ignore=broken_links)
+        make_writable(source)
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
         (work.folder / "files.json").write_text(json.dumps(files))
@@ -531,33 +564,37 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     return ""
 
 
-def delete_imported(work: Work) -> None:
-    """Delete the files that beets moved out of the copy, unless they changed since then."""
-    taken, source = taken_album(work), copied_album(work)
-    for name, digest in json.loads((work.folder / "files.json").read_text()).items():
-        file = taken / name
-        if (
-            file.is_file()
-            and not (source / name).exists()
-            and digest_of(file) == digest
-        ):
-            file.unlink()
-    folders = [path for path in entries(taken) if path.is_dir()]
-    delete([p for p in folders if not (source / p.relative_to(taken)).exists()])
+def changed_tracks(work: Work, root: Path) -> List[Path]:
+    """List the tracks under root that are not what the watcher copied for beets."""
+    digests = json.loads((work.folder / "files.json").read_text())
+    tracks = find_tracks(root)
+    return [t for t in tracks if digest_of(t) != digests.get(str(t.relative_to(root)))]
+
+
+def keep_original(work: Work) -> None:
+    """Set the album aside. First add the tracks that changed to what beets left."""
+    taken, left = taken_album(work), copied_album(work)
+    for track in changed_tracks(work, taken):
+        target = left / track.relative_to(taken)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(track, target)
+    set_aside(taken, work.folder.parent, work.record["name"])
 
 
 def finish_import(
     work: Work, needs_review_dir: Path, validator_path: Path, error: str = ""
 ) -> int:
-    """Publish what beets imported. Then give back the files that it did not import.
+    """Publish what beets imported, and set the original aside. The rest goes to review.
 
     Return how many albums failed validation.
     """
     taken, imported = taken_album(work), work.away / "imported"
     name, ready_dir, failures = work.record["name"], work.away.parent, 0
+    rest, old = taken, work.folder.parent / name
     if is_imported(work):
         update_library(work, ready_dir)
-        for folder in album_folders(added_tracks(work)):
+        added = added_tracks(work)
+        for folder in album_folders(added):
             album = imported / folder
             if not album.is_dir():
                 continue
@@ -569,22 +606,25 @@ def finish_import(
                 )
             else:
                 publish(work, folder, ready_dir)
-        delete_imported(work)
-        if find_tracks(taken):
-            skipped = find_tracks(copied_album(work))
-            error = SKIPPED if skipped else "These tracks changed during the import."
-    if all(p.is_dir() and not p.is_symlink() for p in taken.rglob("*")):
-        delete(entries(taken))
-    if os.path.lexists(taken):
-        old = work.folder.parent / name
-        if error:
-            move_to_needs_review(taken, needs_review_dir, error, name, old)
-        else:
-            taken.rename(free_path(old))
+        if added:
+            if os.path.lexists(taken):
+                keep_original(work)
+            rest = old = copied_album(work)
+        tracks = find_tracks(rest)
+        if tracks:
+            changed = added and changed_tracks(work, rest) == tracks
+            error = CHANGED if changed else SKIPPED
+    if error:
+        move_to_needs_review(rest, needs_review_dir, error, name, old)
+    elif os.path.lexists(taken):
+        taken.rename(free_path(old))
     # The rest is only copies.
-    delete([path for path in entries(imported) if path.is_dir()])
-    delete(entries(work.away / "importing"))
-    delete(entries(work.away / "source"))
+    for copy in (*work.away.rglob(ORIGINALS), work.away / "importing"):
+        delete_copy(copy)
+    delete_copy(work.away / "source")
+    for folder in entries(imported):
+        with contextlib.suppress(OSError):  # It is not empty.
+            folder.rmdir()
     end_work(work)
     return failures
 
@@ -606,8 +646,8 @@ def import_album(
         if not folder_is_settled(taken_album(work), settle_seconds):
             return 0  # Someone is still writing it. The next pass looks again.
         print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
-        delete(entries(work.away / "source"))
-        delete(entries(work.away / "importing"))
+        delete_copy(work.away / "source")
+        delete_copy(work.away / "importing")
         with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
             library = Path(temp) / "library.db"
             error = copy_library(beets_config, work.folder, library)

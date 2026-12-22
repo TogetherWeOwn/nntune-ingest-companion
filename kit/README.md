@@ -45,7 +45,15 @@ Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
 
-During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that is left of the album goes to `music/needs-review/`. If only other files are left, such as a log or scans, they go back to `music/inbox/`.
+During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
+
+The watcher never changes or deletes what you drop in `music/inbox/`. When it is done with an album, it sets the original aside in `music/inbox/.nntune-originals/`, with its logs and scans. If a program was still writing to a file, the original has all of it. If you drop a link to a folder, only the link moves there, and the files that it leads to stay as they are.
+
+The originals need as much space as the albums themselves, and the watcher never removes them. Delete them when you have checked the result:
+```bash
+docker compose exec nntune-ingest-companion rm -r /data/inbox/.nntune-originals
+```
+With Docker, an album that you put straight into `music/ready/` and that fails validation is set aside in the same way, in a `.nntune-originals/` folder beside it. Without Docker, an album that goes to `music/needs-review/` as a whole is the original itself.
 
 If the watcher stops, the next start finishes the import or the move. Anything that you drop in the meantime is a separate album, also when it has the same name. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
 
