@@ -9,6 +9,7 @@ import re
 import resource
 import shutil
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -168,7 +169,7 @@ class DropboxProtocolTests(unittest.TestCase):
 
 
 class WatcherTests(unittest.TestCase):
-    """Runs the drop-folder pass with a beets stand-in that never finds a match."""
+    """Runs the drop-folder pass with a stand-in for beets that never finds a match."""
 
     # Names that the watcher uses or used for its own work. A person can use them too.
     names = (".copied", ".to-review", ".partial", ".nntune-move-abcd1234")
@@ -178,13 +179,19 @@ class WatcherTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
-        self.beet = root / "bin" / "beet"
-        self.beet.parent.mkdir()
-        self.beet.write_text("#!/bin/sh\n")
-        self.beet.chmod(0o755)
-        path = f"{self.beet.parent}{os.pathsep}{os.environ['PATH']}"
-        self.enterContext(mock.patch.dict(os.environ, PATH=path))
+        beet = root / "bin" / "beet"
+        beet.parent.mkdir()
+        fake = Path(__file__).with_name("fake_beets.py").read_text()
+        beet.write_text(f"#!{sys.executable}\n{fake}")
+        beet.chmod(0o755)
         self.data = root / "data"
+        self.library = self.data / "beets-library.db"
+        settings = {
+            "PATH": f"{beet.parent}{os.pathsep}{os.environ['PATH']}",
+            "LIBRARY": str(self.library),
+            "MUSIC": str(self.data / "ready"),
+        }
+        self.enterContext(mock.patch.dict(os.environ, settings))
         self.inbox, self.ready, self.review = (
             self.data / name for name in ("inbox", "ready", "needs-review")
         )
@@ -228,6 +235,7 @@ class WatcherTests(unittest.TestCase):
     def killed_before_change(self, step):
         """Run one pass in a child process that is killed before its nth filesystem change."""
         changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
+        changes.add("sqlite3.connect")
         seen = 0
 
         def kill(event, args):
@@ -406,7 +414,7 @@ class WatcherTests(unittest.TestCase):
             self.empty()
             shutil.copytree(source, self.inbox / "Album")
             with self.subTest(after=after):
-                self.pass_that_stops(after, stop="echo no space left; exit 1")
+                self.pass_that_stops(after, stop="fail")
                 (album,) = self.review.iterdir()
                 self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
                 reason = (album / ".nntune-reason.txt").read_text()
@@ -435,7 +443,7 @@ class WatcherTests(unittest.TestCase):
             self.empty()
             shutil.copytree(source, self.inbox / "Album")
             with self.subTest(after=after):
-                self.pass_that_stops(after, stop="kill -9 $PPID; sleep 0.3")
+                self.pass_that_stops(after, stop="outlive")
                 self.run_pass(settle_seconds=0)
                 self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
                 self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
@@ -540,31 +548,29 @@ class WatcherTests(unittest.TestCase):
         )
         os.utime(path, (1, 1))
 
-    def beet_that_stops_after(self):
-        """Move and tag tracks one at a time, like beets, and stop the watcher partway."""
-        self.beet.write_text(
-            "#!/bin/sh\n"
-            f'ready="{self.ready}"; [ "$3" = -d ] && ready=$4\n'
-            "for drop; do :; done\n"
-            'album="$ready/Alice/$(basename "$drop")"; moved=0\n'
-            'for track in "$drop"/*.flac; do\n'
-            '  [ "$moved" = "$STOP_AFTER" ] && eval "${STOP:-kill -9 $PPID; exit}"\n'
-            '  mkdir -p "$album"; name=$(basename "$track")\n'
-            '  cp -p "$track" "$album/.$name.x.beets"\n'
-            '  [ "$moved.5" = "$STOP_AFTER" ] && eval "${STOP:-kill -9 $PPID; exit}"\n'
-            '  mv "$album/.$name.x.beets" "$album/$name"; rm "$track"\n'
-            '  metaflac --set-tag=COMMENT=tagged "$album/$name"; moved=$((moved+1))\n'
-            "done\n"
-            '[ "$moved" != "$STOP_AFTER" ] || kill -9 $PPID\n'
-        )
-
-    def two_tracks(self):
-        source = self.data.parent / "source"
+    def two_tracks(self, title="Echo", sample=0):
+        os.environ["MATCH"] = "1"
+        source = self.data.parent / title
         for number in (1, 2):
-            path = source / f"{number}.flac"
-            self.flac(path, number, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
-        self.beet_that_stops_after()
+            tags = (f"TRACKNUMBER={number}", f"TITLE={title} {number}")
+            self.flac(source / f"{number}.flac", sample + number, *tags)
         return source
+
+    def entries(self):
+        """The title of each library entry, and of the file that it leads to."""
+        with contextlib.closing(sqlite3.connect(self.library)) as library:
+            rows = library.execute("SELECT title, path FROM items").fetchall()
+            query = "SELECT value FROM item_attributes WHERE key = 'artpath'"
+            covers = [cover for (cover,) in library.execute(query)]
+            self.assertNotIn("nntune", "".join(library.iterdump()))
+        self.assertEqual([cover for cover in covers if b".nntune-" in cover], [])
+        titles = {}
+        for title, path in rows:
+            path = self.ready / os.fsdecode(path)
+            show = ["metaflac", "--show-tag=TITLE", path]
+            found = path.is_file() and subprocess.check_output(show, text=True)
+            titles.setdefault(title, []).append(found and found.strip()[6:])
+        return titles
 
     def published(self):
         """The titles that each manifest in ready/ lists."""
@@ -588,7 +594,7 @@ class WatcherTests(unittest.TestCase):
         for number, sample in ((1, 1), (2, 2), (3, 1)):
             path = source / f"{number}.flac"
             self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
-        self.beet_that_stops_after()
+        os.environ["MATCH"] = "1"
 
         def stop_import(after):
             self.empty()
@@ -596,6 +602,7 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.pass_that_stops(after), signal.SIGKILL)
 
         want = ["Echo 1", "Echo 2", "Echo 3"]
+        entries = {title: [title] for title in want}
         for after in ("0", "0.5", "1", "1.5", "2", "2.5", "3"):
             step, killed = 1, True
             while killed:
@@ -603,8 +610,10 @@ class WatcherTests(unittest.TestCase):
                 killed = self.killed_before_change(step)
                 with self.subTest(after=after, step=step):
                     self.assertIn(self.published(), ([], [want]))
+                    self.assertIn(self.entries(), ({}, entries))
                     self.run_pass(settle_seconds=0)
                     self.assertEqual(self.published(), [want])
+                    self.assertEqual(self.entries(), entries)
                     self.assertEqual(len(list(self.data.rglob("*.flac*"))), 3)
                     self.assertEqual(self.listed(self.inbox), [])
                     self.assertEqual(self.listed(self.review), [])
@@ -619,6 +628,100 @@ class WatcherTests(unittest.TestCase):
         (album,) = self.review.iterdir()
         self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
         self.assertIn("3.flac", (album / ".nntune-reason.txt").read_text())
+
+    def test_each_library_entry_leads_to_its_own_recording(self):
+        new, other = self.two_tracks(), self.two_tracks("Other", sample=4)
+        own = {title: [title] for title in ("Echo 1", "Echo 2")}
+        album = self.ready / "Alice" / "Album"
+        for there, whole in (
+            ("nothing", ""),
+            ("cover", ""),
+            ("a file with the artist's name", ""),
+            ("files", ""),
+            ("entries", ""),
+            ("files and entries", ""),
+            ("files and entries", "1"),
+        ):
+            for after in ("never", "0", "1", "2"):
+                self.empty()
+                os.environ["WHOLE_PATHS"] = whole
+                want = dict(own)
+                if there == "cover":
+                    self.put({album / "cover.jpg": b"mine"})
+                elif there.startswith("a file"):
+                    self.put({self.ready / "Alice": b"mine"})
+                elif there != "nothing":  # The same file names, with other audio.
+                    shutil.copytree(other, self.inbox / "Album")
+                    self.run_pass(settle_seconds=0)
+                    want |= {"Other 1": ["Other 1"], "Other 2": ["Other 2"]}
+                if there == "files":
+                    self.library.unlink()
+                    want = own
+                elif there == "entries":
+                    shutil.rmtree(self.ready / "Alice")
+                    want |= {"Other 1": [False], "Other 2": [False]}
+                kept = {p: p.read_bytes() for p in self.ready.rglob("*") if p.is_file()}
+                shutil.copytree(new, self.inbox / "Album")
+                with self.subTest(there=there, whole_paths=bool(whole), after=after):
+                    self.pass_that_stops(after)
+                    self.assertLessEqual(self.entries().items(), want.items())
+                    for _ in range(2):
+                        self.run_pass(settle_seconds=0)
+                        self.assertEqual(self.entries(), want)
+                        self.assertIn(["Echo 1", "Echo 2"], self.published())
+                    self.assertEqual({p: p.read_bytes() for p in kept}, kept)
+                    for path in self.ready.rglob("nntune-manifest.json"):
+                        manifest = json.loads(path.read_text())
+                        self.assertEqual(manifest["album_dir"], str(path.parent))
+
+    def test_an_album_that_fails_validation_never_reaches_ready_or_the_library(self):
+        os.environ["MATCH"] = "1"
+        self.flac(self.inbox / "Album" / "1.flac", 1, "TITLE=No track number")
+        self.run_pass(settle_seconds=0)
+        (album,) = self.review.iterdir()
+        self.assertEqual(set(self.files(album)), {"1.flac"})
+        reason = (album / ".nntune-reason.txt").read_text()
+        self.assertIn("NNTune validation failed", reason)
+        self.assertEqual((self.files(self.ready), self.entries()), ({}, {}))
+
+    def test_entries_that_a_stop_left_for_files_in_the_inbox_are_replaced(self):
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        stopped = {**os.environ, "STOP_AFTER": "0", "STOP": "fail"}
+        subprocess.run(
+            ["beet", "import", self.inbox / "Album"], env=stopped, capture_output=True
+        )
+        self.assertEqual(len(self.entries()), 2)
+        self.run_pass(settle_seconds=0)
+        self.assertEqual(self.entries(), {"Echo 1": ["Echo 1"], "Echo 2": ["Echo 2"]})
+
+    def test_a_library_that_cannot_be_kept_right_stops_the_import_first(self):
+        source = self.two_tracks()
+        whole = {path.name: path.read_bytes() for path in source.iterdir()}
+        for settings, table, reason in (
+            ("import:\n    duplicate_action: remove", "", "duplicate_action: remove"),
+            ("", "CREATE TABLE genres (id)", "this version of beets"),
+            ("", "not a library", "did not open its library"),
+            ("", "read-only", "readonly database"),
+        ):
+            if table == "read-only" and not os.getuid():
+                continue  # root can write to it.
+            self.empty()
+            os.environ["SETTINGS"] = settings
+            if table.startswith("CREATE"):
+                with contextlib.closing(sqlite3.connect(self.library)) as library:
+                    library.execute(table)
+            elif table == "read-only":
+                subprocess.run(["beet", "config"], capture_output=True, check=True)
+                self.library.chmod(0o444)
+            elif table:
+                self.library.write_text(table * 99)
+            shutil.copytree(source, self.inbox / "Album")
+            with self.subTest(reason=reason):
+                self.run_pass(settle_seconds=0)
+                (album,) = self.review.iterdir()
+                self.assertEqual(self.files(album), whole)
+                self.assertIn(reason, (album / ".nntune-reason.txt").read_text())
+                self.assertEqual(self.listed(self.ready), [])
 
     def test_loose_files_that_share_a_name_are_all_kept(self):
         (self.inbox / "Echo-1").write_text("a file where a folder could go")
