@@ -19,9 +19,10 @@ from validate_flac import (
 )
 
 HASH = "[0-9a-f]{64}"
-# Source digest, metadata digest (older checkpoints have none), digest of the file itself.
+MARK = "[0-9a-f]{32}"
+# Earlier versions wrote names without a mark, and the first ones also without metadata.
 CHECKPOINT = re.compile(
-    rf"(?P<key>(?P<source>{HASH})(?:\.{HASH})?)\.(?P<prepared>{HASH})\.flac"
+    rf"(?P<source>{HASH})\.(?:(?P<metadata>{MARK}){MARK}\.)?(?P<prepared>{HASH})\.flac"
 )
 MANIFEST = "nntune-manifest.json"
 
@@ -93,67 +94,103 @@ def save(source, path):
 
 
 def is_copy(path, digest):
-    return (
-        path.is_file()
-        and not path.is_symlink()
-        and compute_sha256_and_size(path)[0] == digest
-    )
-
-
-def is_prepared(path, digest, original):
-    """Check that a file has this digest and holds the audio of the original."""
     try:
-        return is_copy(path, digest) and audio_sha256(path) == audio_sha256(original)
-    except (OSError, ValueError):  # Unreadable or not a FLAC file.
+        return (
+            path.is_file()
+            and not path.is_symlink()
+            and compute_sha256_and_size(path)[0] == digest
+        )
+    except OSError:
         return False
 
 
-def is_checkpoint(path, original):
-    named = CHECKPOINT.fullmatch(path.name)
-    return named is not None and is_prepared(path, named["prepared"], original)
+def sign(*parts):
+    """Hash each part on its own first, so that bytes cannot move from one part to the next."""
+    digests = b"".join(hashlib.sha256(os.fsencode(part)).digest() for part in parts)
+    return hashlib.sha256(digests).hexdigest()
+
+
+def outbox_id(lock):
+    """Identify this outbox by a random number and an inode. A copy has another inode."""
+    lock.seek(0)
+    if not re.search(HASH, lock.read()):
+        lock.write(secrets.token_hex(32))
+    lock.seek(0)
+    number = re.search(HASH, lock.read())[0]
+    return f"{number} {os.fstat(lock.fileno()).st_ino}"
 
 
 def source_list(reference):
-    """Return the content of sources.json, which ties the checkpoints to one album."""
     return json.dumps([row["content_sha256"] for row in reference["tracks"]]).encode()
 
 
+def signed_source_list(owner, reference):
+    """Sign the list in white space. JSON ignores that, so earlier versions can read the list."""
+    bits = f"{int(owner, 16):0256b}".encode()
+    return source_list(reference) + bits.translate(bytes.maketrans(b"01", b" \t"))
+
+
 def is_pinned(pending, reference):
-    sources = hashlib.sha256(source_list(reference)).hexdigest()
-    return is_copy(pending / "sources.json", sources)
+    """Check for a list of exactly these sources, whoever wrote it."""
+    pinned = pending / "sources.json"
+    return (
+        pinned.is_file()
+        and not pinned.is_symlink()
+        and pinned.read_bytes().rstrip() == source_list(reference)
+    )
 
 
-def staged_name(listing, target, reference):
-    """Tie a staged album to its manifest, its exact sources and its place of delivery."""
-    parts = (os.fsencode(target), source_list(reference), listing)
-    digests = b"".join(hashlib.sha256(part).digest() for part in parts)
-    return hashlib.sha256(digests).hexdigest() + ".album"
+def checkpoint_name(owner, source, metadata, prepared):
+    mark = sign(owner, source, metadata, prepared)[:32]
+    return f"{source}.{metadata}{mark}.{prepared}.flac"
 
 
-def resume_track(item, picture, pending, reference):
+def own_checkpoints(pending, owner):
+    """Find the prepared tracks of this submission. Only their names show whose they are."""
+    found = []
+    for path in pending.glob("*.flac"):
+        named = CHECKPOINT.fullmatch(path.name)
+        if (
+            named
+            and named["metadata"]
+            and path.name == checkpoint_name(owner, **named.groupdict())
+        ):
+            found.append((path, named))
+    return found
+
+
+def work_folder(target, place, nonce):
+    mark = sign(place, nonce)[:32]
+    return target.with_name(f".{target.name}.{nonce}.{mark}.work")
+
+
+def staged_name(listing, owner):
+    return sign(owner, listing) + ".album"
+
+
+def resume_track(item, picture, pending, owner, reference):
     path = Path(os.fsdecode(item.path))
-    digest = reference["tracks"][int(path.stem)]["content_sha256"]
+    source = reference["tracks"][int(path.stem)]["content_sha256"]
     # Match the fields beets writes, excluding scratch paths and timestamps.
     tags = {k: v for k, v in dict(item).items() if k in item._media_fields}
     metadata = hashlib.sha256(json.dumps(tags, sort_keys=True).encode())
     if picture:
         metadata.update(picture.write())
-    key = f"{digest}.{metadata.hexdigest()}"
-    cached = list(pending.glob(f"{digest}.*.flac"))
-    if cached:
-        if len(cached) != 1 or not is_checkpoint(cached[0], path):
-            raise BadAlbum("Invalid or damaged preparation checkpoint.")
-        if CHECKPOINT.fullmatch(cached[0].name)["key"] == key:
-            shutil.copyfile(cached[0], path)
+    metadata = metadata.hexdigest()[:32]
+    for saved, named in own_checkpoints(pending, owner):
+        if (named["source"], named["metadata"]) == (source, metadata):
+            if not is_copy(saved, named["prepared"]):
+                raise BadAlbum("Damaged preparation checkpoint.")
+            shutil.copyfile(saved, path)
             return
-        cached[0].unlink()
     pipeline.write_flac(item, picture)
     pending.mkdir(mode=0o700, exist_ok=True)
     if not is_pinned(pending, reference):
-        save(BytesIO(source_list(reference)), pending / "sources.json")
+        listing = signed_source_list(owner, reference)
+        save(BytesIO(listing), pending / "sources.json")
     prepared = compute_sha256_and_size(path)[0]
     with path.open("rb") as file:
-        save(file, pending / f"{key}.{prepared}.flac")
+        save(file, pending / checkpoint_name(owner, source, metadata, prepared))
 
 
 def listed_tracks(album):
@@ -176,24 +213,25 @@ def remove_if_empty(folder):
         folder.rmdir()
 
 
-def is_staged(album, target, reference):
+def is_staged(album, owner):
     listing = album / MANIFEST
     return (
         listing.is_file()
         and not listing.is_symlink()
-        and album.name == staged_name(listing.read_bytes(), target, reference)
+        and album.name == staged_name(listing.read_bytes(), owner)
     )
 
 
-def clear_work(target, source, reference):
-    """Delete what runs of this submission left in their working folders."""
-    for work in own_folders(target.parent, rf"\.{target.name}\.[0-9a-f]{{16}}\.work"):
+def clear_work(target, place, owner):
+    """Delete staged albums of this submission and dead links of any run for this release."""
+    name = rf"\.{target.name}\.([0-9a-f]{{16}})\.{MARK}\.work"
+    for work in own_folders(target.parent, name):
+        if work != work_folder(target, place, re.fullmatch(name, work.name)[1]):
+            continue
         for album in own_folders(work, rf"{HASH}\.album"):
-            if is_staged(album, target, reference):
-                for original, (path, digest) in zip(
-                    reference["tracks"], listed_tracks(album), strict=True
-                ):
-                    if is_prepared(path, digest, source / original["filename"]):
+            if is_staged(album, owner):
+                for path, digest in listed_tracks(album):
+                    if is_copy(path, digest):
                         path.unlink()
                 (album / MANIFEST).unlink()
             remove_if_empty(album)
@@ -204,21 +242,20 @@ def clear_work(target, source, reference):
         remove_if_empty(work)
 
 
-def clear_pending(pending, source, reference):
-    """Delete the checkpoints of a delivered album, if the content proves they are its copies."""
+def clear_pending(pending, owner, reference):
+    """Delete the prepared tracks and the source list that this submission wrote."""
     if not pending.is_dir():
         return
-    for row in reference["tracks"]:
-        for path in pending.glob(f"{row['content_sha256']}.*.flac"):
-            if is_checkpoint(path, source / row["filename"]):
-                path.unlink()
-    # Last, so that any remaining checkpoint can still be resumed.
-    if is_pinned(pending, reference):
+    for path, named in own_checkpoints(pending, owner):
+        if is_copy(path, named["prepared"]):
+            path.unlink()
+    listing = hashlib.sha256(signed_source_list(owner, reference)).hexdigest()
+    if is_copy(pending / "sources.json", listing):
         (pending / "sources.json").unlink()
     remove_if_empty(pending)
 
 
-def prepare_album(source, reference, work, target, write_track):
+def prepare_album(source, reference, work, target, owner, write_track):
     """Prepare unnamed copies of the source. Return a complete album in the working folder."""
     with ExitStack() as opened:
         copies = {}
@@ -245,7 +282,7 @@ def prepare_album(source, reference, work, target, write_track):
         output = check_output(source, reference, work)
         output["album_dir"] = str(target)
         listing = (json.dumps(output, indent=2) + "\n").encode()
-        album = work / staged_name(listing, target, reference)
+        album = work / staged_name(listing, owner)
         album.mkdir()
         save(BytesIO(listing), album / MANIFEST)
         for path, digest in listed_tracks(album):
@@ -265,8 +302,11 @@ def submit_local(source, reference, outbox):
     target = outbox / release
     pending = outbox / f".{release}.pending"
 
-    with (outbox / ".lock").open("a") as lock:
+    with (outbox / ".lock").open("a+", encoding="latin-1") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # What a file contains cannot show whose it is. Two submissions can share a source.
+        place = sign(outbox_id(lock), target)
+        owner = sign(place, source_list(reference))
         if pending.is_symlink() or target.is_symlink():
             raise BadAlbum("Expected a local album directory.")
         if target.exists():
@@ -274,8 +314,8 @@ def submit_local(source, reference, outbox):
             if check_output(source, reference, target) != saved:
                 raise BadAlbum("The submitted album has changed.")
             # An interruption after delivery can leave the prepared copies behind.
-            clear_work(target, source, reference)
-            clear_pending(pending, source, reference)
+            clear_work(target, place, owner)
+            clear_pending(pending, owner, reference)
             return False
 
         if not is_pinned(pending, reference) and (
@@ -286,14 +326,14 @@ def submit_local(source, reference, outbox):
             raise BadAlbum("Pending source digests do not match this album.")
 
         def write_track(item, picture):
-            resume_track(item, picture, pending, reference)
+            resume_track(item, picture, pending, owner, reference)
 
-        work = outbox / f".{release}.{secrets.token_hex(8)}.work"
+        work = work_folder(target, place, secrets.token_hex(8))
         work.mkdir(mode=0o700)
         try:
-            album = prepare_album(source, reference, work, target, write_track)
+            album = prepare_album(source, reference, work, target, owner, write_track)
             album.rename(target)
         finally:
-            clear_work(target, source, reference)
-        clear_pending(pending, source, reference)
+            clear_work(target, place, owner)
+        clear_pending(pending, owner, reference)
         return True
