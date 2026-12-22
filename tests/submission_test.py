@@ -29,6 +29,14 @@ WORKING_NAMES = (
     "nntune-manifest.json",
     "notes.txt",
 )
+# The first two use the same outbox but other source files. The others have the same source files.
+OTHER_SUBMISSIONS = (
+    "another release",
+    "one other source file",
+    "another outbox",
+    "an earlier outbox at the same path",
+    "a copied outbox at the same path",
+)
 
 
 def content(path):
@@ -164,6 +172,7 @@ class SubmissionTests(unittest.TestCase):
         self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
         tracks = [fixture.FLAC(path) for path in self.target.glob("*.flac")]
         self.assertEqual(len(tracks), len(self.files))
+        self.check_one_complete_submission()
         return tracks
 
     def test_resume_embeds_newly_available_cover_on_every_track(self):
@@ -326,79 +335,179 @@ class SubmissionTests(unittest.TestCase):
         self.assertGreater(step, 20)
         self.assertEqual(reference, submission.manifest(self.source))
 
-    def stage_another_submission(self, kind):
-        """Stop another submission just before delivery. Return its staged album and a link."""
-        source, outbox = self.root / "other source", self.outbox
+    def stop_another_submission(self, kind):
+        """Stop another submission just before delivery. Return a folder with all it left."""
+        source, outbox, title = (
+            self.root / "other source",
+            self.outbox,
+            "Revised Signals",
+        )
         shutil.copytree(self.source, source)
-        release = self.release
+        release = RELEASE
         if kind == "another release":
-            release = {**self.release, "id": fixture.RELEASES[1]}
-        elif kind == "another outbox":
-            outbox = self.root / "other outbox"
-        if kind != "another outbox":
+            release = fixture.RELEASES[1]
             for path in source.iterdir():
                 audio = fixture.FLAC(path)
-                audio["musicbrainz_albumid"] = release["id"]
-                audio["remark"] = kind
+                audio["musicbrainz_albumid"] = release
                 audio.save()
+        elif kind == "one other source file":
+            audio = fixture.FLAC(source / self.files[1].name)
+            audio["remark"] = kind
+            audio.save()
+        elif kind == "another outbox":
+            outbox, title = self.root / "other outbox", self.release["title"]
         with (
             patch.multiple(self, source=source, outbox=outbox),
-            patch.object(fixture, "release", return_value=release),
+            patch.object(
+                fixture,
+                "release",
+                return_value={**self.release, "id": release, "title": title},
+            ),
         ):
-            reference = submission.manifest(source)
-            self.assertIsNone(self.submit_in_child(reference, "os.rename"))
-        (album,) = outbox.glob(f".{release['id']}.*.work/*.album")
-        self.assertEqual(len(list(album.iterdir())), len(self.files) + 1)
-        aside = self.root / "aside"
-        aside.mkdir()
-        link = (album.parent / "000.flac").rename(aside / "002.flac")
-        album = album.rename(aside / album.name)
+            self.assertIsNone(
+                self.submit_in_child(submission.manifest(source), "os.rename")
+            )
         shutil.rmtree(source)
-        shutil.rmtree(outbox)
-        return album, link
+        left = outbox.rename(self.root / "left")
+        (left / f".{release}.pending").rename(left / "pending")
+        self.assertEqual(len(list(left.glob("pending/*.flac"))), len(self.files))
+        self.assertEqual(len(list(left.glob("*.work/*.album/*.flac"))), len(self.files))
+        return left
+
+    def start_outbox(self, kind, left):
+        """Give the outbox the lock file that this kind has."""
+        self.outbox.mkdir()
+        lock = self.outbox / ".lock"
+        if kind == "a copied outbox at the same path":
+            shutil.copy(left / ".lock", lock)
+        elif kind != "another outbox":
+            os.link(left / ".lock", lock)
+        if kind == "an earlier outbox at the same path":
+            # Only the inode is the same. A new file can get that of a deleted one.
+            lock.write_bytes(b"")
+
+    def stop_this_submission(self, reference, stage):
+        """Stop at a stage. Return True if the album was delivered."""
+        if stage == "reset":
+            second = self.files[1].read_bytes()
+            self.files[1].unlink()
+            self.assertIsNone(
+                self.submit_in_child(submission.manifest(self.source), "os.symlink")
+            )
+            self.files[1].write_bytes(second)
+        else:
+            # Before the delivery, or before the first deletion after it.
+            event = "os.remove" if stage == "replay" else "os.rename"
+            self.assertIsNone(self.submit_in_child(reference, event))
+        self.assertEqual(self.target.exists(), stage == "replay")
+        return stage == "replay"
 
     def test_the_staged_album_of_another_submission_is_kept(self):
         reference = self.tag_source()
         # Load beets once for every child.
         submission.submit_local(self.source, reference, self.outbox)
         shutil.rmtree(self.outbox)
-        second = self.files[1].read_bytes()
-        self.files[1].unlink()
-        incomplete = submission.manifest(self.source)
-        self.files[1].write_bytes(second)
-        for kind in ("another release", "another source", "another outbox"):
-            for stage, event in (
-                ("resume", "os.rename"),
-                ("reset", "os.symlink"),
-                ("replay", "os.remove"),
-            ):
+        for kind in OTHER_SUBMISSIONS:
+            for stage in ("resume", "reset", "replay"):
                 with self.subTest(kind=kind, stage=stage):
-                    others = self.stage_another_submission(kind)
-                    if stage == "reset":
-                        self.files[1].unlink()
-                        self.assertIsNone(self.submit_in_child(incomplete, event))
-                    else:
-                        self.assertIsNone(self.submit_in_child(reference, event))
-                    self.assertEqual(self.target.exists(), stage == "replay")
+                    left = self.stop_another_submission(kind)
+                    self.start_outbox(kind, left)
+                    delivered = self.stop_this_submission(reference, stage)
                     (work,) = self.outbox.glob("*.work")
-                    kept = {}
-                    for path in others:
-                        path = path.rename(work / path.name)
-                        files = path.iterdir() if path.is_dir() else [path]
-                        kept.update((file, content(file)) for file in files)
-                    if stage == "reset":
-                        with self.assertRaisesRegex(pipeline.BadAlbum, "missing"):
-                            submission.submit_local(
-                                self.source, incomplete, self.outbox
-                            )
-                        self.files[1].write_bytes(second)
-                    self.assertEqual(self.submit_in_child(reference), stage != "replay")
+                    (theirs,) = left.glob("*.work")
+                    (album,) = theirs.glob("*.album")
+                    album = album.rename(work / album.name)
+                    link = (theirs / "000.flac").rename(work / "002.flac")
+                    theirs = theirs.rename(self.outbox / theirs.name)
+                    paths = [link, *album.iterdir()]
+                    # Dead links from this release and outbox are not worth keeping.
+                    if kind != "one other source file":
+                        paths += theirs.iterdir()
+                    kept = {path: content(path) for path in paths}
+                    self.assertEqual(self.submit_in_child(reference), not delivered)
                     self.assertFalse(self.submit_in_child(reference))
                     self.check_one_complete_submission(kept)
-                shutil.rmtree(self.root / "aside", ignore_errors=True)
+                shutil.rmtree(self.root / "left", ignore_errors=True)
                 shutil.rmtree(self.outbox, ignore_errors=True)
-                self.files[1].write_bytes(second)
         self.assertEqual(reference, submission.manifest(self.source))
+
+    def test_the_pending_files_of_another_submission_are_kept(self):
+        reference = self.tag_source()
+        # Load beets once for every child.
+        submission.submit_local(self.source, reference, self.outbox)
+        shutil.rmtree(self.outbox)
+        pending = self.outbox / f".{RELEASE}.pending"
+        pinned = pending / "sources.json"
+        for kind in OTHER_SUBMISSIONS:
+            left = self.stop_another_submission(kind)
+            theirs = (left / "pending" / "sources.json").read_bytes()
+            same_sources = kind in OTHER_SUBMISSIONS[2:]
+            for stage in ("first run", "resume", "reset", "replay"):
+                for listing in ("ours", "theirs", "changed", "absent"):
+                    if listing == "ours" and stage in ("first run", "reset"):
+                        continue  # It has no list yet.
+                    with self.subTest(kind=kind, stage=stage, listing=listing):
+                        self.start_outbox(kind, left)
+                        delivered = stage != "first run" and self.stop_this_submission(
+                            reference, stage
+                        )
+                        pending.mkdir(parents=True, exist_ok=True)
+                        kept = {}
+                        for path in (left / "pending").glob("*.flac"):
+                            kept[pending / path.name] = path.read_bytes()
+                        if listing != "ours":
+                            pinned.unlink(missing_ok=True)
+                        if listing == "theirs":
+                            kept[pinned] = theirs
+                        elif listing == "changed":
+                            digests = json.loads(theirs)[::-1]
+                            kept[pinned] = json.dumps(digests).encode()
+                        for path, data in kept.items():
+                            path.write_bytes(data)
+                        clear = listing == "ours" or (
+                            listing == "theirs" and same_sources
+                        )
+                        if not delivered and not clear:
+                            before = {p.name: content(p) for p in pending.iterdir()}
+                            with self.assertRaisesRegex(pipeline.BadAlbum, "digests"):
+                                submission.submit_local(
+                                    self.source, reference, self.outbox
+                                )
+                            self.assertFalse(self.target.exists())
+                            aside = pending.rename(self.root / "aside")
+                            self.assertEqual(
+                                {p.name: content(p) for p in aside.iterdir()}, before
+                            )
+                            kept = {}
+                        self.assertEqual(self.submit_in_child(reference), not delivered)
+                        self.assertFalse(self.submit_in_child(reference))
+                        self.check_one_complete_submission(kept)
+                    shutil.rmtree(self.root / "aside", ignore_errors=True)
+                    shutil.rmtree(self.outbox, ignore_errors=True)
+            shutil.rmtree(left)
+        self.assertEqual(reference, submission.manifest(self.source))
+
+    def test_the_pending_files_of_an_earlier_version_are_kept(self):
+        reference = self.tag_source()
+        self.interrupt_after_first_track(reference)
+        pending = self.outbox / f".{RELEASE}.pending"
+        (track,) = pending.glob("*.flac")
+        source, metadata, prepared, _ = track.name.split(".")
+        # An earlier version must be able to read both after a rollback.
+        digests = [row["content_sha256"] for row in reference["tracks"]]
+        self.assertEqual(json.loads((pending / "sources.json").read_text()), digests)
+        self.assertRegex(metadata, "^[0-9a-f]{64}$")
+        self.assertEqual(prepared, hashlib.sha256(track.read_bytes()).hexdigest())
+        kept = {
+            pending / f"{source}.{'0' * 64}.{prepared}.flac": track.read_bytes(),
+            pending / f"{source}.{prepared}.flac": track.read_bytes(),
+            pending / "sources.json": json.dumps(digests).encode(),
+        }
+        for path, data in kept.items():
+            path.write_bytes(data)
+        self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
+        self.assertFalse(submission.submit_local(self.source, reference, self.outbox))
+        self.check_one_complete_submission(kept)
 
     def test_a_refused_album_can_be_submitted_after_its_missing_disc_is_added(self):
         reference = self.tag_source()
@@ -440,25 +549,19 @@ class SubmissionTests(unittest.TestCase):
         pinned.unlink()
         self.interrupt_after_first_track(reference)
         (checkpoint,) = pending.glob("*.flac")
-        checkpoint.unlink()
-        digest = reference["tracks"][0]["content_sha256"]
-        own_digest = hashlib.sha256(b"unrelated").hexdigest()
-        changed = {
-            # The right audio with other tags, then a digest that matches other content.
-            checkpoint: self.files[0].read_bytes(),
-            pending / f"{digest}.{'0' * 64}.{own_digest}.flac": b"unrelated",
-        }
-        for path, data in changed.items():
-            path.write_bytes(data)
-            with self.assertRaises(pipeline.BadAlbum):
-                submission.submit_local(self.source, reference, self.outbox)
-            self.assertFalse(self.target.exists())
-            self.assertEqual(path.read_bytes(), data)
-            path.unlink()
+        prepared = checkpoint.read_bytes()
+        # The right audio with other tags.
+        other_tags = self.files[0].read_bytes()
+        checkpoint.write_bytes(other_tags)
+        with self.assertRaisesRegex(pipeline.BadAlbum, "[Dd]amaged"):
+            submission.submit_local(self.source, reference, self.outbox)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(checkpoint.read_bytes(), other_tags)
 
+        checkpoint.write_bytes(prepared)
         self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
         pending.mkdir()
-        kept = {pinned: b"unrelated", **changed}
+        kept = {pinned: b"unrelated", checkpoint: other_tags}
         for path, data in kept.items():
             path.write_bytes(data)
         self.assertFalse(submission.submit_local(self.source, reference, self.outbox))
