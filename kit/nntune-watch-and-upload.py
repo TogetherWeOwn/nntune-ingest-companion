@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import errno
 import filecmp
+import importlib.util
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
@@ -21,9 +22,14 @@ DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
-# Unfinished work has its own folder. Its name starts with this, but only the
+# Unfinished work has its own folder. Its name starts with one of these, but only the
 # record inside shows that the watcher made it. Any other folder is left alone.
 MOVE = ".nntune-move-"
+IMPORT = ".nntune-import-"
+
+spec = importlib.util.spec_from_file_location("nntune_validate_flac", DEFAULT_VALIDATOR)
+validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(validate_flac)
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
@@ -153,20 +159,93 @@ def find_tracks(root: Path) -> List[Path]:
     )
 
 
+def tracks_by_audio(root: Path, tracks: List[Path]) -> Dict[str, List[str]]:
+    """Group tracks by their audio, which stays the same when beets changes the tags."""
+    found: Dict[str, List[str]] = {}
+    for track in tracks:
+        with contextlib.suppress(ValueError):  # beets cannot match a broken FLAC.
+            digest = validate_flac.audio_sha256(track)
+            found.setdefault(digest, []).append(str(track.relative_to(root)))
+    return found
+
+
 def unpublished(ready_dir: Path) -> List[Path]:
     return [p for p in find_tracks(ready_dir) if not (p.parent / MANIFEST).exists()]
 
 
-def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
+def start_import(album: Path, ready_dir: Path) -> Tuple[Path, dict]:
+    record = {
+        "album": album.name,
+        "tracks": tracks_by_audio(album, find_tracks(album)),
+        "ready": [str(p.relative_to(ready_dir)) for p in unpublished(ready_dir)],
+    }
+    return start_work(album.parent, IMPORT, record), record
+
+
+def undo_import(work: Path, record: dict, ready_dir: Path) -> Tuple[Path, List[str]]:
+    """Put the tracks back that beets had moved to ready/. Return the album and what it lacks."""
+    album = work.parent / record["album"]
+    present = tracks_by_audio(album, find_tracks(album))
+    known = {name: audio for audio, names in record["tracks"].items() for name in names}
+    if any(
+        known.get(n, audio) != audio for audio, names in present.items() for n in names
+    ):
+        # A different album has this name now, so keep the two apart.
+        album = album.with_name(f"{album.name}-{work.name[-8:]}")
+    moved = tracks_by_audio(
+        ready_dir,
+        [
+            path
+            for path in unpublished(ready_dir)
+            if str(path.relative_to(ready_dir)) not in record["ready"]
+        ],
+    )
+    for audio, names in record["tracks"].items():
+        originals = [album / name for name in names]
+        tracks = [ready_dir / name for name in moved.get(audio, [])]
+        for original in originals:
+            # Two tracks can have the same audio, so take one that is not back yet.
+            left = [t for t in tracks if not any(same_entry(t, o) for o in originals)]
+            if left and not os.path.lexists(original):
+                original.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(left[0], work / "copy")
+                (work / "copy").rename(original)
+        delete([t for t in tracks if any(same_entry(t, o) for o in originals)])
+    # beets copies a track to a temporary file first. The original is still in the album.
+    for part in list(ready_dir.rglob(".*.beets")):
+        if any(starts_with(album / name, part) for name in known):
+            part.unlink()
+    missing = [name for name in known if not os.path.lexists(album / name)]
+    # With every track gone, the import had finished or someone removed the album.
+    return album, missing if len(missing) < len(known) else []
+
+
+def starts_with(path: Path, part: Path) -> bool:
+    if not path.is_file() or not part.is_file():
+        return False
+    with path.open("rb") as whole, part.open("rb") as start:
+        while chunk := start.read(1024 * 1024):
+            if whole.read(len(chunk)) != chunk:
+                return False
+    return True
+
+
+def run_beets_on_album(
+    album_dir: Path, beets_config: Path, ready_dir: Path
+) -> Optional[str]:
     if not beets_config.is_file():
         return f"Missing beets config: {beets_config}"
+    work, record = start_import(album_dir, ready_dir)
     proc = subprocess.run(
         ["beet", "-c", str(beets_config), "import", "-q", str(album_dir)],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
+        undo_import(work, record, ready_dir)
+        end_work(work)
         return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+    end_work(work)
     remaining_flacs = list(album_dir.rglob("*.flac"))
     if remaining_flacs:
         return (
@@ -201,6 +280,12 @@ def process_once(
         d.mkdir(parents=True, exist_ok=True)
     for work, record in unfinished_work(needs_review_dir, MOVE):
         finish_move(work, record)
+    for work, record in unfinished_work(inbox_dir, IMPORT):
+        album, missing = undo_import(work, record, ready_dir)
+        if missing:
+            reason = "The import was stopped, and these tracks are missing:\n"
+            move_to_needs_review(album, needs_review_dir, reason + "\n".join(missing))
+        end_work(work)
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -222,7 +307,7 @@ def process_once(
             if not folder_is_settled(item, settle_seconds):
                 continue
             print(f"[INBOX] Processing {item.name} via beets + AcoustID...")
-            err = run_beets_on_album(item, beets_config)
+            err = run_beets_on_album(item, beets_config, ready_dir)
             if err:
                 move_to_needs_review(item, needs_review_dir, err)
             elif not any(item.iterdir()):
