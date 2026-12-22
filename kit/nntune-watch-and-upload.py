@@ -573,7 +573,7 @@ def finish_import(
         if find_tracks(taken):
             skipped = find_tracks(copied_album(work))
             error = SKIPPED if skipped else "These tracks changed during the import."
-    if all(path.is_dir() for path in taken.rglob("*")):
+    if all(p.is_dir() and not p.is_symlink() for p in taken.rglob("*")):
         delete(entries(taken))
     if os.path.lexists(taken):
         old = work.folder.parent / name

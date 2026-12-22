@@ -45,7 +45,7 @@ Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
 
-During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. Files that beets does not import, such as a log or scans, go back to `music/inbox/`.
+During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that is left of the album goes to `music/needs-review/`. If only other files are left, such as a log or scans, they go back to `music/inbox/`.
 
 If the watcher stops, the next start finishes the import or the move. Anything that you drop in the meantime is a separate album, also when it has the same name. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
 
