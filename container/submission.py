@@ -5,6 +5,8 @@ import os
 import re
 import secrets
 import shutil
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 
 import pipeline
@@ -21,13 +23,7 @@ HASH = "[0-9a-f]{64}"
 CHECKPOINT = re.compile(
     rf"(?P<key>(?P<source>{HASH})(?:\.{HASH})?)\.(?P<prepared>{HASH})\.flac"
 )
-PINNED = re.compile(rf'\["{HASH}"(?:, "{HASH}")*\]'.encode())
-# Includes the temporary files of libFLAC and SQLite, and the backups that beets makes.
-WORKING = re.compile(
-    r"[0-9]{3}\.(?:part|flac(?:\.metadata_edit)?)"
-    r"|beets\.db(?:-before-\w+-\w+\.bak)?(?:-journal)?"
-    r"|(?:sources|nntune-manifest)\.json"
-)
+MANIFEST = "nntune-manifest.json"
 
 
 def manifest(folder):
@@ -78,47 +74,94 @@ def check_output(source, reference, folder):
     return result
 
 
-def resume_track(item, picture, pending, inputs):
+def unnamed_file(folder):
+    """Open a file without a name. The kernel removes it when the process ends."""
+    return open(os.open(folder, os.O_TMPFILE | os.O_RDWR, 0o666), "w+b")
+
+
+def give_name(file, path):
+    """Name a complete unnamed file. Never replace an existing file."""
+    file.flush()
+    # os.link follows the link in /proc only if it gets a directory descriptor.
+    os.link(f"/proc/self/fd/{file.fileno()}", path, src_dir_fd=file.fileno())
+
+
+def save(source, path):
+    with unnamed_file(path.parent) as copy:
+        shutil.copyfileobj(source, copy)
+        give_name(copy, path)
+
+
+def is_copy(path, digest):
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and compute_sha256_and_size(path)[0] == digest
+    )
+
+
+def is_checkpoint(path, original):
+    """Check that a file has its own digest in its name and holds the audio of the original."""
+    named = CHECKPOINT.fullmatch(path.name)
+    try:
+        return (
+            named is not None
+            and is_copy(path, named["prepared"])
+            and audio_sha256(path) == audio_sha256(original)
+        )
+    except ValueError:  # Not a FLAC file.
+        return False
+
+
+def source_list(reference):
+    """Return the content of sources.json, which ties the checkpoints to one album."""
+    return json.dumps([row["content_sha256"] for row in reference["tracks"]]).encode()
+
+
+def is_pinned(pending, reference):
+    sources = hashlib.sha256(source_list(reference)).hexdigest()
+    return is_copy(pending / "sources.json", sources)
+
+
+def resume_track(item, picture, pending, reference):
     path = Path(os.fsdecode(item.path))
-    digest = inputs[int(path.stem)]
+    digest = reference["tracks"][int(path.stem)]["content_sha256"]
     # Match the fields beets writes, excluding scratch paths and timestamps.
     tags = {k: v for k, v in dict(item).items() if k in item._media_fields}
     metadata = hashlib.sha256(json.dumps(tags, sort_keys=True).encode())
     if picture:
         metadata.update(picture.write())
     key = f"{digest}.{metadata.hexdigest()}"
-    partial = path.with_suffix(".part")
     cached = list(pending.glob(f"{digest}.*.flac"))
     if cached:
-        named = CHECKPOINT.fullmatch(cached[0].name)
-        if len(cached) != 1 or cached[0].is_symlink() or not named:
-            raise BadAlbum("Invalid preparation checkpoint.")
-        shutil.copyfile(cached[0], partial)
-        if compute_sha256_and_size(partial)[0] != named["prepared"]:
-            raise BadAlbum("Damaged preparation checkpoint.")
-        if named["key"] == key:
-            partial.replace(path)
+        if len(cached) != 1 or not is_checkpoint(cached[0], path):
+            raise BadAlbum("Invalid or damaged preparation checkpoint.")
+        if CHECKPOINT.fullmatch(cached[0].name)["key"] == key:
+            shutil.copyfile(cached[0], path)
             return
         cached[0].unlink()
     pipeline.write_flac(item, picture)
+    pending.mkdir(mode=0o700, exist_ok=True)
+    if not is_pinned(pending, reference):
+        save(BytesIO(source_list(reference)), pending / "sources.json")
     prepared = compute_sha256_and_size(path)[0]
-    shutil.copyfile(path, partial)
-    partial.rename(pending / f"{key}.{prepared}.flac")
+    with path.open("rb") as file:
+        save(file, pending / f"{key}.{prepared}.flac")
 
 
-def is_regular(path):
-    return path.is_file() and not path.is_symlink()
+def listed_tracks(album):
+    listing = json.loads((album / MANIFEST).read_text())
+    return [
+        (album / row["filename"], row["content_sha256"]) for row in listing["tracks"]
+    ]
 
 
-def pinned_sources(path):
-    """Return the digests from a sources.json that submit_local wrote, else None."""
-    data = path.read_bytes() if is_regular(path) else b""
-    return json.loads(data) if PINNED.fullmatch(data) else None
-
-
-def work_name(release, token):
-    """The checksum tells a directory made here from one with a similar name."""
-    return f"{token}.{hashlib.sha256(f'{release}.{token}'.encode()).hexdigest()}.work"
+def own_folders(parent, pattern):
+    return [
+        path
+        for path in parent.iterdir()
+        if re.fullmatch(pattern, path.name) and path.is_dir() and not path.is_symlink()
+    ]
 
 
 def remove_if_empty(folder):
@@ -126,39 +169,72 @@ def remove_if_empty(folder):
         folder.rmdir()
 
 
-def clear_work(pending, release):
-    """Delete the working files of this run and of interrupted runs. Keep any other file."""
-    for work in pending.glob("*.work"):
-        if work.name != work_name(release, work.name.partition(".")[0]):
-            continue
-        for folder in (work / "album", work):
-            if folder.is_symlink() or not folder.is_dir():
-                continue
-            for path in folder.iterdir():
-                if WORKING.fullmatch(path.name) and is_regular(path):
-                    path.unlink()
-            remove_if_empty(folder)
+def clear_work(outbox, release):
+    """Delete what runs left in their working folders, if the content proves it is theirs."""
+    for work in own_folders(outbox, rf"\.{release}\.[0-9a-f]{{16}}\.work"):
+        for album in own_folders(work, rf"{HASH}\.album"):
+            # The folder name is the digest of the manifest, which has the digest of each track.
+            if is_copy(album / MANIFEST, album.stem):
+                for path, digest in listed_tracks(album):
+                    if is_copy(path, digest):
+                        path.unlink()
+                (album / MANIFEST).unlink()
+            remove_if_empty(album)
+        for path in work.glob("*.flac"):
+            if path.is_symlink() and re.fullmatch(
+                r"/proc/\d+/fd/\d+", os.readlink(path)
+            ):
+                path.unlink()
+        remove_if_empty(work)
 
 
-def clear_pending(pending, release, inputs):
-    """Delete what is left of a delivered album. Keep any file not proven to be its copy."""
+def clear_pending(pending, source, reference):
+    """Delete the checkpoints of a delivered album, if the content proves they are its copies."""
     if not pending.is_dir():
         return
-    clear_work(pending, release)
-    for path in pending.glob("*.flac"):
-        named = CHECKPOINT.fullmatch(path.name)
-        if (
-            named
-            and named["source"] in inputs
-            and is_regular(path)
-            and compute_sha256_and_size(path)[0] == named["prepared"]
-        ):
-            path.unlink()
-    # Last, because it ties any remaining checkpoint to its sources.
-    pinned = pending / "sources.json"
-    if pinned_sources(pinned) == inputs:
-        pinned.unlink()
+    for row in reference["tracks"]:
+        for path in pending.glob(f"{row['content_sha256']}.*.flac"):
+            if is_checkpoint(path, source / row["filename"]):
+                path.unlink()
+    # Last, so that any remaining checkpoint can still be resumed.
+    if is_pinned(pending, reference):
+        (pending / "sources.json").unlink()
     remove_if_empty(pending)
+
+
+def prepare_album(source, reference, work, target, write_track):
+    """Prepare unnamed copies of the source. Return a complete album in the working folder."""
+    with ExitStack() as opened:
+        copies = {}
+        for index, row in enumerate(reference["tracks"]):
+            path = work / f"{index:03}.flac"
+            copy = copies[path.name] = opened.enter_context(unnamed_file(work))
+            with (source / row["filename"]).open("rb") as original:
+                shutil.copyfileobj(original, copy)
+            copy.flush()
+            path.symlink_to(f"/proc/{os.getpid()}/fd/{copy.fileno()}")
+            if compute_sha256_and_size(path)[0] != row["content_sha256"]:
+                raise BadAlbum("Source changed during preparation.")
+
+        # Keep the beets database in memory. Its backups would still be files.
+        pipeline.config["create_backup_before_migrations"] = False
+        result = pipeline.prepare(
+            work, target.name, None, write_track=write_track, database=":memory:"
+        )
+        if result["status"] != "prepared":
+            raise BadAlbum(result["reason"])
+        check_source(source, reference)
+        output = check_output(source, reference, work)
+        output["album_dir"] = str(target)
+        listing = (json.dumps(output, indent=2) + "\n").encode()
+        album = work / f"{hashlib.sha256(listing).hexdigest()}.album"
+        album.mkdir()
+        save(BytesIO(listing), album / MANIFEST)
+        for path, digest in listed_tracks(album):
+            give_name(copies[path.name], path)
+            if not is_copy(path, digest):
+                raise BadAlbum("A prepared track changed before delivery.")
+        return album
 
 
 def submit_local(source, reference, outbox):
@@ -167,7 +243,6 @@ def submit_local(source, reference, outbox):
     if outbox.is_relative_to(source) or source.is_relative_to(outbox):
         raise BadAlbum("Keep the outbox separate from the source.")
     release = check_source(source, reference)
-    inputs = [row["content_sha256"] for row in reference["tracks"]]
     outbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = outbox / release
     pending = outbox / f".{release}.pending"
@@ -177,55 +252,30 @@ def submit_local(source, reference, outbox):
         if pending.is_symlink() or target.is_symlink():
             raise BadAlbum("Expected a local album directory.")
         if target.exists():
-            saved = json.loads((target / "nntune-manifest.json").read_text())
+            saved = json.loads((target / MANIFEST).read_text())
             if check_output(source, reference, target) != saved:
                 raise BadAlbum("The submitted album has changed.")
             # An interruption after delivery can leave the prepared copies behind.
-            clear_pending(pending, release, inputs)
+            clear_work(outbox, release)
+            clear_pending(pending, source, reference)
             return False
 
-        pinned = pending / "sources.json"
-        saved = pinned_sources(pinned)
-        # Until a track is prepared, a corrected album can replace the saved digests.
-        if saved != inputs and (
+        if not is_pinned(pending, reference) and (
             pending.is_file()
+            or os.path.lexists(pending / "sources.json")
             or any(CHECKPOINT.fullmatch(path.name) for path in pending.glob("*.flac"))
-            or (saved is None and os.path.lexists(pinned))
         ):
             raise BadAlbum("Pending source digests do not match this album.")
 
-        pending.mkdir(mode=0o700, exist_ok=True)
-        work = pending / work_name(release, secrets.token_hex(8))
+        def write_track(item, picture):
+            resume_track(item, picture, pending, reference)
+
+        work = outbox / f".{release}.{secrets.token_hex(8)}.work"
         work.mkdir(mode=0o700)
         try:
-            if saved != inputs:
-                staged = work / "sources.json"
-                staged.write_text(json.dumps(inputs))
-                staged.replace(pinned)
-            for index, row in enumerate(reference["tracks"]):
-                copy = work / f"{index:03}.flac"
-                shutil.copyfile(source / row["filename"], copy)
-                if compute_sha256_and_size(copy)[0] != row["content_sha256"]:
-                    raise BadAlbum("Source changed during preparation.")
-
-            def write_track(item, picture):
-                resume_track(item, picture, pending, inputs)
-
-            result = pipeline.prepare(work, release, None, write_track=write_track)
-            if result["status"] != "prepared":
-                raise BadAlbum(result["reason"])
-            album = work / "album"
-            album.mkdir()
-            for path in work.glob("*.flac"):
-                path.rename(album / path.name)
-            check_source(source, reference)
-            output = check_output(source, reference, album)
-            output["album_dir"] = str(target)
-            (album / "nntune-manifest.json").write_text(
-                json.dumps(output, indent=2) + "\n"
-            )
+            album = prepare_album(source, reference, work, target, write_track)
             album.rename(target)
         finally:
-            clear_work(pending, release)
-        clear_pending(pending, release, inputs)
+            clear_work(outbox, release)
+        clear_pending(pending, source, reference)
         return True
