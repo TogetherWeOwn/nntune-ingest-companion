@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import hashlib
 import json
@@ -5,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -110,14 +112,32 @@ def sign(*parts):
     return hashlib.sha256(digests).hexdigest()
 
 
+def open_lock(path):
+    """Open the lock file. Do not follow a link, because an ID can be written into the file."""
+    try:
+        file = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise BadAlbum("The lock file of the outbox is a link.") from error
+    return open(file, "r+b", buffering=0)
+
+
 def outbox_id(lock):
-    """Identify this outbox by a random number and an inode. A copy has another inode."""
-    lock.seek(0)
-    if not re.search(HASH, lock.read()):
-        lock.write(secrets.token_hex(32))
-    lock.seek(0)
-    number = re.search(HASH, lock.read())[0]
-    return f"{number} {os.fstat(lock.fileno()).st_ino}"
+    """Identify this outbox by a random number and an inode. A copy has another inode.
+
+    Hold the lock. Only an empty file without another name can get a number.
+    """
+    status = os.fstat(lock.fileno())
+    if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+        raise BadAlbum("The lock file of the outbox is a link or not a file.")
+    number = lock.read(65)
+    if not number:
+        number = secrets.token_hex(32).encode()
+        lock.write(number)
+    elif not re.fullmatch(HASH.encode(), number):
+        raise BadAlbum("The lock file of the outbox holds other data.")
+    return f"{number.decode()} {status.st_ino}"
 
 
 def source_list(reference):
@@ -302,7 +322,7 @@ def submit_local(source, reference, outbox):
     target = outbox / release
     pending = outbox / f".{release}.pending"
 
-    with (outbox / ".lock").open("a+", encoding="latin-1") as lock:
+    with open_lock(outbox / ".lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         # What a file contains cannot show whose it is. Two submissions can share a source.
         place = sign(outbox_id(lock), target)
