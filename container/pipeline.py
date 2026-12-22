@@ -208,7 +208,7 @@ def write_flac(item, picture):
     audio.save(padding=lambda _: 0)
 
 
-def prepare(path, release_id, acoustid_key, *, write_track=write_flac):
+def prepare(path, release_id, acoustid_key, *, write_track=write_flac, database=None):
     path = path.resolve()
     files = sorted(path.glob("*.flac"))
     if not files:
@@ -259,7 +259,7 @@ def prepare(path, release_id, acoustid_key, *, write_track=write_flac):
             audio_sha256(file),
         )
     match.apply_metadata()
-    library = Library(str(path / "beets.db"))
+    library = Library(database or str(path / "beets.db"))
     album = library.add_album(items)
     match.apply_album_metadata(album)
     album.store()
