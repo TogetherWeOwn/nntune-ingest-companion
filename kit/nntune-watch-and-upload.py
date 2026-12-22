@@ -2,24 +2,28 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
+import filecmp
+import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 REASON = ".nntune-reason.txt"
-# Docker mounts each folder separately, so an album is copied to review and then deleted.
-# These folder names record how far that got, for the next pass to finish.
-CLAIMED = ".to-review"
-COPIED = ".copied"
-PARTIAL = ".partial"
+RECORD = "record.json"
+# Unfinished work has its own folder. Its name starts with this, but only the
+# record inside shows that the watcher made it. Any other folder is left alone.
+MOVE = ".nntune-move-"
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
@@ -30,47 +34,127 @@ def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
     return True
 
 
-def review_path(needs_review_dir: Path, name: str) -> Path:
-    dest = needs_review_dir / name
-    suffix = int(time.time())
-    while dest.exists():
-        dest = needs_review_dir / f"{name}-{suffix}"
-        suffix += 1
-    return dest
+def start_work(parent: Path, prefix: str, record: dict) -> Path:
+    work = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    (work / RECORD).write_text(json.dumps({**record, "folder": work.name}))
+    return work
 
 
-def finish_copied(copied: Path, needs_review_dir: Path) -> None:
-    """Give the complete copy its name, then delete the original."""
-    partial = needs_review_dir / PARTIAL
-    if partial.exists():
-        (album,) = copied.iterdir()
-        partial.rename(review_path(needs_review_dir, album.name))
-    shutil.rmtree(copied)
+def end_work(work: Path) -> None:
+    if (work / "copy").is_dir():
+        shutil.rmtree(work / "copy")
+    for name in ("copy", "reason", RECORD):
+        (work / name).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # Anything else in the folder is not ours.
+        work.rmdir()
 
 
-def finish_claimed(claimed: Path, needs_review_dir: Path) -> None:
-    partial = needs_review_dir / PARTIAL
-    if partial.exists():
-        shutil.rmtree(partial)
-    for album in claimed.iterdir():
-        shutil.copytree(album, partial, symlinks=True)
-        finish_copied(claimed.rename(claimed.with_name(COPIED)), needs_review_dir)
-        return
-    claimed.rmdir()
+def unfinished_work(parent: Path, prefix: str) -> Iterator[Tuple[Path, dict]]:
+    for work in sorted(parent.glob(prefix + "????????")):
+        record = work / RECORD
+        try:
+            if all(p == record and not p.stat().st_size for p in work.iterdir()):
+                end_work(work)  # Stopped before the record was written.
+                continue
+            values = json.loads(record.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(values, dict) and values.get("folder") == work.name:
+            yield work, values
+
+
+def free_path(path: Path) -> Path:
+    """Return path, or a free name like it that fits the usual limit of 255 bytes."""
+    name, number = path.name, int(time.time())
+    while os.path.lexists(path):
+        end = f"-{number}"
+        start = os.fsencode(name)[: 255 - len(end)].decode("utf-8", "ignore")
+        path = path.with_name(start + end)
+        number += 1
+    return path
+
+
+def same_entry(a: Path, b: Path) -> bool:
+    if a.is_symlink() or b.is_symlink():
+        return a.is_symlink() and b.is_symlink() and os.readlink(a) == os.readlink(b)
+    if a.is_dir():
+        return b.is_dir()
+    filecmp.clear_cache()  # The cache trusts sizes and times.
+    return a.is_file() and b.is_file() and filecmp.cmp(a, b, shallow=False)
+
+
+def copied_entries(source: Path, copy: Path) -> List[Path]:
+    """List source, deepest entries first, if copy has all of it. Otherwise list nothing."""
+    entries = [source]
+    if not source.is_symlink():
+        entries += source.rglob("*")
+    if all(same_entry(entry, copy / entry.relative_to(source)) for entry in entries):
+        return sorted(entries, reverse=True)
+    return []
+
+
+def delete(entries: List[Path]) -> None:
+    for entry in entries:
+        if entry.is_dir() and not entry.is_symlink():
+            with contextlib.suppress(OSError):  # Something new arrived in the folder.
+                entry.rmdir()
+        else:
+            entry.unlink()
+
+
+def finish_move(move: Path, record: dict) -> None:
+    """Carry on from any step. The album is under its own name in move only when complete."""
+    source = Path(os.path.normpath(move.parent / record["source"]))
+    album = move / "album"
+    if os.path.lexists(album):
+        # A different album can have taken the place of the original since.
+        if os.path.lexists(source):
+            delete(copied_entries(source, album))
+        if album.is_dir():
+            reason, target = move / "reason", album / REASON
+            reason.write_text(record["reason"], encoding="utf-8")
+            if os.path.lexists(target) and not same_entry(reason, target):
+                target.rename(free_path(target))
+            shutil.move(str(reason), str(target))
+        album.rename(free_path(move.parent / source.name))
+    end_work(move)
 
 
 def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> None:
-    (src / REASON).write_text(reason.strip() + "\n", encoding="utf-8")
+    record = {
+        "source": os.path.relpath(src, needs_review_dir),
+        "reason": reason.strip() + "\n",
+    }
+    move = start_work(needs_review_dir, MOVE, record)
     try:
-        src.rename(review_path(needs_review_dir, src.name))
+        src.rename(move / "album")
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        claimed = src.parent / CLAIMED
-        claimed.mkdir()
-        src.rename(claimed / src.name)
-        finish_claimed(claimed, needs_review_dir)
+        # Docker mounts each folder separately, so the album has to be copied.
+        if src.is_symlink():
+            (move / "album").symlink_to(os.readlink(src))
+        else:
+            shutil.copytree(src, move / "copy", symlinks=True)
+            copied = copied_entries(src, move / "copy")
+            if not copied:
+                end_work(move)
+                print(f"[REVIEW] {src.name} changed during the copy. Trying again.")
+                return
+            (move / "copy").rename(move / "album")
+            delete(copied)
+    finish_move(move, record)
     print(f"[REVIEW] Moved {src.name} -> {needs_review_dir} ({reason})")
+
+
+def find_tracks(root: Path) -> List[Path]:
+    return sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+    )
+
+
+def unpublished(ready_dir: Path) -> List[Path]:
+    return [p for p in find_tracks(ready_dir) if not (p.parent / MANIFEST).exists()]
 
 
 def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
@@ -92,35 +176,15 @@ def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
     return None
 
 
-def find_album_dirs(root: Path) -> List[Path]:
-    if not root.exists():
-        return []
-    parents = {
-        p.parent for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
-    }
-    return sorted(parents)
-
-
 def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
-    # An album with a manifest is never checked again, so only a finished one gets the name.
-    partial = album_dir / f".{MANIFEST}.partial"
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(validator_path),
-            "--fix-multivalue",
-            "--manifest",
-            str(partial),
-            str(album_dir),
-        ],
+        [sys.executable, str(validator_path), "--fix-multivalue", str(album_dir)],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        partial.unlink(missing_ok=True)
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
-    partial.replace(album_dir / MANIFEST)
     return None
 
 
@@ -135,10 +199,8 @@ def process_once(
 ) -> int:
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
-    for name, finish in ((COPIED, finish_copied), (CLAIMED, finish_claimed)):
-        for d in (inbox_dir, ready_dir):
-            for folder in sorted(d.rglob(name)):
-                finish(folder, needs_review_dir)
+    for work, record in unfinished_work(needs_review_dir, MOVE):
+        finish_move(work, record)
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -147,7 +209,9 @@ def process_once(
             if item.is_file() and item.suffix.lower() == ".flac":
                 wrapped = inbox_dir / item.stem
                 suffix = 1
-                while wrapped.is_file() or (wrapped / item.name).exists():
+                while os.path.lexists(wrapped / item.name) or (
+                    os.path.lexists(wrapped) and not wrapped.is_dir()
+                ):
                     wrapped = inbox_dir / f"{item.stem}-{suffix}"
                     suffix += 1
                 wrapped.mkdir(exist_ok=True)
@@ -158,7 +222,6 @@ def process_once(
             if not folder_is_settled(item, settle_seconds):
                 continue
             print(f"[INBOX] Processing {item.name} via beets + AcoustID...")
-            (item / REASON).unlink(missing_ok=True)
             err = run_beets_on_album(item, beets_config)
             if err:
                 move_to_needs_review(item, needs_review_dir, err)
@@ -166,9 +229,9 @@ def process_once(
                 item.rmdir()
 
     failures = 0
-    for album_dir in find_album_dirs(ready_dir):
-        if (album_dir / MANIFEST).exists():
-            continue
+    for album_dir in sorted({track.parent for track in unpublished(ready_dir)}):
+        if not album_dir.is_dir():
+            continue  # It went to review inside the folder above it.
         err = run_validator(album_dir, validator_path)
         if err:
             failures += 1

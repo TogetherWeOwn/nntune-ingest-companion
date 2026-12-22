@@ -490,6 +490,19 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
     }
 
 
+def write_manifest(path: Path, text: str) -> None:
+    """Write path in one step, so that a stop never leaves part of a manifest there."""
+    number, partial = 0, path.with_name(f".{path.name}.partial")
+    while os.path.lexists(partial):
+        ours = partial.is_file() and not partial.is_symlink()
+        if ours and text.encode().startswith(partial.read_bytes()):
+            break  # An earlier run stopped while it wrote this manifest.
+        number += 1
+        partial = path.with_name(f".{path.name}.{number}.partial")
+    partial.write_text(text, encoding="utf-8")
+    partial.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate FLAC album tags and numbering for NNTune."
@@ -539,8 +552,11 @@ def main() -> int:
         return 1
 
     manifest_path = args.manifest or (album_dir / "nntune-manifest.json")
-    manifest = build_manifest(album_dir, reports)
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest = json.dumps(build_manifest(album_dir, reports), indent=2) + "\n"
+    if args.manifest:
+        manifest_path.write_text(manifest, encoding="utf-8")
+    else:
+        write_manifest(manifest_path, manifest)
     print(f"[OK] {len(reports)} FLAC tracks validated for NNTune -> {manifest_path}")
     return 0
 
