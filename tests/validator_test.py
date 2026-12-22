@@ -174,6 +174,7 @@ class WatcherTests(unittest.TestCase):
     # Names that the watcher uses or used for its own work. A person can use them too.
     names = (".copied", ".to-review", ".partial", ".nntune-move-abcd1234")
     names += (".nntune-import-abcd1234", ".nntune-manifest.json.partial")
+    names += (".nntune-originals",)
     album = hashlib.sha256(b"Album").hexdigest()[:8]
     names += (f".nntune-import-{album}", f".nntune-move-{album}")
 
@@ -237,28 +238,37 @@ class WatcherTests(unittest.TestCase):
 
     def killed_before_change(self, step):
         """Run one pass in a child process that is killed before its nth filesystem change."""
-        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
-        changes.add("sqlite3.connect")
+        return self.before_change(step, lambda: os.kill(os.getpid(), signal.SIGKILL))
+
+    # What counts as a change, next to opening a file to write.
+    changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
+    changes |= {"sqlite3.connect"}
+
+    def before_change(self, step, act):
+        """Run one pass in a child process that acts before its nth filesystem change.
+
+        Return whether there were that many changes.
+        """
         seen = 0
 
-        def kill(event, args):
+        def watch_changes(event, args):
             nonlocal seen
             writes = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR)
-            if writes or event in changes:
+            if writes or event in self.changes:
                 seen += 1
                 if seen == step:
-                    os.kill(os.getpid(), signal.SIGKILL)
+                    act()
 
         child = os.fork()
         if not child:
             try:
-                sys.addaudithook(kill)
+                sys.addaudithook(watch_changes)
                 self.run_pass()
-                os._exit(0)
+                os._exit(2 if seen >= step else 0)
             finally:
                 os._exit(1)
         code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
-        self.assertIn(code, (0, -signal.SIGKILL))
+        self.assertIn(code, (0, 2, -signal.SIGKILL))
         return code != 0
 
     def kill_at_each_step(self, prepare, check, every=1):
@@ -280,6 +290,7 @@ class WatcherTests(unittest.TestCase):
         for path in folder.glob(".nntune-*-????????"):
             left = [(p.name, p.read_bytes()) for p in path.rglob("*") if p.is_file()]
             self.assertIn(left, ([], [("record.json", b"")]))
+        self.assertEqual(list(folder.glob(".nntune-*-album")), [])
         return [p for p in folder.iterdir() if not p.name.startswith(".nntune-")]
 
     def files(self, root):
@@ -291,10 +302,18 @@ class WatcherTests(unittest.TestCase):
             and path.name not in ("nntune-manifest.json", ".nntune-reason.txt")
         }
 
+    def found(self, pattern="*.flac"):
+        """The files that match, except the originals that the watcher set aside."""
+        paths = self.data.rglob(pattern)
+        return [path for path in paths if ".nntune-originals" not in path.parts]
+
+    def originals(self):
+        """Each drop that the watcher set aside, as the files that it has."""
+        albums = self.data.rglob(".nntune-originals/*")
+        return [self.files(album) for album in sorted(albums)]
+
     def audio(self):
-        return sorted(
-            p.read_bytes() for p in self.data.rglob("*") if p.suffix == ".flac"
-        )
+        return sorted(path.read_bytes() for path in self.found())
 
     def test_a_kill_at_any_step_leaves_one_copy_under_review_with_its_reason(self):
         album = {"1/Echo.flac": b"one", "2/Echo.flac": b"two"}
@@ -409,7 +428,8 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual([path for path in copies if not path.is_file()], [])
                 # Without a stop, the same files are also a second drop.
                 self.assertEqual(self.published(), [["Echo 1"], *[titles] * 2])
-                self.assertEqual(len(list(self.data.rglob("*.flac"))), 5)
+                self.assertEqual(len(self.found()), 5)
+                self.assertEqual(self.originals(), [self.files(source)] * 2)
 
     def test_an_import_that_fails_partway_goes_to_review_whole(self):
         source = self.two_tracks()
@@ -422,7 +442,8 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
                 reason = (album / ".nntune-reason.txt").read_text()
                 self.assertIn("no space left", reason)
-                self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+                self.assertEqual(len(self.found("*.flac*")), 2)
+                self.assertEqual(self.originals(), [self.files(source)])
                 self.assertEqual(self.listed(self.inbox), [])
 
     def test_a_full_disk_leaves_no_folders_behind(self):
@@ -449,7 +470,8 @@ class WatcherTests(unittest.TestCase):
                 self.pass_that_stops(after, stop="outlive")
                 self.run_pass(settle_seconds=0)
                 self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-                self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+                self.assertEqual(len(self.found("*.flac*")), 2)
+                self.assertEqual(self.originals(), [self.files(source)])
 
     def test_a_track_that_a_stop_damaged_is_imported_again(self):
         shutil.copytree(self.two_tracks(), self.inbox / "Album")
@@ -458,7 +480,7 @@ class WatcherTests(unittest.TestCase):
         track.write_bytes(track.read_bytes()[:-9])
         self.run_pass(settle_seconds=0)
         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-        self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+        self.assertEqual(len(self.found("*.flac*")), 2)
 
     def test_a_track_that_changes_during_its_import_is_kept(self):
         shutil.copytree(self.two_tracks(), self.inbox / "Album")
@@ -479,37 +501,123 @@ class WatcherTests(unittest.TestCase):
             self.run_pass(settle_seconds=0)
         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
         self.assertEqual(self.files(self.review), {"Album/2.flac": grown})
+        (original,) = self.originals()
+        self.assertEqual(
+            (sorted(original), original["2.flac"]), (["1.flac", "2.flac"], grown)
+        )
         reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
         self.assertIn("changed during the import", reason)
 
-    def test_files_that_beets_does_not_import_go_back_to_the_inbox(self):
+    def test_the_original_is_set_aside_whole(self):
         source, album = self.two_tracks(), self.inbox / "Album"
+        original = self.inbox / ".nntune-originals" / "Album"
         linked = self.data / "linked.flac"
         for after in ("never", "0", "1", "2"):
             step, killed = 1, True
             while killed:
                 self.empty()
-                rest = {album / "rip.log": b"log", album / "Scans" / "1.png": b"scan"}
-                self.put(rest)
+                files = {"rip.log": b"log", "Scans/1.png": b"scan"}
+                self.put({album / name: files[name] for name in files})
+                files["1.flac"] = (source / "1.flac").read_bytes()
                 shutil.copy2(source / "1.flac", album / "1.flac")
                 shutil.copy2(source / "2.flac", linked)
                 (album / "2.flac").symlink_to("../../linked.flac")
                 (album / "missing").symlink_to("nowhere")
+                (album / "Empty").mkdir()
                 self.pass_that_stops(after)
                 killed = after != "never" and self.killed_before_change(step)
                 with self.subTest(after=after, step=step):
                     for _ in range(2):
                         self.run_pass(settle_seconds=0)
                         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-                        found = {
-                            p: p.read_bytes() for p in album.rglob("*") if p.is_file()
-                        }
-                        self.assertEqual(found, rest)
-                        self.assertEqual(os.readlink(album / "missing"), "nowhere")
-                        self.assertEqual(self.listed(self.inbox), [album])
+                        self.assertEqual(self.originals(), [files])
+                        links = [
+                            os.readlink(original / n) for n in ("2.flac", "missing")
+                        ]
+                        self.assertEqual(links, ["../../linked.flac", "nowhere"])
+                        self.assertTrue((original / "Empty").is_dir())
+                        self.assertEqual(self.listed(self.inbox), [])
                         self.assertEqual(self.listed(self.review), [])
-                        self.assertTrue(linked.is_file())
+                        want = (source / "2.flac").read_bytes()
+                        self.assertEqual(linked.read_bytes(), want)
                 step += 9  # Other tests stop at every step.
+
+    def test_what_beets_skips_goes_to_review_once(self):
+        source, album = self.two_tracks(), self.inbox / "Album"
+        left = {"CD2/3.flac": b"three", "rip.log": b"log"}  # The stand-in skips CD2.
+        for self.separate_mounts in (True, False):
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                shutil.copytree(source, album)
+                self.put({album / name: left[name] for name in left})
+                killed = self.killed_before_change(step)
+                with self.subTest(step=step, separate_mounts=self.separate_mounts):
+                    for _ in range(2):
+                        self.run_pass()
+                        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                        (review,) = self.listed(self.review)
+                        self.assertEqual(self.files(review), left)
+                        reason = (review / ".nntune-reason.txt").read_text()
+                        self.assertIn("beets skipped", reason)
+                        self.assertEqual(self.originals(), [self.files(source) | left])
+                        self.assertEqual(self.listed(self.inbox), [])
+                step += 5
+
+    def test_a_write_to_a_dropped_file_is_never_lost(self):
+        """A program can keep a file open and write to it at any time, also much later."""
+        source = self.two_tracks()
+        tracks, other = self.files(source), {"1.flac": b"one", "2.flac": b"two"}
+        for outcome, folder, files, every in (
+            ("imported", self.inbox, tracks, 7),
+            ("under review", self.inbox, other, 3),
+            ("not valid", self.ready, other, 3),
+        ):
+            os.environ["MATCH"] = "1" if outcome == "imported" else ""
+            for stop, self.separate_mounts in (
+                (False, True),
+                (False, False),
+                (True, True),
+                (True, False),
+            ):
+                step, reached = 1, True
+                while reached:
+                    self.empty()
+                    self.put({folder / "Album" / name: files[name] for name in files})
+                    with (folder / "Album" / "2.flac").open("ab", 0) as file:
+                        if stop:
+                            reached = self.killed_before_change(step)
+                            file.write(b"late")
+                        else:
+                            reached = self.before_change(
+                                step, lambda: file.write(b"late")
+                            )
+                        for _ in range(2):
+                            self.run_pass(settle_seconds=0)
+                        file.write(b" and later")
+                        self.run_pass(settle_seconds=0)
+                    late = b"late" if reached or stop else b""
+                    found = list(self.files(self.data).values())
+                    with self.subTest(
+                        outcome,
+                        stop=stop,
+                        separate_mounts=self.separate_mounts,
+                        step=step,
+                    ):
+                        self.assertIn(files["1.flac"], found)
+                        self.assertIn(files["2.flac"] + late + b" and later", found)
+                        if outcome != "imported":
+                            self.assertEqual(len(self.listed(self.review)), 1)
+                    step += every
+
+    def test_someone_elses_file_with_the_name_of_the_originals_is_kept(self):
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        (self.inbox / ".nntune-originals").write_bytes(b"mine")
+        self.run_pass(settle_seconds=0)
+        self.assertEqual((self.inbox / ".nntune-originals").read_bytes(), b"mine")
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+        tracks = self.inbox.glob(".nntune-originals-*/Album/*.flac")
+        self.assertEqual([path.name for path in sorted(tracks)], ["1.flac", "2.flac"])
 
     def test_an_album_never_joins_a_folder_that_has_its_name(self):
         source = self.two_tracks()
@@ -677,16 +785,21 @@ class WatcherTests(unittest.TestCase):
                     self.run_pass(settle_seconds=0)
                     self.assertEqual(self.published(), [want])
                     self.assertEqual(self.entries(), entries)
-                    self.assertEqual(len(list(self.data.rglob("*.flac*"))), 3)
+                    self.assertEqual(len(self.found("*.flac*")), 3)
+                    self.assertEqual(self.originals(), [self.files(source)])
                     self.assertEqual(self.listed(self.inbox), [])
                     self.assertEqual(self.listed(self.review), [])
                 step += 1 if after == "2" else 1000  # What moved does not matter.
 
-    def albums(self, root):
-        """Every folder under root that has tracks, as the tracks that it has."""
+    def albums(self, root, originals=False):
+        """Every folder under root that has tracks, as the tracks that it has.
+
+        These are either the originals that the watcher set aside, or all others.
+        """
         folders = {}
         for path in root.rglob("*.flac"):
-            folders.setdefault(path.parent, []).append(self.track(path))
+            if (".nntune-originals" in path.parts) == originals:
+                folders.setdefault(path.parent, []).append(self.track(path))
         return sorted(sorted(tracks) for tracks in folders.values())
 
     def check_published(self):
@@ -741,8 +854,9 @@ class WatcherTests(unittest.TestCase):
                 self.run_pass(settle_seconds=0)
                 with self.subTest(restart=restart):
                     want = self.albums(first) + self.albums(second)
-                    found = self.albums(self.data)
-                    self.assertEqual(found, sorted(want))
+                    self.assertEqual(self.albums(self.data), sorted(want))
+                    kept = self.albums(self.data, originals=True)
+                    self.assertEqual(kept, sorted(want))
                     self.check_published()
                     self.assertEqual(self.listed(self.inbox), [])
 
@@ -882,25 +996,83 @@ class WatcherTests(unittest.TestCase):
         whole = {path.name: path.read_bytes() for path in second.iterdir()}
         self.assertEqual(self.files(self.review / "Album"), whole)
 
-    def test_a_link_to_an_album_is_gone_after_its_import(self):
-        outside = self.data / "outside"
-        shutil.copytree(self.two_tracks(), outside)
-        (self.inbox / "Album").symlink_to("../outside")
-        for _ in range(2):
-            self.run_pass(settle_seconds=0)
-            self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-            self.assertEqual(self.listed(self.inbox), [])
-        self.assertEqual(self.files(outside), {})
+    def test_a_folder_that_a_link_leads_to_is_never_changed(self):
+        source, outside = self.two_tracks(), self.data / "outside"
 
-    def test_a_link_to_a_folder_goes_back_to_the_inbox(self):
-        shutil.copytree(self.two_tracks(), self.inbox / "Album")
-        self.put({self.data / "scans" / "1.png": b"scan"})
-        (self.inbox / "Album" / "Scans").symlink_to("../../scans")
-        for _ in range(2):
-            self.run_pass(settle_seconds=0)
-            self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-            left = (self.inbox / "Album" / "Scans" / "1.png").read_bytes()
-            self.assertEqual(left, b"scan")
+        def state():
+            return {
+                path: (path.lstat().st_ino, path.lstat().st_mtime_ns, data)
+                for path in [outside, *outside.rglob("*")]
+                for data in [path.read_bytes() if path.is_file() else b""]
+            }
+
+        for match, separate, disc in (
+            ("1", True, False),
+            ("1", False, False),
+            ("1", True, True),
+            ("", True, False),
+            ("", False, False),
+        ):
+            os.environ["MATCH"], self.separate_mounts = match, separate
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                shutil.copytree(source, outside)
+                self.put({outside / "rip.log": b"log"})
+                files, link = self.files(outside), self.inbox / "Album"
+                if disc:
+                    shutil.copytree(source, link)
+                    (link / "CD2").symlink_to("../../outside")
+                else:
+                    link.symlink_to("../outside")
+                before = state()
+                killed = self.killed_before_change(step)
+                stopped = state()
+                with self.subTest(match=match, separate=separate, disc=disc, step=step):
+                    self.assertEqual(stopped, before)
+                    for _ in range(2):
+                        self.run_pass()
+                        self.assertEqual(state(), before)
+                        published = [["Echo 1", "Echo 2"]] if match else []
+                        self.assertEqual(self.published(), published)
+                        self.assertEqual(self.listed(self.inbox), [])
+                        review = [self.files(p) for p in self.listed(self.review)]
+                        if disc:  # The stand-in for beets skips it.
+                            files = {
+                                f"CD2/{p.name}": before[p][2]
+                                for p in before
+                                if p.suffix
+                            }
+                        self.assertEqual(review, [] if match and not disc else [files])
+                        original = self.inbox / ".nntune-originals" / "Album"
+                        target = os.readlink(original / "CD2" if disc else original)
+                        self.assertEqual(
+                            target, "../../outside" if disc else "../outside"
+                        )
+                step += 5
+
+    def test_a_link_to_a_read_only_folder_can_be_imported(self):
+        self.changes = self.changes | {"os.chmod"}
+        source, outside = self.two_tracks(), self.data / "outside"
+        for match, published in (("1", [["Echo 1", "Echo 2"]]), ("", [])):
+            os.environ["MATCH"] = match
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                shutil.copytree(source, outside)
+                for path in [*outside.iterdir(), outside]:
+                    path.chmod(0o555)
+                (self.inbox / "Album").symlink_to("../outside")
+                killed = self.killed_before_change(step)
+                with self.subTest(match=match, step=step):
+                    for _ in range(2):
+                        self.run_pass()
+                    self.assertEqual(self.published(), published)
+                    self.assertEqual(len(self.listed(self.review)), 0 if match else 1)
+                    self.assertEqual(self.files(outside), self.files(source))
+                for path in (outside, *self.data.rglob("*/")):
+                    path.chmod(0o755)
+                step += 3
 
     def test_a_loose_file_never_joins_an_album_that_has_its_name(self):
         loose = {self.inbox / "Album.flac": b"two"}
@@ -943,7 +1115,7 @@ class WatcherTests(unittest.TestCase):
             self.run_pass()
         self.assertIn(name, [path.name for path in self.review.iterdir()])
         self.assertEqual(self.audio(), [b"one", b"two"])
-        self.assertEqual(list(self.inbox.iterdir()), [])
+        self.assertEqual(self.listed(self.inbox), [])
 
     def valid_album(self):
         self.flac(self.ready / "Album" / "01.flac", 0, "TITLE=Echo", "TRACKNUMBER=1")
