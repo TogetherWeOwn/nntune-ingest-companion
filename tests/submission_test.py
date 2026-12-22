@@ -280,8 +280,8 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(row["tags"]["MUSICBRAINZ_ALBUMID"], RELEASE)
             self.assertEqual(row["tags"]["MUSICBRAINZ_TRACKID"], RECORDINGS[disc - 1])
 
-    def submit_in_child(self, reference, kill_before=None):
-        """Return True on delivery, False on a replay, None if killed.
+    def start_child(self, reference, kill_before=None):
+        """Submit in a child process.
 
         kill_before is the number of a change or the name of its audit event.
         """
@@ -313,9 +313,16 @@ class SubmissionTests(unittest.TestCase):
                 traceback.print_exc()
             finally:
                 os._exit(2)
+        return child
+
+    def wait_for_child(self, child):
+        """Return True on delivery, False on a replay, None if killed."""
         code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
         self.assertIn(code, (0, 1, -signal.SIGKILL))
         return None if code < 0 else bool(code)
+
+    def submit_in_child(self, reference, kill_before=None):
+        return self.wait_for_child(self.start_child(reference, kill_before))
 
     def test_a_kill_at_any_step_resumes_to_one_complete_submission(self):
         reference = self.tag_source()
@@ -381,10 +388,15 @@ class SubmissionTests(unittest.TestCase):
         if kind == "a copied outbox at the same path":
             shutil.copy(left / ".lock", lock)
         elif kind != "another outbox":
-            os.link(left / ".lock", lock)
+            (left / ".lock").rename(lock)
         if kind == "an earlier outbox at the same path":
             # Only the inode is the same. A new file can get that of a deleted one.
             lock.write_bytes(b"")
+
+    def end_outbox(self, left):
+        if not (left / ".lock").exists():
+            (self.outbox / ".lock").rename(left / ".lock")
+        shutil.rmtree(self.outbox)
 
     def stop_this_submission(self, reference, stage):
         """Stop at a stage. Return True if the album was delivered."""
@@ -483,9 +495,99 @@ class SubmissionTests(unittest.TestCase):
                         self.assertFalse(self.submit_in_child(reference))
                         self.check_one_complete_submission(kept)
                     shutil.rmtree(self.root / "aside", ignore_errors=True)
-                    shutil.rmtree(self.outbox, ignore_errors=True)
+                    self.end_outbox(left)
             shutil.rmtree(left)
         self.assertEqual(reference, submission.manifest(self.source))
+
+    def all_files(self):
+        """Describe every path of this test, so that any change to a file or a link shows."""
+        files = {}
+        for path in self.root.rglob("*"):
+            data = content(path) if path.is_symlink() or path.is_file() else None
+            status = path.lstat()
+            files[path] = (data, status.st_ino, status.st_nlink, status.st_mtime_ns)
+        return files
+
+    def test_a_lock_file_from_elsewhere_is_refused_and_kept(self):
+        reference = self.tag_source()
+        # Load beets once for every child.
+        submission.submit_local(self.source, reference, self.outbox)
+        shutil.rmtree(self.outbox)
+        lock, own_lock = self.outbox / ".lock", self.root / "own lock"
+        notes, empty = self.root / "notes.txt", self.root / "empty.txt"
+        missing = self.root / "missing.txt"
+        notes.write_bytes(b"unrelated")
+        empty.touch()
+        contents = {path: path.read_bytes() for path in (*self.files, notes, empty)}
+        locks = {
+            "symbolic link to a source": lambda: lock.symlink_to(self.files[0]),
+            "hard link to a source": lambda: os.link(self.files[0], lock),
+            "symbolic link to notes": lambda: lock.symlink_to(notes),
+            "hard link to notes": lambda: os.link(notes, lock),
+            "symbolic link to an empty file": lambda: lock.symlink_to(empty),
+            "hard link to an empty file": lambda: os.link(empty, lock),
+            "symbolic link to nothing": lambda: lock.symlink_to(missing),
+            "named pipe": lambda: os.mkfifo(lock),
+            "other data": lambda: lock.write_bytes(b"\xff unrelated"),
+            "an ID and other data": lambda: lock.write_bytes(b"0" * 64 + b"\n"),
+        }
+        for stage in ("first run", "resume", "replay"):
+            for kind, add_lock in locks.items():
+                with self.subTest(stage=stage, kind=kind):
+                    delivered = False
+                    if stage == "first run":
+                        self.outbox.mkdir()
+                    else:
+                        delivered = self.stop_this_submission(reference, stage)
+                        lock.rename(own_lock)
+                    add_lock()
+                    before = self.all_files()
+                    with self.assertRaisesRegex(pipeline.BadAlbum, "lock file"):
+                        submission.submit_local(self.source, reference, self.outbox)
+                    self.assertEqual(self.all_files(), before)
+
+                    lock.unlink()
+                    if own_lock.exists():
+                        own_lock.rename(lock)
+                    self.assertEqual(self.submit_in_child(reference), not delivered)
+                    self.assertFalse(self.submit_in_child(reference))
+                    self.check_one_complete_submission()
+                shutil.rmtree(self.outbox)
+                own_lock.unlink(missing_ok=True)
+                missing.unlink(missing_ok=True)
+                for path, data in contents.items():
+                    path.write_bytes(data)
+
+    def test_an_ordinary_lock_file_stays_in_use(self):
+        reference = self.tag_source()
+        lock = self.outbox / ".lock"
+        # The base version leaves an empty file.
+        for first in (b"", b"0123456789abcdef" * 4):
+            with self.subTest(first=first):
+                self.outbox.mkdir()
+                lock.write_bytes(first)
+                inode = lock.stat().st_ino
+                for delivered in (True, False):
+                    self.assertEqual(
+                        submission.submit_local(self.source, reference, self.outbox),
+                        delivered,
+                    )
+                    first = first or lock.read_bytes()
+                    self.assertRegex(first, rb"\A[0-9a-f]{64}\Z")
+                    self.assertEqual(lock.read_bytes(), first)
+                    self.assertEqual(lock.stat().st_ino, inode)
+                self.check_one_complete_submission()
+            shutil.rmtree(self.outbox)
+
+    def test_calls_at_the_same_time_make_one_delivery(self):
+        reference = self.tag_source()
+        # Load beets once for every child.
+        submission.submit_local(self.source, reference, self.outbox)
+        shutil.rmtree(self.outbox)
+        children = [self.start_child(reference) for _ in range(3)]
+        results = [self.wait_for_child(child) for child in children]
+        self.assertEqual(sorted(results), [False, False, True])
+        self.check_one_complete_submission()
 
     def test_the_pending_files_of_an_earlier_version_are_kept(self):
         reference = self.tag_source()
