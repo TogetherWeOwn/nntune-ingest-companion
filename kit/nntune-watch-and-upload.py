@@ -200,9 +200,13 @@ def set_aside(album: Path, name: str, parent: Path) -> None:
     handle, path = tempfile.mkstemp(prefix=ORIGINAL, suffix=".json", dir=parent)
     record = Path(path)
     original = add_to_name(record.with_name(f"{record.stem}-{name}"), "")
-    with open(handle, "w") as file:
-        file.write(json.dumps({"folder": original.name, "name": name}))
-    album.rename(original)
+    try:
+        with open(handle, "w") as file:
+            file.write(json.dumps({"folder": original.name, "name": name}))
+        album.rename(original)
+    except OSError:  # A full disk must not leave a record behind at each new start.
+        record.unlink()
+        raise
 
 
 def originals(root: Path) -> Set[Path]:
