@@ -1,7 +1,13 @@
+import contextlib
+import errno
 import importlib.util
 import hashlib
+import io
 import json
+import os
 import re
+import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -24,6 +30,11 @@ spec = importlib.util.spec_from_file_location(
 )
 dropbox = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dropbox)
+
+watcher = root / "kit" / "nntune-watch-and-upload.py"
+spec = importlib.util.spec_from_file_location("watch", watcher)
+watch = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watch)
 
 
 class DropboxProtocolTests(unittest.TestCase):
@@ -153,6 +164,176 @@ class DropboxProtocolTests(unittest.TestCase):
             self.assertTrue(Path(path).is_relative_to(root), path)
             self.assertTrue(Path(path).relative_to(root).parts[0].startswith("batch-"))
         self.assertEqual(batches_at_frame, [[]])
+
+
+class WatcherTests(unittest.TestCase):
+    """Runs the drop-folder pass with a beets stand-in that never finds a match."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        beet = root / "bin" / "beet"
+        beet.parent.mkdir()
+        beet.write_text("#!/bin/sh\n")
+        beet.chmod(0o755)
+        path = f"{beet.parent}{os.pathsep}{os.environ['PATH']}"
+        self.enterContext(mock.patch.dict(os.environ, PATH=path))
+        self.data = root / "data"
+        self.inbox, self.ready, self.review = (
+            self.data / name for name in ("inbox", "ready", "needs-review")
+        )
+        for folder in (self.inbox, self.ready, self.review):
+            folder.mkdir(parents=True)
+        self.enterContext(mock.patch.object(os, "rename", self.rename))
+
+    def rename(self, source, target, *, move=os.rename, **kwargs):
+        """Refuse to rename between the three folders, as Docker's separate mounts do."""
+        mounts = {
+            Path(path).relative_to(self.data).parts[0] for path in (source, target)
+        }
+        if len(mounts) > 1:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        move(source, target, **kwargs)
+
+    def run_pass(self, settle_seconds=0, validator=validator):
+        with contextlib.redirect_stdout(io.StringIO()):
+            watch.process_once(
+                self.inbox,
+                self.ready,
+                self.review,
+                watch.DEFAULT_BEETS_CONFIG,
+                validator,
+                skip_beets=False,
+                settle_seconds=settle_seconds,
+            )
+
+    def killed_before_change(self, step):
+        """Run one pass in a child process that is killed before its nth filesystem change."""
+        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir"}
+        seen = 0
+
+        def kill(event, args):
+            nonlocal seen
+            writes = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR)
+            if writes or event in changes:
+                seen += 1
+                if seen == step:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+        child = os.fork()
+        if not child:
+            try:
+                sys.addaudithook(kill)
+                self.run_pass()
+                os._exit(0)
+            finally:
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        self.assertIn(code, (0, -signal.SIGKILL))
+        return code != 0
+
+    def audio(self):
+        return sorted(
+            p.read_bytes() for p in self.data.rglob("*") if p.suffix == ".flac"
+        )
+
+    def test_a_kill_at_any_step_leaves_one_copy_under_review_with_its_reason(self):
+        tracks = {
+            "1/Echo.flac": b"one",
+            "2/Echo.flac": b"two",
+            "2/Noise.flac": b"three",
+        }
+        step = 1
+        killed = True
+        while killed:
+            for name, content in tracks.items():
+                path = self.inbox / "Album" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            killed = self.killed_before_change(step)
+            with self.subTest(step=step):
+                self.run_pass()
+                self.assertEqual(list(self.inbox.iterdir()), [])
+                (album,) = self.review.iterdir()
+                self.assertEqual(album.name, "Album")
+                self.assertEqual(
+                    {name: (album / name).read_bytes() for name in tracks}, tracks
+                )
+                self.assertEqual(self.audio(), sorted(tracks.values()))
+                self.assertIn("beets", (album / ".nntune-reason.txt").read_text())
+            for folder in (self.inbox, self.review):
+                shutil.rmtree(folder)
+                folder.mkdir()
+            step += 1
+        self.assertGreater(step, 10)
+
+    def test_loose_files_that_share_a_name_are_all_kept(self):
+        for content in (b"one", b"two", b"three"):
+            (self.inbox / "Echo.flac").write_bytes(content)
+            self.run_pass(settle_seconds=60)
+        self.run_pass()
+        self.assertEqual(self.audio(), [b"one", b"three", b"two"])
+        self.assertEqual(len(list(self.review.iterdir())), 3)
+
+    def test_different_albums_that_share_a_name_are_all_kept(self):
+        for content in (b"one", b"two", b"three"):
+            album = self.inbox / "Album"
+            album.mkdir()
+            (album / "01.flac").write_bytes(content)
+            self.run_pass()
+        self.assertEqual(self.audio(), [b"one", b"three", b"two"])
+        self.assertEqual(len(list(self.review.iterdir())), 3)
+
+    def valid_album(self):
+        track = self.ready / "Album" / "01.flac"
+        track.parent.mkdir()
+        raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
+        subprocess.run(
+            ["flac", "-s", *raw.split(), "--sample-rate=8000", "-", "-o", track],
+            input=bytes(1600),
+            check=True,
+        )
+        tags = ("TITLE=Echo", "ALBUM=Test", "ARTIST=Alice", "TRACKNUMBER=1")
+        subprocess.run(
+            ["metaflac", *(f"--set-tag={tag}" for tag in tags), track], check=True
+        )
+        return track.parent
+
+    def test_loose_files_in_ready_do_not_move_the_albums_beside_them(self):
+        album = self.valid_album()
+        (self.ready / "loose.flac").write_bytes(b"one")
+        for _ in range(2):
+            self.run_pass()
+        self.assertTrue((album / "nntune-manifest.json").is_file())
+        self.assertTrue((self.ready / "loose.flac").is_file())
+        self.assertEqual(list(self.review.iterdir()), [])
+
+    def test_an_interrupted_validation_never_leaves_a_partial_manifest(self):
+        album = self.valid_album()
+        # Writes half a manifest where the real validator would, then dies with the watcher.
+        killed = self.data.parent / "killed.py"
+        killed.write_text(
+            "import os, signal, sys\n"
+            "from pathlib import Path\n"
+            "*_, album = args = sys.argv\n"
+            "at = args.index('--manifest') + 1 if '--manifest' in args else None\n"
+            "Path(args[at] if at else album + '/nntune-manifest.json').write_text('{')\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n"
+        )
+        child = os.fork()
+        if not child:
+            try:
+                self.run_pass(validator=killed)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitpid(child, 0)[1], signal.SIGKILL)
+        self.run_pass()
+        manifest = json.loads((album / "nntune-manifest.json").read_text())
+        self.assertEqual(manifest["track_count"], 1)
+        self.assertEqual(
+            {path.name for path in album.iterdir()}, {"01.flac", "nntune-manifest.json"}
+        )
 
 
 class ValidatorTests(unittest.TestCase):
