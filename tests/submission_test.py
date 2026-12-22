@@ -1,9 +1,12 @@
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -192,6 +195,12 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(writes.call_count, 1)
         self.assertFalse(submit())
         self.assertEqual(reference, submission.manifest(self.source))
+        self.check_one_complete_submission()
+
+    def check_one_complete_submission(self):
+        self.assertEqual(
+            {path.name for path in self.outbox.iterdir()}, {".lock", RELEASE}
+        )
         result = json.loads((self.target / "nntune-manifest.json").read_text())
         for disc, (source, row) in enumerate(
             zip(self.files, result["tracks"], strict=True), 1
@@ -204,6 +213,62 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual((row["disc_number"], row["track_number"]), (disc, 1))
             self.assertEqual(row["tags"]["MUSICBRAINZ_ALBUMID"], RELEASE)
             self.assertEqual(row["tags"]["MUSICBRAINZ_TRACKID"], RECORDINGS[disc - 1])
+
+    def submit_in_child(self, reference, kill_before=None):
+        """Return True on delivery, False on a replay, None if killed before that change."""
+        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "shutil.copyfile"}
+        seen = 0
+
+        def kill(event, args):
+            nonlocal seen
+            writes = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR)
+            if writes or event in changes:
+                seen += 1
+                if seen == kill_before:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+        child = os.fork()
+        if not child:
+            try:
+                sys.addaudithook(kill)
+                os._exit(submission.submit_local(self.source, reference, self.outbox))
+            except Exception:
+                traceback.print_exc()
+            finally:
+                os._exit(2)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        self.assertIn(code, (0, 1, -signal.SIGKILL))
+        return None if code < 0 else bool(code)
+
+    def test_a_kill_at_any_step_resumes_to_one_complete_submission(self):
+        reference = self.tag_source()
+        # The uninterrupted control also loads beets once for every child.
+        submission.submit_local(self.source, reference, self.outbox)
+        self.check_one_complete_submission()
+        shutil.rmtree(self.outbox)
+        step = 1
+        while self.submit_in_child(reference, step) is None:
+            with self.subTest(step=step):
+                self.submit_in_child(reference)
+                self.assertFalse(self.submit_in_child(reference))
+                self.check_one_complete_submission()
+            shutil.rmtree(self.outbox)
+            step += 1
+        self.assertGreater(step, 20)
+        self.assertEqual(reference, submission.manifest(self.source))
+
+    def test_a_refused_album_can_be_submitted_after_its_missing_disc_is_added(self):
+        reference = self.tag_source()
+        second = self.files[1].read_bytes()
+        self.files[1].unlink()
+        with self.assertRaisesRegex(pipeline.BadAlbum, "missing"):
+            submission.submit_local(
+                self.source, submission.manifest(self.source), self.outbox
+            )
+        self.assertFalse(self.target.exists())
+        self.files[1].write_bytes(second)
+        self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
+        self.check_one_complete_submission()
 
 
 if __name__ == "__main__":
