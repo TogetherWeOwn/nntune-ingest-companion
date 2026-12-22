@@ -45,9 +45,9 @@ Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
 
-If the watcher stops while it moves an album to `music/needs-review/`, it finishes the move after it starts again. beets works in a hidden folder, so an album appears in `music/ready/` only when it is complete. If the watcher stops before that, it puts the tracks back in `music/inbox/` and starts over. An album never joins a folder that is already there. If its name is taken, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
+If the watcher stops while it moves an album to `music/needs-review/`, it finishes the move after it starts again. beets works in a hidden folder and on a copy of its library, so an album appears in `music/ready/` and in your beets library only when it is complete and valid. If the watcher stops before that, it puts the tracks back in `music/inbox/`. It tries again once they have been still for 5 seconds, which can take a second run with `--once`. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
 
-### 3. Run directly without Docker (Linux/macOS with `flac`, `metaflac`, `fpcalc`, and `beets` 2.10 or newer installed)
+### 3. Run directly without Docker (Linux/macOS with `flac`, `metaflac`, `fpcalc`, and `beets` installed)
 One-off validation + duplicate-tag repair on an already tagged album folder:
 ```bash
 python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
@@ -60,5 +60,7 @@ python3 nntune-watch-and-upload.py \
   --beets-config ./beets-config.yaml \
   --once
 ```
+
+The watcher does not support the beets settings `duplicate_action: remove`, `merge` and `upgrade`. With those, every album goes to `music/needs-review/`.
 
 Validated albums stay in `music/ready/` with their manifest. Publishing to NNTune waits for its ingest API.
