@@ -892,6 +892,16 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.listed(self.inbox), [])
         self.assertEqual(self.files(outside), {})
 
+    def test_a_link_to_a_folder_goes_back_to_the_inbox(self):
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        self.put({self.data / "scans" / "1.png": b"scan"})
+        (self.inbox / "Album" / "Scans").symlink_to("../../scans")
+        for _ in range(2):
+            self.run_pass(settle_seconds=0)
+            self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+            left = (self.inbox / "Album" / "Scans" / "1.png").read_bytes()
+            self.assertEqual(left, b"scan")
+
     def test_a_loose_file_never_joins_an_album_that_has_its_name(self):
         loose = {self.inbox / "Album.flac": b"two"}
         album = {self.inbox / "Album" / "Album.flac": b"one"}
