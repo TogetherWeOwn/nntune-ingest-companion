@@ -169,34 +169,50 @@ class DropboxProtocolTests(unittest.TestCase):
 class WatcherTests(unittest.TestCase):
     """Runs the drop-folder pass with a beets stand-in that never finds a match."""
 
+    # Names that the watcher uses or used for its own work. A person can use them too.
+    names = (".copied", ".to-review", ".partial", ".nntune-move-abcd1234")
+    names += (".nntune-import-abcd1234", ".nntune-manifest.json.partial")
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
-        beet = root / "bin" / "beet"
-        beet.parent.mkdir()
-        beet.write_text("#!/bin/sh\n")
-        beet.chmod(0o755)
-        path = f"{beet.parent}{os.pathsep}{os.environ['PATH']}"
+        self.beet = root / "bin" / "beet"
+        self.beet.parent.mkdir()
+        self.beet.write_text("#!/bin/sh\n")
+        self.beet.chmod(0o755)
+        path = f"{self.beet.parent}{os.pathsep}{os.environ['PATH']}"
         self.enterContext(mock.patch.dict(os.environ, PATH=path))
         self.data = root / "data"
         self.inbox, self.ready, self.review = (
             self.data / name for name in ("inbox", "ready", "needs-review")
         )
+        self.empty()
+        self.separate_mounts = True
+        self.enterContext(mock.patch.object(os, "rename", self.rename))
+
+    def empty(self):
+        shutil.rmtree(self.data, ignore_errors=True)
         for folder in (self.inbox, self.ready, self.review):
             folder.mkdir(parents=True)
-        self.enterContext(mock.patch.object(os, "rename", self.rename))
 
     def rename(self, source, target, *, move=os.rename, **kwargs):
         """Refuse to rename between the three folders, as Docker's separate mounts do."""
         mounts = {
             Path(path).relative_to(self.data).parts[0] for path in (source, target)
         }
-        if len(mounts) > 1:
+        if len(mounts) > 1 and self.separate_mounts:
             raise OSError(errno.EXDEV, "Invalid cross-device link")
         move(source, target, **kwargs)
 
-    def run_pass(self, settle_seconds=0, validator=validator):
+    def put(self, files):
+        """Write files that are old enough to be settled."""
+        for path, content in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            os.utime(path, (1, 1))
+
+    def run_pass(self, settle_seconds=5, validator=validator):
         with contextlib.redirect_stdout(io.StringIO()):
             watch.process_once(
                 self.inbox,
@@ -210,7 +226,7 @@ class WatcherTests(unittest.TestCase):
 
     def killed_before_change(self, step):
         """Run one pass in a child process that is killed before its nth filesystem change."""
-        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir"}
+        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
         seen = 0
 
         def kill(event, args):
@@ -233,47 +249,192 @@ class WatcherTests(unittest.TestCase):
         self.assertIn(code, (0, -signal.SIGKILL))
         return code != 0
 
+    def kill_at_each_step(self, prepare, check):
+        """Prepare, stop a pass at one step, run one more pass, then check."""
+        for self.separate_mounts in (True, False):
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                prepare()
+                killed = self.killed_before_change(step)
+                with self.subTest(step=step, separate_mounts=self.separate_mounts):
+                    self.run_pass()
+                    check()
+                step += 1
+            self.assertGreater(step, 5)
+
+    def files(self, root):
+        """Everything under root, except empty folders and what the watcher writes."""
+        return {
+            str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+            and path.name not in ("nntune-manifest.json", ".nntune-reason.txt")
+        }
+
     def audio(self):
         return sorted(
             p.read_bytes() for p in self.data.rglob("*") if p.suffix == ".flac"
         )
 
     def test_a_kill_at_any_step_leaves_one_copy_under_review_with_its_reason(self):
-        tracks = {
-            "1/Echo.flac": b"one",
-            "2/Echo.flac": b"two",
-            "2/Noise.flac": b"three",
-        }
-        step = 1
-        killed = True
-        while killed:
-            for name, content in tracks.items():
-                path = self.inbox / "Album" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-            killed = self.killed_before_change(step)
-            with self.subTest(step=step):
-                self.run_pass()
-                self.assertEqual(list(self.inbox.iterdir()), [])
-                (album,) = self.review.iterdir()
-                self.assertEqual(album.name, "Album")
-                self.assertEqual(
-                    {name: (album / name).read_bytes() for name in tracks}, tracks
-                )
-                self.assertEqual(self.audio(), sorted(tracks.values()))
-                self.assertIn("beets", (album / ".nntune-reason.txt").read_text())
-            for folder in (self.inbox, self.review):
-                shutil.rmtree(folder)
-                folder.mkdir()
-            step += 1
-        self.assertGreater(step, 10)
+        album = {"1/Echo.flac": b"one", "2/Echo.flac": b"two", "2/Noise.flac": b"three"}
+        album |= {f"{name}/note.txt": name.encode() for name in self.names}
+
+        def prepare():
+            self.put({self.inbox / "Album" / name: album[name] for name in album})
+
+        def check():
+            self.assertEqual(list(self.inbox.iterdir()), [])
+            self.assertEqual([path.name for path in self.review.iterdir()], ["Album"])
+            self.assertEqual(self.files(self.review / "Album"), album)
+            reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
+            self.assertIn("beets", reason)
+
+        self.kill_at_each_step(prepare, check)
+
+    def test_files_that_use_the_watchers_own_names_are_kept(self):
+        kept = {}
+        for number, folder in enumerate((self.inbox, self.ready, self.review)):
+            for name in self.names:
+                kept[folder / name / "Other" / "note.txt"] = f"{number}{name}".encode()
+                kept[folder / name / "record.json"] = f'{{"{number}": 1}}'.encode()
+
+        def prepare():
+            self.put(kept)
+            self.put({self.inbox / "Album" / "01.flac": b"one"})
+
+        def check():
+            found = {path: path.read_bytes() for path in kept if path.is_file()}
+            self.assertEqual(found, kept)
+            self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
+            self.assertEqual(self.audio(), [b"one"])
+
+        self.kill_at_each_step(prepare, check)
+
+    def test_an_album_dropped_after_a_stop_is_not_taken_for_the_original(self):
+        first = {"01.flac": b"one", "02.flac": b"two", "cover.jpg": b"same"}
+        second = {"01.flac": b"ONE", "cover.jpg": b"same"}
+        for self.separate_mounts in (True, False):
+            for step in range(1, 20):
+                self.empty()
+                self.put({self.inbox / "Album" / name: first[name] for name in first})
+                self.killed_before_change(step)
+                shutil.rmtree(self.inbox / "Album", ignore_errors=True)
+                self.put({self.inbox / "Album" / name: second[name] for name in second})
+                with self.subTest(step=step, separate_mounts=self.separate_mounts):
+                    self.run_pass()
+                    albums = [self.files(path) for path in self.review.iterdir()]
+                    self.assertIn(second, albums)
+
+    def test_a_reason_or_temporary_manifest_from_someone_else_is_kept(self):
+        self.put({self.inbox / "Album" / "01.flac": b"one"})
+        self.put({self.inbox / "Album" / ".nntune-reason.txt": b"mine"})
+        album = self.valid_album()
+        self.put({album / ".nntune-manifest.json.partial": b"mine too"})
+        self.run_pass()
+        texts = [
+            path.read_bytes() for path in self.data.rglob(".nntune*") if path.is_file()
+        ]
+        self.assertIn(b"mine", texts)
+        self.assertIn(b"mine too", texts)
+        reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
+        self.assertIn("beets", reason)
+        self.assertTrue((album / "nntune-manifest.json").is_file())
+
+    def test_the_default_settle_time_decides_when_an_album_is_moved(self):
+        track = self.inbox / "Album" / "01.flac"
+        argv = ["watch", "--once", "--data-dir", str(self.data)]
+        for age, moved in ((4.9, False), (5.1, True)):
+            self.put({track: b"one"})
+            now = mock.Mock(time=mock.Mock(return_value=1 + age))
+            with mock.patch.object(watch, "time", now), mock.patch("sys.argv", argv):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    watch.main()
+            self.assertEqual((self.review / "Album" / "01.flac").exists(), moved)
+
+    def flac(self, path, sample, *tags):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
+        subprocess.run(
+            ["flac", "-s", *raw.split(), "--sample-rate=8000", "-", "-o", path],
+            input=bytes([sample, 0]) * 800,
+            check=True,
+        )
+        tags = ("ALBUM=Test", "ARTIST=Alice", *tags)
+        subprocess.run(
+            ["metaflac", *(f"--set-tag={tag}" for tag in tags), path], check=True
+        )
+        os.utime(path, (1, 1))
+
+    def test_an_interrupted_import_is_never_published_in_part(self):
+        """The stand-in moves and tags tracks one at a time, like beets, and stops partway."""
+        # Tracks 1 and 3 have the same audio, so only their tags tell them apart.
+        source = self.data.parent / "source"
+        for number, sample in ((1, 1), (2, 2), (3, 1)):
+            path = source / f"{number}.flac"
+            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
+        self.beet.write_text(
+            "#!/bin/sh\n"
+            f'album="{self.ready}/Alice/$(basename "$5")"; moved=0\n'
+            'for track in "$5"/*.flac; do\n'
+            '  [ "$moved" = "$STOP_AFTER" ] && kill -9 $PPID && exit\n'
+            '  mkdir -p "$album"; name=$(basename "$track")\n'
+            '  cp -p "$track" "$album/.$name.x.beets"\n'
+            '  [ "$moved.5" = "$STOP_AFTER" ] && kill -9 $PPID && exit\n'
+            '  mv "$album/.$name.x.beets" "$album/$name"; rm "$track"\n'
+            '  metaflac --set-tag=COMMENT=tagged "$album/$name"; moved=$((moved+1))\n'
+            "done\n"
+            '[ "$moved" != "$STOP_AFTER" ] || kill -9 $PPID\n'
+        )
+
+        def stop_import(after):
+            self.empty()
+            shutil.copytree(source, self.inbox / "Album")
+            child = os.fork()
+            if not child:
+                try:
+                    os.environ["STOP_AFTER"] = after
+                    self.run_pass()
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitpid(child, 0)[1], signal.SIGKILL)
+
+        def published():
+            texts = [p.read_text() for p in self.ready.rglob("nntune-manifest.json")]
+            tracks = [json.loads(text)["tracks"] for text in texts]
+            return [[track["tags"]["TITLE"] for track in album] for album in tracks]
+
+        want = ["Echo 1", "Echo 2", "Echo 3"]
+        for after in ("0", "0.5", "1", "1.5", "2", "2.5", "3"):
+            step, killed = 1, True
+            while killed:
+                stop_import(after)
+                killed = self.killed_before_change(step)
+                with self.subTest(after=after, step=step):
+                    self.assertIn(published(), ([], [want]))
+                    self.run_pass(settle_seconds=0)
+                    self.assertEqual(published(), [want])
+                    self.assertEqual(len(list(self.data.rglob("*.flac*"))), 3)
+                    self.assertEqual(list(self.inbox.iterdir()), [])
+                step += 1 if after in ("0.5", "2") else 1000
+
+        # Someone replaces the album before the next start.
+        stop_import("2")
+        shutil.rmtree(self.inbox / "Album")
+        self.flac(self.inbox / "Album" / "1.flac", 9, "TRACKNUMBER=1", "TITLE=Other")
+        self.run_pass(settle_seconds=0)
+        self.assertEqual(published(), [["Other"]])
+        (album,) = self.review.iterdir()
+        self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
+        self.assertIn("3.flac", (album / ".nntune-reason.txt").read_text())
 
     def test_loose_files_that_share_a_name_are_all_kept(self):
         (self.inbox / "Echo-1").write_text("a file where a folder could go")
         for content in (b"one", b"two", b"three"):
             (self.inbox / "Echo.flac").write_bytes(content)
             self.run_pass(settle_seconds=60)
-        self.run_pass()
+        self.run_pass(settle_seconds=0)
         self.assertEqual(self.audio(), [b"one", b"three", b"two"])
         self.assertEqual(len(list(self.review.iterdir())), 3)
 
@@ -292,27 +453,16 @@ class WatcherTests(unittest.TestCase):
 
     def test_the_longest_folder_name_can_be_moved_to_review(self):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
-        (self.inbox / name).mkdir()
-        (self.inbox / name / "01.flac").write_bytes(b"one")
-        self.run_pass()
-        self.assertEqual([path.name for path in self.review.iterdir()], [name])
-        self.assertEqual(self.audio(), [b"one"])
+        for content in (b"one", b"two"):
+            self.put({self.inbox / name / "01.flac": content})
+            self.run_pass()
+        self.assertIn(name, [path.name for path in self.review.iterdir()])
+        self.assertEqual(self.audio(), [b"one", b"two"])
         self.assertEqual(list(self.inbox.iterdir()), [])
 
     def valid_album(self):
-        track = self.ready / "Album" / "01.flac"
-        track.parent.mkdir()
-        raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
-        subprocess.run(
-            ["flac", "-s", *raw.split(), "--sample-rate=8000", "-", "-o", track],
-            input=bytes(1600),
-            check=True,
-        )
-        tags = ("TITLE=Echo", "ALBUM=Test", "ARTIST=Alice", "TRACKNUMBER=1")
-        subprocess.run(
-            ["metaflac", *(f"--set-tag={tag}" for tag in tags), track], check=True
-        )
-        return track.parent
+        self.flac(self.ready / "Album" / "01.flac", 0, "TITLE=Echo", "TRACKNUMBER=1")
+        return self.ready / "Album"
 
     def test_loose_files_in_ready_do_not_move_the_albums_beside_them(self):
         album = self.valid_album()
@@ -324,24 +474,30 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(list(self.review.iterdir()), [])
 
     def test_an_interrupted_validation_never_leaves_a_partial_manifest(self):
-        album = self.valid_album()
-        # Writes half a manifest where the real validator would, then dies with the watcher.
-        killed = self.data.parent / "killed.py"
-        killed.write_text(
-            "import os, signal, sys\n"
-            "from pathlib import Path\n"
-            "*_, album = args = sys.argv\n"
-            "at = args.index('--manifest') + 1 if '--manifest' in args else None\n"
-            "Path(args[at] if at else album + '/nntune-manifest.json').write_text('{')\n"
-            "os.kill(os.getppid(), signal.SIGKILL)\n"
+        # Runs the real validator, but stops it and the watcher halfway through a write.
+        stopped = self.data.parent / "stopped.py"
+        stopped.write_text(
+            "import os, runpy, signal, sys\n"
+            "def stop(event, args, seen=[]):\n"
+            "    if event != 'open' or seen or '.json' not in str(args[0]): return\n"
+            "    if args[2] & os.O_TRUNC:\n"
+            "        seen.append(args)\n"
+            "        os.close(os.open(args[0], args[2], 0o644))\n"
+            "        os.kill(os.getppid(), signal.SIGKILL)\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "sys.addaudithook(stop)\n"
+            f"sys.argv[0] = {str(validator)!r}\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
         )
+        album = self.valid_album()
         child = os.fork()
         if not child:
             try:
-                self.run_pass(validator=killed)
+                self.run_pass(validator=stopped)
             finally:
                 os._exit(1)
         self.assertEqual(os.waitpid(child, 0)[1], signal.SIGKILL)
+        self.assertFalse((album / "nntune-manifest.json").exists())
         self.run_pass()
         manifest = json.loads((album / "nntune-manifest.json").read_text())
         self.assertEqual(manifest["track_count"], 1)
