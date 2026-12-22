@@ -18,6 +18,17 @@ import submission
 
 RELEASE = fixture.RELEASES[0]
 RECORDINGS = fixture.REPEATED_RECORDINGS
+# The release has two tracks, so 002.flac is an extra position.
+WORKING_NAMES = (
+    "000.flac",
+    "001.flac",
+    "002.flac",
+    "000.part",
+    "beets.db",
+    "sources.json",
+    "nntune-manifest.json",
+    "notes.txt",
+)
 
 
 def pcm(path):
@@ -198,15 +209,26 @@ class SubmissionTests(unittest.TestCase):
         self.check_one_complete_submission()
 
     def add_unrelated_files(self):
-        """Put files that submit_local did not make beside and inside everything it made."""
+        """Put files that submit_local did not make beside and inside everything it left.
+
+        Inside, they take every file name that it uses. One replaces the first track.
+        """
         pending = self.outbox / f".{RELEASE}.pending"
         pending.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(self.files[0].read_bytes()).hexdigest()
-        folders = [pending, *(p for p in pending.rglob("*") if p.is_dir())]
+        inside = [
+            folder / name
+            for folder in self.outbox.rglob("*")
+            if folder.is_dir() and not folder.is_relative_to(self.target)
+            for name in WORKING_NAMES
+            if name == "000.flac" or not os.path.lexists(folder / name)
+            # There it stops the resume, which has its own test.
+            if folder / name != pending / "sources.json"
+        ]
         kept = {
             path: f"unrelated {path.name}".encode()
             for path in (
-                *(folder / "notes.txt" for folder in folders),
+                *inside,
                 pending / "bonus.flac",
                 pending / "sources.json.bak",
                 pending / f"{digest}.flac.bak",
@@ -217,6 +239,7 @@ class SubmissionTests(unittest.TestCase):
         }
         for path, data in kept.items():
             path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
             path.write_bytes(data)
         return kept
 
@@ -246,7 +269,15 @@ class SubmissionTests(unittest.TestCase):
 
     def submit_in_child(self, reference, kill_before=None):
         """Return True on delivery, False on a replay, None if killed before that change."""
-        changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "shutil.copyfile"}
+        changes = {
+            "os.mkdir",
+            "os.symlink",
+            "os.link",
+            "os.rename",
+            "os.remove",
+            "os.rmdir",
+            "shutil.copyfile",
+        }
         seen = 0
 
         def kill(event, args):
@@ -296,11 +327,23 @@ class SubmissionTests(unittest.TestCase):
             submission.submit_local(
                 self.source, submission.manifest(self.source), self.outbox
             )
-        self.assertFalse(self.target.exists())
+        self.assertEqual([path.name for path in self.outbox.iterdir()], [".lock"])
         kept = self.add_unrelated_files()
         self.files[1].write_bytes(second)
         self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
         self.check_one_complete_submission(kept)
+
+    def test_prepared_tracks_are_refused_without_their_source_list(self):
+        reference = self.tag_source()
+        self.interrupt_after_first_track(reference)
+        pinned = self.outbox / f".{RELEASE}.pending" / "sources.json"
+        sources = pinned.read_bytes()
+        pinned.unlink()
+        with self.assertRaises(pipeline.BadAlbum):
+            submission.submit_local(self.source, reference, self.outbox)
+        pinned.write_bytes(sources)
+        self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
+        self.check_one_complete_submission()
 
     def test_a_file_under_a_submission_name_is_kept_when_its_content_differs(self):
         reference = self.tag_source()
@@ -314,13 +357,27 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(pinned.read_bytes(), b"unrelated")
 
         pinned.unlink()
+        self.interrupt_after_first_track(reference)
+        (checkpoint,) = pending.glob("*.flac")
+        checkpoint.unlink()
+        digest = reference["tracks"][0]["content_sha256"]
+        own_digest = hashlib.sha256(b"unrelated").hexdigest()
+        changed = {
+            # The right audio with other tags, then a digest that matches other content.
+            checkpoint: self.files[0].read_bytes(),
+            pending / f"{digest}.{'0' * 64}.{own_digest}.flac": b"unrelated",
+        }
+        for path, data in changed.items():
+            path.write_bytes(data)
+            with self.assertRaises(pipeline.BadAlbum):
+                submission.submit_local(self.source, reference, self.outbox)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(path.read_bytes(), data)
+            path.unlink()
+
         self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
         pending.mkdir()
-        digest = reference["tracks"][0]["content_sha256"]
-        kept = {
-            pinned: b"unrelated",
-            pending / f"{digest}.{'0' * 64}.{'1' * 64}.flac": b"unrelated",
-        }
+        kept = {pinned: b"unrelated", **changed}
         for path, data in kept.items():
             path.write_bytes(data)
         self.assertFalse(submission.submit_local(self.source, reference, self.outbox))
