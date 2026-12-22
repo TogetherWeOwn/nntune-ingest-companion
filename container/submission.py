@@ -100,17 +100,17 @@ def is_copy(path, digest):
     )
 
 
-def is_checkpoint(path, original):
-    """Check that a file has its own digest in its name and holds the audio of the original."""
-    named = CHECKPOINT.fullmatch(path.name)
+def is_prepared(path, digest, original):
+    """Check that a file has this digest and holds the audio of the original."""
     try:
-        return (
-            named is not None
-            and is_copy(path, named["prepared"])
-            and audio_sha256(path) == audio_sha256(original)
-        )
-    except ValueError:  # Not a FLAC file.
+        return is_copy(path, digest) and audio_sha256(path) == audio_sha256(original)
+    except (OSError, ValueError):  # Unreadable or not a FLAC file.
         return False
+
+
+def is_checkpoint(path, original):
+    named = CHECKPOINT.fullmatch(path.name)
+    return named is not None and is_prepared(path, named["prepared"], original)
 
 
 def source_list(reference):
@@ -121,6 +121,13 @@ def source_list(reference):
 def is_pinned(pending, reference):
     sources = hashlib.sha256(source_list(reference)).hexdigest()
     return is_copy(pending / "sources.json", sources)
+
+
+def staged_name(listing, target, reference):
+    """Tie a staged album to its manifest, its exact sources and its place of delivery."""
+    parts = (os.fsencode(target), source_list(reference), listing)
+    digests = b"".join(hashlib.sha256(part).digest() for part in parts)
+    return hashlib.sha256(digests).hexdigest() + ".album"
 
 
 def resume_track(item, picture, pending, reference):
@@ -169,21 +176,30 @@ def remove_if_empty(folder):
         folder.rmdir()
 
 
-def clear_work(outbox, release):
-    """Delete what runs left in their working folders, if the content proves it is theirs."""
-    for work in own_folders(outbox, rf"\.{release}\.[0-9a-f]{{16}}\.work"):
+def is_staged(album, target, reference):
+    listing = album / MANIFEST
+    return (
+        listing.is_file()
+        and not listing.is_symlink()
+        and album.name == staged_name(listing.read_bytes(), target, reference)
+    )
+
+
+def clear_work(target, source, reference):
+    """Delete what runs of this submission left in their working folders."""
+    for work in own_folders(target.parent, rf"\.{target.name}\.[0-9a-f]{{16}}\.work"):
         for album in own_folders(work, rf"{HASH}\.album"):
-            # The folder name is the digest of the manifest, which has the digest of each track.
-            if is_copy(album / MANIFEST, album.stem):
-                for path, digest in listed_tracks(album):
-                    if is_copy(path, digest):
+            if is_staged(album, target, reference):
+                for original, (path, digest) in zip(
+                    reference["tracks"], listed_tracks(album), strict=True
+                ):
+                    if is_prepared(path, digest, source / original["filename"]):
                         path.unlink()
                 (album / MANIFEST).unlink()
             remove_if_empty(album)
+        own_link = rf"{re.escape(str(work))}/[./]+/proc/\d+/fd/\d+"
         for path in work.glob("*.flac"):
-            if path.is_symlink() and re.fullmatch(
-                r"/proc/\d+/fd/\d+", os.readlink(path)
-            ):
+            if path.is_symlink() and re.fullmatch(own_link, os.readlink(path)):
                 path.unlink()
         remove_if_empty(work)
 
@@ -212,7 +228,9 @@ def prepare_album(source, reference, work, target, write_track):
             with (source / row["filename"]).open("rb") as original:
                 shutil.copyfileobj(original, copy)
             copy.flush()
-            path.symlink_to(f"/proc/{os.getpid()}/fd/{copy.fileno()}")
+            # The path starts at the working folder, so cleanup can tell whose link it is.
+            opened_file = f"/proc/{os.getpid()}/fd/{copy.fileno()}"
+            path.symlink_to(work / os.path.relpath(opened_file, work))
             if compute_sha256_and_size(path)[0] != row["content_sha256"]:
                 raise BadAlbum("Source changed during preparation.")
 
@@ -227,7 +245,7 @@ def prepare_album(source, reference, work, target, write_track):
         output = check_output(source, reference, work)
         output["album_dir"] = str(target)
         listing = (json.dumps(output, indent=2) + "\n").encode()
-        album = work / f"{hashlib.sha256(listing).hexdigest()}.album"
+        album = work / staged_name(listing, target, reference)
         album.mkdir()
         save(BytesIO(listing), album / MANIFEST)
         for path, digest in listed_tracks(album):
@@ -256,7 +274,7 @@ def submit_local(source, reference, outbox):
             if check_output(source, reference, target) != saved:
                 raise BadAlbum("The submitted album has changed.")
             # An interruption after delivery can leave the prepared copies behind.
-            clear_work(outbox, release)
+            clear_work(target, source, reference)
             clear_pending(pending, source, reference)
             return False
 
@@ -276,6 +294,6 @@ def submit_local(source, reference, outbox):
             album = prepare_album(source, reference, work, target, write_track)
             album.rename(target)
         finally:
-            clear_work(outbox, release)
+            clear_work(target, source, reference)
         clear_pending(pending, source, reference)
         return True
