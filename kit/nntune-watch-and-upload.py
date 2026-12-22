@@ -19,7 +19,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, IO, Iterator, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
@@ -29,7 +29,7 @@ REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
-ORIGINALS = ".nntune-originals"
+ORIGINAL = ".nntune-original-"
 FIELDS = {
     MOVE: {"folder", "away", "name", "source", "reason"},
     IMPORT: {"folder", "away", "name"},
@@ -131,8 +131,8 @@ def wait_for_lock(file: IO[str]) -> None:
 
 
 def end_work(work: Work) -> None:
-    names = ("copy", "reason", "move.json", "library.json", "library.db", "files.json")
-    for name in names:
+    names = ("copy", "reason", "link", "loose", "move.json", "library.json")
+    for name in (*names, "library.db", "files.json"):
         delete_copy(work.folder / name)
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
@@ -190,19 +190,70 @@ def delete_copy(copy: Path) -> None:
             entry.unlink()
 
 
-def set_aside(album: Path, parent: Path, name: str) -> None:
+def set_aside(album: Path, name: str, parent: Path) -> None:
     """Keep what someone dropped, once the watcher has its own copy.
 
     A program can have a file open and write to it at any time. No check and no pause can
     rule that out. After a rename such a write is still kept, but not after a deletion.
+    The album stays in the folder that it came from, so that its relative links still work.
     """
+    handle, path = tempfile.mkstemp(prefix=ORIGINAL, suffix=".json", dir=parent)
+    record = Path(path)
+    original = add_to_name(record.with_name(f"{record.stem}-{name}"), "")
+    with open(handle, "w") as file:
+        file.write(json.dumps({"folder": original.name, "name": name}))
+    album.rename(original)
 
-    def used(path: Path) -> bool:  # Someone else can have a file or link there.
-        return os.path.lexists(path) and (path.is_symlink() or not path.is_dir())
 
-    originals = free_path(parent / ORIGINALS, used)
-    originals.mkdir(exist_ok=True)
-    album.rename(free_path(originals / name))
+def originals(root: Path) -> Set[Path]:
+    """List the albums under root that the watcher set aside.
+
+    Someone can use the same names, so a name does not show that. The record does.
+    """
+    found = set()
+    for record in root.rglob(f"{ORIGINAL}????????.json"):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            original = record.with_name(json.loads(record.read_text())["folder"])
+            if original.name.startswith(f"{record.stem}-"):
+                found.add(original)
+    return found
+
+
+def moved_link(link: str, inside: Path, old: Path, new: Path) -> str:
+    """Return what a link at inside must say after its album moved from old to new."""
+    base, rest = (old / inside).parent, list(Path(link).parts)
+    if not os.path.isabs(link):
+        if rest[:1] != [".."]:
+            return link
+        while rest[:1] == [".."]:
+            base = base.parent
+            del rest[0]
+        if base.is_relative_to(old):
+            return link
+    target, start = base.joinpath(*rest), (new / inside).parent
+    for path in (target, *target.parents):  # It can use the old name of its own album.
+        if path.name == old.name and path.parent.resolve() == old.parent:
+            return os.path.relpath(new / target.relative_to(path), start)
+    if os.path.isabs(link) or old.parent == new.parent:
+        return link
+    return os.path.join(os.path.relpath(base, start), *rest)
+
+
+def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
+    """Let each link in an album that moves from old to new lead to the same file as before.
+
+    Otherwise it could lead to a file of another album.
+    """
+    old, new = (path.parent.resolve() / path.name for path in (old, new))
+    for link in entries(album):
+        if link == album or not link.is_symlink():
+            continue
+        before = os.readlink(link)
+        after = moved_link(before, link.relative_to(album), old, new)
+        if after != before:
+            spare.unlink(missing_ok=True)
+            spare.symlink_to(after)
+            spare.replace(link)
 
 
 def copy_album(source: Path, copy: Path) -> bool:
@@ -220,33 +271,36 @@ def finish_move(work: Work) -> bool:
     """Carry on from any step. The folder has the album once it has all of it."""
     source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
     taken, album = work.away / "album", work.folder / "album"
+    target = work.folder.parent / work.record["name"]
     if os.path.lexists(taken) and not os.path.lexists(album):
-        original, copy = taken, work.folder / "copy"
+        original, old, copy = taken, source, work.folder / "copy"
         if taken.is_symlink():  # Work on the album must not change what it leads to.
-            original = (source.parent / os.readlink(taken)).resolve()
-        else:
+            original = old = (source.parent / os.readlink(taken)).resolve()
+        keep_links(taken, source, source, work.away / "link")
+        if not any(entry.is_symlink() for entry in entries(taken)):
             try:
                 taken.rename(album)
             except OSError as error:  # Docker mounts each folder separately.
                 if error.errno != errno.EXDEV:
                     raise
         if os.path.lexists(taken) and copy_album(original, copy):
+            keep_links(copy, old, target, work.folder / "link")
             copy.rename(album)
     if os.path.lexists(album) and os.path.lexists(taken):
-        set_aside(taken, work.away.parent, work.record["name"])
+        set_aside(taken, work.record["name"], source.parent)
     if os.path.lexists(taken):  # Someone was still writing in it.
         taken.rename(free_path(source))
     if not os.path.lexists(album):
         end_work(work)
         return False
     if album.is_dir():
-        reason, target = work.folder / "reason", album / REASON
+        reason, note = work.folder / "reason", album / REASON
         reason.write_text(work.record["reason"], encoding="utf-8")
-        if os.path.lexists(target) and not same_entry(reason, target):
-            target.rename(free_path(target))
-        if not os.path.lexists(target):
-            shutil.move(str(reason), str(target))
-    album.rename(free_path(work.folder.parent / work.record["name"]))
+        if os.path.lexists(note) and not same_entry(reason, note):
+            note.rename(free_path(note))
+        if not os.path.lexists(note):
+            shutil.move(str(reason), str(note))
+    album.rename(free_path(target))
     end_work(work)
     return True
 
@@ -281,11 +335,11 @@ def find_tracks(root: Path) -> List[Path]:
 
 
 def unpublished(ready_dir: Path) -> List[Path]:
+    kept = originals(ready_dir)
     return [
         track
         for track in find_tracks(ready_dir)
-        if not (track.parent / MANIFEST).exists()
-        and ORIGINALS not in str(track.relative_to(ready_dir))
+        if not (track.parent / MANIFEST).exists() and kept.isdisjoint(track.parents)
     ]
 
 
@@ -295,6 +349,16 @@ def taken_album(work: Work) -> Path:
     It is as deep as in the inbox, so that a relative link in it still works.
     """
     return work.folder.with_name(work.folder.name + "-album")
+
+
+def keep_taken_links(work: Work) -> None:
+    """Let the links in the album that the watcher took lead to the same files as before."""
+    taken, loose = taken_album(work), work.folder / "loose"
+    if os.path.lexists(loose):  # A stop can come before the link gets its new text.
+        for link in taken.iterdir():
+            loose.replace(link)
+    old = work.folder.parent / work.record["name"]
+    keep_links(taken, old, old, work.folder / "link")
 
 
 def copied_album(work: Work) -> Path:
@@ -530,11 +594,15 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
     source, importing = copied_album(work), work.away / "importing"
 
-    def broken_links(folder: str, names: List[str]) -> List[str]:
-        return [n for n in names if not os.path.exists(os.path.join(folder, n))]
+    def useless_links(folder: str, names: List[str]) -> List[str]:
+        """List the links that lead nowhere, or back to a folder above them."""
+        above = {os.path.realpath(p) for p in (folder, *Path(folder).parents)}
+        paths = [os.path.join(folder, name) for name in names]
+        real = [os.path.realpath(path) for path in paths]
+        return [n for n, r in zip(names, real) if r in above or not os.path.exists(r)]
 
     try:
-        shutil.copytree(taken_album(work), source, ignore=broken_links)
+        shutil.copytree(taken_album(work), source, ignore=useless_links)
         make_writable(source)
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
@@ -578,7 +646,7 @@ def keep_original(work: Work) -> None:
         target = left / track.relative_to(taken)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(track, target)
-    set_aside(taken, work.folder.parent, work.record["name"])
+    set_aside(taken, work.record["name"], taken.parent)
 
 
 def finish_import(
@@ -618,13 +686,8 @@ def finish_import(
         move_to_needs_review(rest, needs_review_dir, error, name, old)
     elif os.path.lexists(taken):
         taken.rename(free_path(old))
-    # The rest is only copies.
-    for copy in (*work.away.rglob(ORIGINALS), work.away / "importing"):
-        delete_copy(copy)
-    delete_copy(work.away / "source")
-    for folder in entries(imported):
-        with contextlib.suppress(OSError):  # It is not empty.
-            folder.rmdir()
+    for copies in ("source", "importing", "imported"):  # What is left in them.
+        delete_copy(work.away / copies)
     end_work(work)
     return failures
 
@@ -691,6 +754,7 @@ def process_once(
         finish_move(work)
     failures = 0
     for work in unfinished_work(inbox_dir, IMPORT):
+        keep_taken_links(work)
         if skip_beets:
             failures += finish_import(work, needs_review_dir, validator_path)
         else:
@@ -719,7 +783,11 @@ def process_once(
                 if loose:
                     taken.mkdir()
                     taken /= item.name
+                    if item.is_symlink():  # It will be one folder deeper.
+                        link = os.path.join(os.pardir, os.readlink(item))
+                        (work.folder / "loose").symlink_to(link)
                 item.rename(taken)
+                keep_taken_links(work)
                 failures += import_album(
                     work, beets_config, needs_review_dir, validator_path, settle_seconds
                 )

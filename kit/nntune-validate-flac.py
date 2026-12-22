@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -275,6 +276,14 @@ def deduplicate_tags(
         if len(values) > 1 and values != normalized.get(key, [])
     }
     if updated:
+        if path.is_symlink() or path.stat().st_nlink > 1:
+            # metaflac can write in place, also in a file that is linked from elsewhere.
+            own = path.with_name(f".{uuid.uuid4().hex}")
+            try:
+                shutil.copy2(path, own)
+                own.replace(path)
+            finally:
+                own.unlink(missing_ok=True)
         lines = "".join(
             f"{key}={value}\n" for key, values in updated.items() for value in values
         )
@@ -323,7 +332,7 @@ def validate_track(
                 report.warnings.append(f"Deduplicated tag(s): {', '.join(repaired)}")
                 report.content_sha256, report.file_bytes = compute_sha256_and_size(path)
                 duration_ms, raw_fields = read_flac_metadata(path)
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
             report.errors.append(f"Could not deduplicate tags: {exc}")
             return report
 
