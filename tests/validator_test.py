@@ -285,6 +285,15 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(self.audio(), [b"one", b"three", b"two"])
         self.assertEqual(len(list(self.review.iterdir())), 3)
 
+    def test_the_longest_folder_name_can_be_moved_to_review(self):
+        name = "\u97f3" * 85  # 255 bytes, the limit on Linux
+        (self.inbox / name).mkdir()
+        (self.inbox / name / "01.flac").write_bytes(b"one")
+        self.run_pass()
+        self.assertEqual([path.name for path in self.review.iterdir()], [name])
+        self.assertEqual(self.audio(), [b"one"])
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
     def valid_album(self):
         track = self.ready / "Album" / "01.flac"
         track.parent.mkdir()

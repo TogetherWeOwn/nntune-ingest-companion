@@ -38,18 +38,17 @@ def holds_copy(folder: Path, album: Path) -> bool:
 
 def finish_move(claim: Path, needs_review_dir: Path) -> Path:
     """Move a claimed album. The next pass calls this again after an interruption."""
-    name = claim.name[1 : -len(CLAIMED)]
-    partial = needs_review_dir / f".{name}.partial"
+    partial = needs_review_dir / ".partial"
     if partial.exists():
         shutil.rmtree(partial)
     for folder in sorted(needs_review_dir.iterdir()):
         if folder.is_dir() and holds_copy(folder, claim):
             shutil.rmtree(claim)
             return folder
-    dest = needs_review_dir / name
+    dest = needs_review_dir / claim.name
     suffix = int(time.time())
     while dest.exists():
-        dest = needs_review_dir / f"{name}-{suffix}"
+        dest = needs_review_dir / f"{claim.name}-{suffix}"
         suffix += 1
     try:
         claim.rename(dest)
@@ -65,9 +64,11 @@ def finish_move(claim: Path, needs_review_dir: Path) -> Path:
 
 def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> Path:
     (src / REASON).write_text(reason.strip() + "\n", encoding="utf-8")
-    claim = src.with_name(f".{src.name}{CLAIMED}")
+    claim = src.parent / CLAIMED / src.name
+    claim.parent.mkdir(exist_ok=True)
     src.rename(claim)
     dest = finish_move(claim, needs_review_dir)
+    claim.parent.rmdir()
     print(f"[REVIEW] Moved {src.name} -> {dest} ({reason})")
     return dest
 
@@ -135,8 +136,10 @@ def process_once(
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
     for d in (inbox_dir, ready_dir):
-        for claim in sorted(d.rglob(f".*{CLAIMED}")):
-            finish_move(claim, needs_review_dir)
+        for claims in sorted(d.rglob(CLAIMED)):
+            for claim in sorted(claims.iterdir()):
+                finish_move(claim, needs_review_dir)
+            claims.rmdir()
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
