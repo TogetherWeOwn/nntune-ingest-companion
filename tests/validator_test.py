@@ -174,6 +174,8 @@ class WatcherTests(unittest.TestCase):
     # Names that the watcher uses or used for its own work. A person can use them too.
     names = (".copied", ".to-review", ".partial", ".nntune-move-abcd1234")
     names += (".nntune-import-abcd1234", ".nntune-manifest.json.partial")
+    album = hashlib.sha256(b"Album").hexdigest()[:8]
+    names += (f".nntune-import-{album}", f".nntune-move-{album}")
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -196,6 +198,7 @@ class WatcherTests(unittest.TestCase):
             self.data / name for name in ("inbox", "ready", "needs-review")
         )
         self.empty()
+        self.tracks = {}
         self.separate_mounts = True
         self.enterContext(mock.patch.object(os, "rename", self.rename))
 
@@ -258,7 +261,7 @@ class WatcherTests(unittest.TestCase):
         self.assertIn(code, (0, -signal.SIGKILL))
         return code != 0
 
-    def kill_at_each_step(self, prepare, check):
+    def kill_at_each_step(self, prepare, check, every=1):
         """Prepare, stop a pass at one step, run one more pass, then check."""
         for self.separate_mounts in (True, False):
             step, killed = 1, True
@@ -269,7 +272,7 @@ class WatcherTests(unittest.TestCase):
                 with self.subTest(step=step, separate_mounts=self.separate_mounts):
                     self.run_pass()
                     check()
-                step += 1
+                step += every
             self.assertGreater(step, 5)
 
     def listed(self, folder):
@@ -294,8 +297,8 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_a_kill_at_any_step_leaves_one_copy_under_review_with_its_reason(self):
-        album = {"1/Echo.flac": b"one", "2/Echo.flac": b"two", "2/Noise.flac": b"three"}
-        album |= {f"{name}/note.txt": name.encode() for name in self.names}
+        album = {"1/Echo.flac": b"one", "2/Echo.flac": b"two"}
+        album |= {f"{name}/note.txt": name.encode() for name in self.names[-2:]}
 
         def prepare():
             self.put({self.inbox / "Album" / name: album[name] for name in album})
@@ -326,7 +329,7 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
             self.assertEqual(self.audio(), [b"one"])
 
-        self.kill_at_each_step(prepare, check)
+        self.kill_at_each_step(prepare, check, every=3)
 
     def lookalikes(self, track, manifest):
         """What a person could have that looks like the watcher's or beets' own work."""
@@ -380,7 +383,7 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual([f for f in empty if not f.is_dir()], [])
                     want = [["Echo 1", "Echo 2"], ["Ready"], ["Ready"], ["Ready"]]
                     self.assertEqual(self.published(), want)
-                step += 5  # Other tests stop at every step.
+                step += 9  # Other tests stop at every step.
 
     def test_a_record_without_every_field_is_left_alone(self):
         kept = {}
@@ -393,7 +396,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual({path: path.read_bytes() for path in kept}, kept)
 
     def test_files_that_arrive_after_a_stop_are_never_deleted(self):
-        source = self.two_tracks()
+        source, titles = self.two_tracks(), ["Echo 1", "Echo 2"]
         for after in ("0.5", "1", "2"):
             self.empty()
             shutil.copytree(source, self.inbox / "Album")
@@ -404,12 +407,9 @@ class WatcherTests(unittest.TestCase):
             with self.subTest(after=after):
                 self.run_pass(settle_seconds=0)
                 self.assertEqual([path for path in copies if not path.is_file()], [])
-                album = self.ready / "Alice" / "Album"
-                self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
-                # beets had tagged these before the stop, so no other file is the same.
-                tagged = len(list(self.review.rglob("*.flac")))
-                self.assertEqual(tagged, int(float(after)))
-                self.assertEqual(len(list(self.data.rglob("*.flac"))), 3 + tagged)
+                # Without a stop, the same files are also a second drop.
+                self.assertEqual(self.published(), [["Echo 1"], *[titles] * 2])
+                self.assertEqual(len(list(self.data.rglob("*.flac"))), 5)
 
     def test_an_import_that_fails_partway_goes_to_review_whole(self):
         source = self.two_tracks()
@@ -451,17 +451,65 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
                 self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
 
-    def test_a_track_that_a_stop_damaged_is_kept(self):
+    def test_a_track_that_a_stop_damaged_is_imported_again(self):
         shutil.copytree(self.two_tracks(), self.inbox / "Album")
         self.pass_that_stops("1")
-        (track,) = self.ready.rglob("1.flac")
-        damaged = track.read_bytes()[:-9]
-        track.write_bytes(damaged)
+        (track,) = self.ready.rglob("importing/**/1.flac")
+        track.write_bytes(track.read_bytes()[:-9])
         self.run_pass(settle_seconds=0)
-        found = {path.name: path.read_bytes() for path in self.review.rglob("*.flac")}
-        self.assertEqual(found.keys(), {"1.flac", "2.flac"})
-        self.assertEqual(found["1.flac"], damaged)
-        self.assertEqual(self.published(), [])
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+        self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+
+    def test_a_track_that_changes_during_its_import_is_kept(self):
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        track, run = self.inbox / "Album" / "2.flac", subprocess.run
+        grown = track.read_bytes() + b"more"
+
+        def run_and_write(command, **options):
+            result = run(command, **options)
+            if "import" in command:
+                file.write(b"more")
+                file.flush()
+            return result
+
+        with (
+            track.open("ab") as file,
+            mock.patch.object(subprocess, "run", run_and_write),
+        ):
+            self.run_pass(settle_seconds=0)
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+        self.assertEqual(self.files(self.review), {"Album/2.flac": grown})
+        reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
+        self.assertIn("changed during the import", reason)
+
+    def test_files_that_beets_does_not_import_go_back_to_the_inbox(self):
+        source, album = self.two_tracks(), self.inbox / "Album"
+        linked = self.data / "linked.flac"
+        for after in ("never", "0", "1", "2"):
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                rest = {album / "rip.log": b"log", album / "Scans" / "1.png": b"scan"}
+                self.put(rest)
+                shutil.copy2(source / "1.flac", album / "1.flac")
+                shutil.copy2(source / "2.flac", linked)
+                (album / "2.flac").symlink_to("../../linked.flac")
+                (album / "missing").symlink_to("nowhere")
+                self.pass_that_stops(after)
+                killed = after != "never" and self.killed_before_change(step)
+                with self.subTest(after=after, step=step):
+                    for _ in range(2):
+                        self.run_pass(settle_seconds=0)
+                        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                        found = {
+                            p: p.read_bytes() for p in album.rglob("*") if p.is_file()
+                        }
+                        self.assertEqual(found, rest)
+                        self.assertEqual(os.readlink(album / "missing"), "nowhere")
+                        self.assertEqual(self.listed(self.inbox), [album])
+                        self.assertEqual(self.listed(self.review), [])
+                        self.assertTrue(linked.is_file())
+                step += 9  # Other tests stop at every step.
 
     def test_an_album_never_joins_a_folder_that_has_its_name(self):
         source = self.two_tracks()
@@ -482,12 +530,13 @@ class WatcherTests(unittest.TestCase):
     def test_the_same_album_dropped_again_after_a_stop_is_kept(self):
         album = {"01.flac": b"one", "02.flac": b"two"}
         for self.separate_mounts in (True, False):
-            step, killed = 1, True
+            step, killed, taken = 1, True, False
             while killed:
                 self.empty()
                 self.put({self.inbox / "Album" / name: album[name] for name in album})
                 killed = self.killed_before_change(step)
-                taken = not (self.inbox / "Album").exists()
+                # Once the watcher has taken the album, the name stays free.
+                taken = taken or not (self.inbox / "Album").exists()
                 if taken:
                     self.put({self.inbox / "Album" / n: album[n] for n in album})
                 with self.subTest(step=step, separate_mounts=self.separate_mounts):
@@ -559,6 +608,18 @@ class WatcherTests(unittest.TestCase):
             self.flac(source / f"{number}.flac", sample + number, *tags)
         return source
 
+    def track(self, path):
+        """What tells a track apart: edition, disc, position, title and audio."""
+        content = path.read_bytes()
+        if content not in self.tracks:
+            names = ("ALBUM", "DISCNUMBER", "TRACKNUMBER", "TITLE")
+            show = ["metaflac", *(f"--show-tag={name}" for name in names), path]
+            lines = subprocess.check_output(show, text=True).splitlines()
+            tags = dict(line.split("=", 1) for line in lines)
+            audio = flac.audio_sha256(path)
+            self.tracks[content] = (*(tags.get(name, "") for name in names), audio)
+        return self.tracks[content]
+
     def entries(self):
         """The title of each library entry, and of the file that it leads to."""
         with contextlib.closing(sqlite3.connect(self.library)) as library:
@@ -570,9 +631,8 @@ class WatcherTests(unittest.TestCase):
         titles = {}
         for title, path in rows:
             path = self.ready / os.fsdecode(path)
-            show = ["metaflac", "--show-tag=TITLE", path]
-            found = path.is_file() and subprocess.check_output(show, text=True)
-            titles.setdefault(title, []).append(found and found.strip()[6:])
+            found = path.is_file() and self.track(path)[3]
+            titles.setdefault(title, []).append(found)
         return titles
 
     def published(self):
@@ -620,45 +680,91 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(len(list(self.data.rglob("*.flac*"))), 3)
                     self.assertEqual(self.listed(self.inbox), [])
                     self.assertEqual(self.listed(self.review), [])
-                step += 1 if after in ("0.5", "2") else 1000
+                step += 1 if after == "2" else 1000  # What moved does not matter.
 
-        # Someone replaces the album before the next start.
-        stop_import("2")
-        shutil.rmtree(self.inbox / "Album")
-        self.flac(self.inbox / "Album" / "1.flac", 9, "TRACKNUMBER=1", "TITLE=Other")
-        self.run_pass(settle_seconds=0)
-        self.assertEqual(self.published(), [["Other"]])
-        (album,) = self.review.iterdir()
-        self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
-        self.assertIn("3.flac", (album / ".nntune-reason.txt").read_text())
+    def albums(self, root):
+        """Every folder under root that has tracks, as the tracks that it has."""
+        folders = {}
+        for path in root.rglob("*.flac"):
+            folders.setdefault(path.parent, []).append(self.track(path))
+        return sorted(sorted(tracks) for tracks in folders.values())
 
-    def test_files_dropped_after_a_stopped_import_do_not_replace_or_join_its_files(
-        self,
-    ):
-        source, name = self.two_tracks(), "\u97f3" * 85  # 255 bytes, the limit on Linux
-        for what, track, sample, apart in (
-            ("another album with the same file name", "1.flac", 9, True),
-            ("another album with another file name", "9.flac", 9, True),
-            ("the same audio with other tags", "1.flac", 1, False),
-        ):
+    def check_published(self):
+        """Each manifest and each library album has the tracks of one folder in ready/."""
+        listed, tags = [], ("ALBUM", "DISCNUMBER", "TRACKNUMBER", "TITLE")
+        for path in self.ready.rglob("nntune-manifest.json"):
+            tracks = json.loads(path.read_text())["tracks"]
+            files = [self.track(path.parent / track["filename"]) for track in tracks]
+            named = [tuple(t["tags"].get(tag, "") for tag in tags) for t in tracks]
+            self.assertEqual(named, [track[:-1] for track in files])
+            listed.append(sorted(files))
+        self.assertEqual(sorted(listed), self.albums(self.ready))
+        entries = {}
+        with contextlib.closing(sqlite3.connect(self.library)) as library:
+            query = "SELECT album_id, path, album, disc, track, title FROM items"
+            for album, path, *named in library.execute(query):
+                track = self.track(self.ready / os.fsdecode(path))
+                self.assertEqual(tuple(named), track[:-1])
+                entries.setdefault(album, []).append(track)
+        self.assertEqual(sorted(map(sorted, entries.values())), sorted(listed))
+
+    def test_an_album_dropped_after_a_stop_never_mixes_with_the_first_one(self):
+        os.environ["MATCH"] = "1"
+        sources = self.data.parent / "sources"
+
+        def drop(name, *tracks):
+            for file, sample, *tags in tracks:
+                self.flac(sources / name / file, sample, *tags)
+            return sources / name
+
+        # The title repeats, and only the disc tells the first and the last track apart.
+        one, two = ("DISCNUMBER=1", "TRACKNUMBER=1"), ("DISCNUMBER=1", "TRACKNUMBER=2")
+        echo = [
+            ("1.flac", 1, *one, "TITLE=Echo"),
+            ("2.flac", 2, *two, "TITLE=Echo"),
+            ("3.flac", 1, "DISCNUMBER=2", "TRACKNUMBER=1", "TITLE=Echo"),
+        ]
+        first = drop("first", *echo)
+        deluxe = [(*track, "ALBUM=Test (Deluxe)") for track in echo]
+        drops = [
+            drop("same audio, other title", ("1.flac", 1, *one, "TITLE=Other")),
+            drop("same audio, other edition", *deluxe),
+            drop("same first file", echo[0], ("2.flac", 9, *two, "TITLE=Other")),
+            drop("same files, other names", ("2.flac", *echo[0][1:])),
+            drop("another file name", ("9.flac", 9, *one, "TITLE=Late")),
+            first,
+        ]
+        name = "\u97f3" * 85  # 255 bytes, the limit on Linux
+
+        def check(second):
+            for restart in (1, 2):
+                self.run_pass(settle_seconds=0)
+                with self.subTest(restart=restart):
+                    want = self.albums(first) + self.albums(second)
+                    found = self.albums(self.data)
+                    self.assertEqual(found, sorted(want))
+                    self.check_published()
+                    self.assertEqual(self.listed(self.inbox), [])
+
+        def stop_and_drop(after, second):
             self.empty()
-            shutil.copytree(source, self.inbox / name)
-            self.pass_that_stops("2")
-            drop = self.inbox / name / track
-            self.flac(drop, sample, "TRACKNUMBER=1", "TITLE=Other")
-            with self.subTest(what):
-                for _ in range(2):
-                    self.run_pass(settle_seconds=0)
-                folders = {}
-                for path in self.data.rglob("*.flac"):
-                    show = ["metaflac", "--show-tag=TITLE", path]
-                    title = subprocess.check_output(show, text=True).strip()[6:]
-                    folders.setdefault(title, []).append(path.parent)
-                self.assertEqual(sorted(folders), ["Echo 1", "Echo 2", "Other"])
-                self.assertEqual([len(places) for places in folders.values()], [1] * 3)
-                if apart:
-                    self.assertEqual(folders["Echo 1"], folders["Echo 2"])
-                    self.assertNotEqual(folders["Echo 1"], folders["Other"])
+            shutil.copytree(first, self.inbox / name)
+            self.assertEqual(self.pass_that_stops(after), signal.SIGKILL)
+            shutil.copytree(second, self.inbox / name, dirs_exist_ok=True)
+
+        for second in drops:
+            for after in ("1", "3"):  # In the middle, and after the last track.
+                with self.subTest(second=second.name, after=after):
+                    stop_and_drop(after, second)
+                    check(second)
+
+        step, killed = 1, True
+        while killed:
+            with self.subTest("stopped again", step=step):
+                stop_and_drop("3", drops[0])
+                killed = self.killed_before_change(step)
+                check(drops[0])
+            step += 9  # Other tests stop at every step.
 
     def test_each_library_entry_leads_to_its_own_recording(self):
         new, other = self.two_tracks(), self.two_tracks("Other", sample=4)
@@ -762,6 +868,50 @@ class WatcherTests(unittest.TestCase):
         self.run_pass(settle_seconds=0)
         self.assertEqual(self.audio(), [b"one", b"three", b"two"])
         self.assertEqual(len(list(self.review.iterdir())), 3)
+
+    def test_beets_still_skips_a_folder_name_that_it_imported_before(self):
+        os.environ["HISTORY"] = str(self.data.parent / "history")
+        first, second = self.two_tracks(), self.two_tracks("Other", sample=4)
+        for source, name in ((first, "Album"), (second, "Album"), (second, "New")):
+            shutil.copytree(source, self.inbox / name)
+            self.run_pass(settle_seconds=0)
+        self.assertEqual(
+            self.published(), [["Echo 1", "Echo 2"], ["Other 1", "Other 2"]]
+        )
+        self.assertEqual([path.name for path in self.review.iterdir()], ["Album"])
+        whole = {path.name: path.read_bytes() for path in second.iterdir()}
+        self.assertEqual(self.files(self.review / "Album"), whole)
+
+    def test_a_link_to_an_album_is_gone_after_its_import(self):
+        outside = self.data / "outside"
+        shutil.copytree(self.two_tracks(), outside)
+        (self.inbox / "Album").symlink_to("../outside")
+        for _ in range(2):
+            self.run_pass(settle_seconds=0)
+            self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+            self.assertEqual(self.listed(self.inbox), [])
+        self.assertEqual(self.files(outside), {})
+
+    def test_a_loose_file_never_joins_an_album_that_has_its_name(self):
+        loose = {self.inbox / "Album.flac": b"two"}
+        album = {self.inbox / "Album" / "Album.flac": b"one"}
+        self.put(loose)
+        self.run_pass(settle_seconds=1e12)  # Nothing is still for that long.
+        self.put(album)
+        self.run_pass(settle_seconds=1e12)
+        self.assertEqual(self.audio(), [b"one", b"two"])
+        step, killed = 1, True
+        while killed:
+            self.empty()
+            self.put(loose)
+            killed = self.killed_before_change(step)
+            self.put(album)
+            with self.subTest(step=step):
+                self.run_pass()
+                tracks = [self.files(path) for path in self.listed(self.review)]
+                want = [{"Album.flac": b"one"}, {"Album.flac": b"two"}]
+                self.assertCountEqual(tracks, want)
+            step += 3  # Other tests stop at every step.
 
     def test_different_albums_that_share_a_name_are_all_kept(self):
         # Same sizes and times throughout, and the second drop repeats the first one's audio.

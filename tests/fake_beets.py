@@ -7,6 +7,7 @@ beets 2.10 and older. It reads these variables:
 
 LIBRARY, MUSIC   What the settings say, unless -l or -d is given.
 SETTINGS         What `beet config` prints.
+HISTORY          A file with the folders that it imported, which it then skips.
 MATCH            Without it, no album has a match, so nothing is imported.
 WHOLE_PATHS      Store whole paths, as beets did before 2.10.
 STOP_AFTER       How many files to move before stopping. "0.5" stops with half a file.
@@ -67,7 +68,8 @@ while args[0].startswith("-"):
 music = Path(options["-d"])
 library = sqlite3.connect(options["-l"])
 for table in (
-    "items (id INTEGER PRIMARY KEY, album_id INTEGER, title TEXT, path BLOB)",
+    "items (id INTEGER PRIMARY KEY, album_id INTEGER, title TEXT, path BLOB,"
+    " album TEXT, disc TEXT, track TEXT)",
     "albums (id INTEGER PRIMARY KEY, album TEXT, artpath BLOB)",
     "item_attributes (id INTEGER PRIMARY KEY, entity_id, key, value)",
     "album_attributes (id INTEGER PRIMARY KEY, entity_id, key, value)",
@@ -81,6 +83,12 @@ if args[0] == "config":
 elif args[0] == "import" and os.environ.get("MATCH"):
     extra = [a.split("=") for flag, a in zip(args, args[1:]) if flag == "--set"]
     drop = Path(args[-1])
+    if os.environ.get("HISTORY"):
+        with open(os.environ["HISTORY"], "a+") as history:
+            history.seek(0)
+            if f"{drop}\n" in history.readlines():
+                sys.exit()
+            history.write(f"{drop}\n")
     tracks = sorted(drop.glob("*.flac"))
     album = music / "Alice" / drop.name
     # beets replaces the entries of files that it imports again.
@@ -88,7 +96,15 @@ elif args[0] == "import" and os.environ.get("MATCH"):
     library.executemany("DELETE FROM items WHERE path = ?", old)
     row = add("album", album=drop.name) if tracks else 0
     ids = [
-        add("item", album_id=row, title=tag(track, "TITLE"), path=stored(track))
+        add(
+            "item",
+            album_id=row,
+            title=tag(track, "TITLE"),
+            path=stored(track),
+            album=tag(track, "ALBUM"),
+            disc=tag(track, "DISCNUMBER"),
+            track=tag(track, "TRACKNUMBER"),
+        )
         for track in tracks
     ]
     library.commit()
