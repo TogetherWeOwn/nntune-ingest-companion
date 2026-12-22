@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import filecmp
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,9 @@ from typing import List, Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
+MANIFEST = "nntune-manifest.json"
+REASON = ".nntune-reason.txt"
+CLAIMED = ".to-review"
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
@@ -22,13 +27,47 @@ def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
     return True
 
 
+def holds_copy(folder: Path, album: Path) -> bool:
+    return all(
+        (folder / item.relative_to(album)).is_file()
+        and filecmp.cmp(item, folder / item.relative_to(album), shallow=False)
+        for item in album.rglob("*")
+        if item.is_file()
+    )
+
+
+def finish_move(claim: Path, needs_review_dir: Path) -> Path:
+    """Move a claimed album. The next pass calls this again after an interruption."""
+    name = claim.name[1 : -len(CLAIMED)]
+    partial = needs_review_dir / f".{name}.partial"
+    if partial.exists():
+        shutil.rmtree(partial)
+    for folder in sorted(needs_review_dir.iterdir()):
+        if folder.is_dir() and holds_copy(folder, claim):
+            shutil.rmtree(claim)
+            return folder
+    dest = needs_review_dir / name
+    suffix = int(time.time())
+    while dest.exists():
+        dest = needs_review_dir / f"{name}-{suffix}"
+        suffix += 1
+    try:
+        claim.rename(dest)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # Docker mounts each folder separately, so the album has to be copied.
+        shutil.copytree(claim, partial, symlinks=True)
+        partial.rename(dest)
+        shutil.rmtree(claim)
+    return dest
+
+
 def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> Path:
-    needs_review_dir.mkdir(parents=True, exist_ok=True)
-    dest = needs_review_dir / src.name
-    if dest.exists():
-        dest = needs_review_dir / f"{src.name}-{int(time.time())}"
-    shutil.move(str(src), str(dest))
-    (dest / ".nntune-reason.txt").write_text(reason.strip() + "\n", encoding="utf-8")
+    (src / REASON).write_text(reason.strip() + "\n", encoding="utf-8")
+    claim = src.with_name(f".{src.name}{CLAIMED}")
+    src.rename(claim)
+    dest = finish_move(claim, needs_review_dir)
     print(f"[REVIEW] Moved {src.name} -> {dest} ({reason})")
     return dest
 
@@ -62,14 +101,25 @@ def find_album_dirs(root: Path) -> List[Path]:
 
 
 def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
+    # An album with a manifest is never checked again, so only a finished one gets the name.
+    partial = album_dir / f".{MANIFEST}.partial"
     proc = subprocess.run(
-        [sys.executable, str(validator_path), "--fix-multivalue", str(album_dir)],
+        [
+            sys.executable,
+            str(validator_path),
+            "--fix-multivalue",
+            "--manifest",
+            str(partial),
+            str(album_dir),
+        ],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
+        partial.unlink(missing_ok=True)
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
+    partial.replace(album_dir / MANIFEST)
     return None
 
 
@@ -84,6 +134,9 @@ def process_once(
 ) -> int:
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
+    for d in (inbox_dir, ready_dir):
+        for claim in sorted(d.rglob(f".*{CLAIMED}")):
+            finish_move(claim, needs_review_dir)
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -91,6 +144,10 @@ def process_once(
                 continue
             if item.is_file() and item.suffix.lower() == ".flac":
                 wrapped = inbox_dir / item.stem
+                suffix = 1
+                while (wrapped / item.name).exists():
+                    wrapped = inbox_dir / f"{item.stem}-{suffix}"
+                    suffix += 1
                 wrapped.mkdir(exist_ok=True)
                 shutil.move(str(item), str(wrapped / item.name))
                 item = wrapped
@@ -99,6 +156,7 @@ def process_once(
             if not folder_is_settled(item, settle_seconds):
                 continue
             print(f"[INBOX] Processing {item.name} via beets + AcoustID...")
+            (item / REASON).unlink(missing_ok=True)
             err = run_beets_on_album(item, beets_config)
             if err:
                 move_to_needs_review(item, needs_review_dir, err)
@@ -107,11 +165,17 @@ def process_once(
 
     failures = 0
     for album_dir in find_album_dirs(ready_dir):
-        if (album_dir / "nntune-manifest.json").exists():
+        if (album_dir / MANIFEST).exists():
             continue
         err = run_validator(album_dir, validator_path)
         if err:
             failures += 1
+            if album_dir == ready_dir:
+                # This folder holds the other albums, and under Docker it is a mount.
+                print(
+                    f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})"
+                )
+                continue
             move_to_needs_review(album_dir, needs_review_dir, err)
 
     return 1 if failures else 0
