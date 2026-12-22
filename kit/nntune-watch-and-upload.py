@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import filecmp
 import importlib.util
 import json
@@ -13,8 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, IO, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
@@ -22,10 +24,12 @@ DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
-# Unfinished work has its own folder. Its name starts with one of these, but only the
-# record inside shows that the watcher made it. Any other folder is left alone.
 MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
+FIELDS = {
+    MOVE: {"folder", "away", "name", "source", "reason"},
+    IMPORT: {"folder", "away", "name", "files"},
+}
 
 spec = importlib.util.spec_from_file_location("nntune_validate_flac", DEFAULT_VALIDATOR)
 validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
@@ -40,33 +44,80 @@ def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
     return True
 
 
-def start_work(parent: Path, prefix: str, record: dict) -> Path:
-    work = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
-    (work / RECORD).write_text(json.dumps({**record, "folder": work.name}))
-    return work
+@dataclass
+class Work:
+    """Two folders for one move or import, one on each side of it.
+
+    The watcher makes both folders itself, and nothing else writes in them. That is the
+    only proof that a file is its own, so it deletes nothing outside them. A name or
+    matching content proves nothing, because a person can have the same file.
+    """
+
+    folder: Path  # Holds the record. Without a complete one, the folder is left alone.
+    away: Path
+    record: dict
+    lock: IO[str]  # beets holds it too, in case only the watcher stops.
 
 
-def end_work(work: Path) -> None:
-    if (work / "copy").is_dir():
-        shutil.rmtree(work / "copy")
-    for name in ("copy", "reason", RECORD):
-        (work / name).unlink(missing_ok=True)
-    with contextlib.suppress(OSError):  # Anything else in the folder is not ours.
-        work.rmdir()
+@contextlib.contextmanager
+def start_work(
+    kind: str, parent: Path, away_parent: Path, record: dict
+) -> Iterator[Work]:
+    with contextlib.ExitStack() as undo:  # A full disk must not leave folders behind.
+        folder = Path(tempfile.mkdtemp(prefix=kind, dir=parent))
+        undo.callback(shutil.rmtree, folder)
+        away = Path(tempfile.mkdtemp(prefix=kind, dir=away_parent))
+        undo.callback(away.rmdir)
+        away_name = os.path.relpath(away, parent)
+        record = {**record, "folder": folder.name, "away": away_name}
+        file = undo.enter_context((folder / RECORD).open("w"))
+        wait_for_lock(file)
+        file.write(json.dumps(record))
+        file.flush()
+        undo.pop_all()
+    with file:
+        yield Work(folder, away, record, file)
 
 
-def unfinished_work(parent: Path, prefix: str) -> Iterator[Tuple[Path, dict]]:
-    for work in sorted(parent.glob(prefix + "????????")):
-        record = work / RECORD
+def unfinished_work(parent: Path, kind: str) -> Iterator[Work]:
+    for folder in sorted(parent.glob(kind + "????????")):
+        path = folder / RECORD
         try:
-            if all(p == record and not p.stat().st_size for p in work.iterdir()):
-                end_work(work)  # Stopped before the record was written.
-                continue
-            values = json.loads(record.read_text())
-        except (OSError, ValueError):
+            file = path.open()
+        except OSError:
             continue
-        if isinstance(values, dict) and values.get("folder") == work.name:
-            yield work, values
+        with file:
+            try:
+                record = json.load(file)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.keys() != FIELDS[kind]:
+                continue
+            if record["folder"] != folder.name:
+                continue
+            wait_for_lock(file)
+            if path.exists():
+                away = Path(os.path.normpath(parent / record["away"]))
+                yield Work(folder, away, record, file)
+
+
+def wait_for_lock(file: IO[str]) -> None:
+    with contextlib.suppress(OSError):  # Some network folders have no locks.
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[WAIT] An earlier import is still running.")
+            fcntl.flock(file, fcntl.LOCK_EX)
+
+
+def end_work(work: Work) -> None:
+    for name in ("copy", "reason"):
+        delete(entries(work.folder / name))
+    with contextlib.suppress(OSError):  # Someone else put a file there.
+        work.away.rmdir()
+    (work.folder / RECORD).unlink()
+    with contextlib.suppress(OSError):
+        work.folder.rmdir()
 
 
 def free_path(path: Path) -> Path:
@@ -89,18 +140,20 @@ def same_entry(a: Path, b: Path) -> bool:
     return a.is_file() and b.is_file() and filecmp.cmp(a, b, shallow=False)
 
 
-def copied_entries(source: Path, copy: Path) -> List[Path]:
-    """List source, deepest entries first, if copy has all of it. Otherwise list nothing."""
-    entries = [source]
-    if not source.is_symlink():
-        entries += source.rglob("*")
-    if all(same_entry(entry, copy / entry.relative_to(source)) for entry in entries):
-        return sorted(entries, reverse=True)
-    return []
+def entries(root: Path) -> List[Path]:
+    """List root and everything in it, deepest first."""
+    if not os.path.lexists(root):
+        return []
+    inside = [] if root.is_symlink() else root.rglob("*")
+    return [*sorted(inside, reverse=True), root]
 
 
-def delete(entries: List[Path]) -> None:
-    for entry in entries:
+def in_copy(root: Path, copy: Path) -> List[Path]:
+    return [p for p in entries(root) if same_entry(p, copy / p.relative_to(root))]
+
+
+def delete(listed: List[Path]) -> None:
+    for entry in listed:
         if entry.is_dir() and not entry.is_symlink():
             with contextlib.suppress(OSError):  # Something new arrived in the folder.
                 entry.rmdir()
@@ -108,49 +161,62 @@ def delete(entries: List[Path]) -> None:
             entry.unlink()
 
 
-def finish_move(move: Path, record: dict) -> None:
-    """Carry on from any step. The album is under its own name in move only when complete."""
-    source = Path(os.path.normpath(move.parent / record["source"]))
-    album = move / "album"
+def finish_move(work: Work) -> bool:
+    """Carry on from any step. The folder has the album once it has all of it."""
+    source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
+    taken, album = work.away / "album", work.folder / "album"
+    copied = None
+    if os.path.lexists(taken) and not os.path.lexists(album):
+        try:
+            taken.rename(album)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            # Docker mounts each folder separately, so the album has to be copied.
+            copy = work.folder / "copy"
+            delete(entries(copy))
+            if taken.is_symlink():
+                copy.symlink_to(os.readlink(taken))
+            else:
+                shutil.copytree(taken, copy, symlinks=True)
+            copied = in_copy(taken, copy)
+            if len(copied) == len(entries(taken)):
+                copy.rename(album)
     if os.path.lexists(album):
-        # A different album can have taken the place of the original since.
-        if os.path.lexists(source):
-            delete(copied_entries(source, album))
-        if album.is_dir():
-            reason, target = move / "reason", album / REASON
-            reason.write_text(record["reason"], encoding="utf-8")
-            if os.path.lexists(target) and not same_entry(reason, target):
-                target.rename(free_path(target))
+        delete(in_copy(taken, album) if copied is None else copied)
+    if os.path.lexists(taken):  # Someone was still writing in it.
+        taken.rename(free_path(source))
+    if not os.path.lexists(album):
+        end_work(work)
+        return False
+    if album.is_dir():
+        reason, target = work.folder / "reason", album / REASON
+        reason.write_text(work.record["reason"], encoding="utf-8")
+        if os.path.lexists(target) and not same_entry(reason, target):
+            target.rename(free_path(target))
+        if not os.path.lexists(target):
             shutil.move(str(reason), str(target))
-        album.rename(free_path(move.parent / source.name))
-    end_work(move)
+    album.rename(free_path(work.folder.parent / work.record["name"]))
+    end_work(work)
+    return True
 
 
-def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> None:
+def move_to_needs_review(
+    src: Path, needs_review_dir: Path, reason: str, name: str = ""
+) -> None:
+    name = name or src.name
     record = {
+        "name": name,
         "source": os.path.relpath(src, needs_review_dir),
         "reason": reason.strip() + "\n",
     }
-    move = start_work(needs_review_dir, MOVE, record)
-    try:
-        src.rename(move / "album")
-    except OSError as error:
-        if error.errno != errno.EXDEV:
-            raise
-        # Docker mounts each folder separately, so the album has to be copied.
-        if src.is_symlink():
-            (move / "album").symlink_to(os.readlink(src))
+    with start_work(MOVE, needs_review_dir, src.parent, record) as work:
+        # From here on, whatever has the old name is a new album.
+        src.rename(work.away / "album")
+        if finish_move(work):
+            print(f"[REVIEW] Moved {name} -> {needs_review_dir} ({reason})")
         else:
-            shutil.copytree(src, move / "copy", symlinks=True)
-            copied = copied_entries(src, move / "copy")
-            if not copied:
-                end_work(move)
-                print(f"[REVIEW] {src.name} changed during the copy. Trying again.")
-                return
-            (move / "copy").rename(move / "album")
-            delete(copied)
-    finish_move(move, record)
-    print(f"[REVIEW] Moved {src.name} -> {needs_review_dir} ({reason})")
+            print(f"[REVIEW] {name} changed during the move. Trying again.")
 
 
 def find_tracks(root: Path) -> List[Path]:
@@ -159,95 +225,123 @@ def find_tracks(root: Path) -> List[Path]:
     )
 
 
-def tracks_by_audio(root: Path, tracks: List[Path]) -> Dict[str, List[str]]:
-    """Group tracks by their audio, which stays the same when beets changes the tags."""
-    found: Dict[str, List[str]] = {}
-    for track in tracks:
-        with contextlib.suppress(ValueError):  # beets cannot match a broken FLAC.
-            digest = validate_flac.audio_sha256(track)
-            found.setdefault(digest, []).append(str(track.relative_to(root)))
-    return found
-
-
 def unpublished(ready_dir: Path) -> List[Path]:
     return [p for p in find_tracks(ready_dir) if not (p.parent / MANIFEST).exists()]
 
 
-def start_import(album: Path, ready_dir: Path) -> Tuple[Path, dict]:
-    record = {
-        "album": album.name,
-        "tracks": tracks_by_audio(album, find_tracks(album)),
-        "ready": [str(p.relative_to(ready_dir)) for p in unpublished(ready_dir)],
-    }
-    return start_work(album.parent, IMPORT, record), record
+def audio_of(track: Path) -> str:
+    """Hash the audio, which stays the same when beets changes the tags."""
+    if track.suffix.lower() == ".flac" and track.is_file():
+        with contextlib.suppress(ValueError):  # beets cannot match a broken FLAC.
+            return validate_flac.audio_sha256(track)
+    return ""
 
 
-def undo_import(work: Path, record: dict, ready_dir: Path) -> Tuple[Path, List[str]]:
-    """Put the tracks back that beets had moved to ready/. Return the album and what it lacks."""
-    album = work.parent / record["album"]
-    present = tracks_by_audio(album, find_tracks(album))
-    known = {name: audio for audio, names in record["tracks"].items() for name in names}
+def undo_import(work: Work) -> Tuple[Path, List[str]]:
+    """Put back what beets had moved. Return the album and the files it still lacks."""
+    files = work.record["files"]
+    album = work.folder.parent / work.record["name"]
     if any(
-        known.get(n, audio) != audio for audio, names in present.items() for n in names
+        audio and os.path.lexists(album / name) and audio_of(album / name) != audio
+        for name, audio in files.items()
     ):
         # A different album has this name now, so keep the two apart.
-        album = album.with_name(f"{album.name}-{work.name[-8:]}")
-    moved = tracks_by_audio(
-        ready_dir,
-        [
-            path
-            for path in unpublished(ready_dir)
-            if str(path.relative_to(ready_dir)) not in record["ready"]
-        ],
-    )
-    for audio, names in record["tracks"].items():
-        originals = [album / name for name in names]
-        tracks = [ready_dir / name for name in moved.get(audio, [])]
+        album = album.with_name(f"{album.name}-{work.folder.name[-8:]}")
+    moved: Dict[str, List[Path]] = {}
+    for track in find_tracks(work.away / "importing"):
+        moved.setdefault(audio_of(track), []).append(track)
+    for audio in set(files.values()) - {""}:
+        originals = [album / name for name in files if files[name] == audio]
+        # Two tracks can have the same audio, so start with one that is not back yet.
+        tracks = moved.get(audio, [])
+        tracks.sort(key=lambda track: same_as_any(track, originals))
         for original in originals:
-            # Two tracks can have the same audio, so take one that is not back yet.
-            left = [t for t in tracks if not any(same_entry(t, o) for o in originals)]
-            if left and not os.path.lexists(original):
+            if tracks and not os.path.lexists(original):
                 original.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(left[0], work / "copy")
-                (work / "copy").rename(original)
-        delete([t for t in tracks if any(same_entry(t, o) for o in originals)])
-    # beets copies a track to a temporary file first. The original is still in the album.
-    for part in list(ready_dir.rglob(".*.beets")):
-        if any(starts_with(album / name, part) for name in known):
-            part.unlink()
-    missing = [name for name in known if not os.path.lexists(album / name)]
-    # With every track gone, the import had finished or someone removed the album.
-    return album, missing if len(missing) < len(known) else []
+                shutil.copy2(tracks[0], work.folder / "copy")
+                shutil.move(str(work.folder / "copy"), str(original))
+                tracks.pop(0).unlink()
+        delete([track for track in tracks if same_as_any(track, originals)])
+    return album, [name for name in files if not os.path.lexists(album / name)]
 
 
-def starts_with(path: Path, part: Path) -> bool:
-    if not path.is_file() or not part.is_file():
-        return False
-    with path.open("rb") as whole, part.open("rb") as start:
-        while chunk := start.read(1024 * 1024):
-            if whole.read(len(chunk)) != chunk:
-                return False
-    return True
+def same_as_any(track: Path, others: List[Path]) -> bool:
+    return any(same_entry(track, other) for other in others)
+
+
+def publish(folder: Path, target: Path, ready_dir: Path) -> None:
+    """Move each album in one step, so that nobody sees part of one."""
+    if target.is_dir() and all(p.is_dir() for p in folder.iterdir()):
+        for inner in sorted(folder.iterdir()):
+            publish(inner, target / inner.name, ready_dir)
+        folder.rmdir()
+        return
+    try:
+        folder.rename(free_path(target))
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # The artist's folder is on another disk.
+        folder.rename(free_path(ready_dir / folder.name))
+
+
+def finish_import(work: Work, needs_review_dir: Path, error: str = "") -> None:
+    """Publish what beets finished. Otherwise put the album back or send it to review."""
+    importing, imported = work.away / "importing", work.away / "imported"
+    name, ready_dir = work.record["name"], work.away.parent
+    if imported.is_dir():
+        loose = any(not path.is_dir() for path in imported.iterdir())
+        publish(imported, ready_dir / name if loose else ready_dir, ready_dir)
+    elif importing.is_dir():
+        files = work.record["files"]
+        album, missing = undo_import(work)
+        if missing:
+            error += "\nThe import was stopped, and these files are missing:\n"
+            error += "\n".join(missing)
+        if error and len(missing) < len(files):
+            move_to_needs_review(album, needs_review_dir, error)
+        left = [path for path in importing.rglob("*") if not path.is_dir()]
+        known = set(files.values()) - {""}
+        if (missing and left) or any(
+            audio_of(track) not in known for track in find_tracks(importing)
+        ):
+            # One of these can be what the album lacks, such as a half-written track.
+            reason = error or "The import was stopped, and these files are left over."
+            move_to_needs_review(importing, needs_review_dir, reason, name)
+        delete(entries(importing))  # The album has all of its files without these.
+    end_work(work)
 
 
 def run_beets_on_album(
-    album_dir: Path, beets_config: Path, ready_dir: Path
+    album_dir: Path, beets_config: Path, ready_dir: Path, needs_review_dir: Path
 ) -> Optional[str]:
     if not beets_config.is_file():
         return f"Missing beets config: {beets_config}"
-    work, record = start_import(album_dir, ready_dir)
-    proc = subprocess.run(
-        ["beet", "-c", str(beets_config), "import", "-q", str(album_dir)],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        undo_import(work, record, ready_dir)
-        end_work(work)
-        return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
-    end_work(work)
-    remaining_flacs = list(album_dir.rglob("*.flac"))
-    if remaining_flacs:
+    files = {
+        str(path.relative_to(album_dir)): audio_of(path)
+        for path in sorted(album_dir.rglob("*"))
+        if path.is_symlink() or not path.is_dir()
+    }
+    record = {"name": album_dir.name, "files": files}
+    with start_work(IMPORT, album_dir.parent, ready_dir, record) as work:
+        # beets 2.10 and newer store paths relative to this directory, so its library
+        # is still right when the album moves to ready/.
+        importing = work.away / "importing"
+        importing.mkdir()
+        beet = ["beet", "-c", str(beets_config), "-d", str(importing)]
+        proc = subprocess.run(
+            [*beet, "import", "-q", str(album_dir)],
+            capture_output=True,
+            text=True,
+            pass_fds=[work.lock.fileno()],
+        )
+        error = ""
+        if proc.returncode == 0:
+            importing.rename(work.away / "imported")
+        else:
+            error = f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+        finish_import(work, needs_review_dir, error)
+    if list(album_dir.rglob("*.flac")):
         return (
             "beets skipped auto-tagging (ambiguous match or missing AcoustID key/match). "
             "Tag manually with MusicBrainz Picard or `beet import` interactively."
@@ -278,14 +372,10 @@ def process_once(
 ) -> int:
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
-    for work, record in unfinished_work(needs_review_dir, MOVE):
-        finish_move(work, record)
-    for work, record in unfinished_work(inbox_dir, IMPORT):
-        album, missing = undo_import(work, record, ready_dir)
-        if missing:
-            reason = "The import was stopped, and these tracks are missing:\n"
-            move_to_needs_review(album, needs_review_dir, reason + "\n".join(missing))
-        end_work(work)
+    for work in unfinished_work(needs_review_dir, MOVE):
+        finish_move(work)
+    for work in unfinished_work(inbox_dir, IMPORT):
+        finish_import(work, needs_review_dir)
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -307,10 +397,10 @@ def process_once(
             if not folder_is_settled(item, settle_seconds):
                 continue
             print(f"[INBOX] Processing {item.name} via beets + AcoustID...")
-            err = run_beets_on_album(item, beets_config, ready_dir)
+            err = run_beets_on_album(item, beets_config, ready_dir, needs_review_dir)
             if err:
                 move_to_needs_review(item, needs_review_dir, err)
-            elif not any(item.iterdir()):
+            elif item.is_dir() and not any(item.iterdir()):
                 item.rmdir()
 
     failures = 0

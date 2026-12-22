@@ -13,6 +13,7 @@ import re
 import struct
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -492,15 +493,14 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
 
 def write_manifest(path: Path, text: str) -> None:
     """Write path in one step, so that a stop never leaves part of a manifest there."""
-    number, partial = 0, path.with_name(f".{path.name}.partial")
-    while os.path.lexists(partial):
-        ours = partial.is_file() and not partial.is_symlink()
-        if ours and text.encode().startswith(partial.read_bytes()):
-            break  # An earlier run stopped while it wrote this manifest.
-        number += 1
-        partial = path.with_name(f".{path.name}.{number}.partial")
-    partial.write_text(text, encoding="utf-8")
-    partial.replace(path)
+    partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    try:
+        with partial.open("x", encoding="utf-8") as file:
+            file.write(text)
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
 
 
 def main() -> int:
