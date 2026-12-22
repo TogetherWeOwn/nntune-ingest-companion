@@ -197,10 +197,40 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(reference, submission.manifest(self.source))
         self.check_one_complete_submission()
 
-    def check_one_complete_submission(self):
+    def add_unrelated_files(self):
+        """Put files that submit_local did not make beside and inside everything it made."""
+        pending = self.outbox / f".{RELEASE}.pending"
+        pending.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(self.files[0].read_bytes()).hexdigest()
+        folders = [pending, *(p for p in pending.rglob("*") if p.is_dir())]
+        kept = {
+            path: f"unrelated {path.name}".encode()
+            for path in (
+                *(folder / "notes.txt" for folder in folders),
+                pending / "bonus.flac",
+                pending / "sources.json.bak",
+                pending / f"{digest}.flac.bak",
+                pending / "nested" / "deep" / "cover.jpg",
+                pending / "tmpabcdefgh" / "000.flac",
+                pending / f"0123456789abcdef.{digest}.work" / "000.flac",
+            )
+        }
+        for path, data in kept.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return kept
+
+    def check_one_complete_submission(self, kept=None):
+        kept = kept or {}
+        expected = {self.outbox / ".lock", *kept}
+        for path in kept:
+            expected.update(p for p in path.parents if self.outbox in p.parents)
         self.assertEqual(
-            {path.name for path in self.outbox.iterdir()}, {".lock", RELEASE}
+            {p for p in self.outbox.rglob("*") if not p.is_relative_to(self.target)},
+            expected,
         )
+        for path, data in kept.items():
+            self.assertEqual(path.read_bytes(), data)
         result = json.loads((self.target / "nntune-manifest.json").read_text())
         for disc, (source, row) in enumerate(
             zip(self.files, result["tracks"], strict=True), 1
@@ -249,9 +279,10 @@ class SubmissionTests(unittest.TestCase):
         step = 1
         while self.submit_in_child(reference, step) is None:
             with self.subTest(step=step):
+                kept = self.add_unrelated_files()
                 self.submit_in_child(reference)
                 self.assertFalse(self.submit_in_child(reference))
-                self.check_one_complete_submission()
+                self.check_one_complete_submission(kept)
             shutil.rmtree(self.outbox)
             step += 1
         self.assertGreater(step, 20)
@@ -266,9 +297,34 @@ class SubmissionTests(unittest.TestCase):
                 self.source, submission.manifest(self.source), self.outbox
             )
         self.assertFalse(self.target.exists())
+        kept = self.add_unrelated_files()
         self.files[1].write_bytes(second)
         self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
-        self.check_one_complete_submission()
+        self.check_one_complete_submission(kept)
+
+    def test_a_file_under_a_submission_name_is_kept_when_its_content_differs(self):
+        reference = self.tag_source()
+        pending = self.outbox / f".{RELEASE}.pending"
+        pending.mkdir(parents=True)
+        pinned = pending / "sources.json"
+        pinned.write_bytes(b"unrelated")
+        with self.assertRaises(pipeline.BadAlbum):
+            submission.submit_local(self.source, reference, self.outbox)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(pinned.read_bytes(), b"unrelated")
+
+        pinned.unlink()
+        self.assertTrue(submission.submit_local(self.source, reference, self.outbox))
+        pending.mkdir()
+        digest = reference["tracks"][0]["content_sha256"]
+        kept = {
+            pinned: b"unrelated",
+            pending / f"{digest}.{'0' * 64}.{'1' * 64}.flac": b"unrelated",
+        }
+        for path, data in kept.items():
+            path.write_bytes(data)
+        self.assertFalse(submission.submit_local(self.source, reference, self.outbox))
+        self.check_one_complete_submission(kept)
 
 
 if __name__ == "__main__":
