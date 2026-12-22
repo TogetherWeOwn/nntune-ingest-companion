@@ -3,6 +3,7 @@ import errno
 import importlib.util
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -174,7 +175,7 @@ class WatcherTests(unittest.TestCase):
     # Names that the watcher uses or used for its own work. A person can use them too.
     names = (".copied", ".to-review", ".partial", ".nntune-move-abcd1234")
     names += (".nntune-import-abcd1234", ".nntune-manifest.json.partial")
-    names += (".nntune-originals",)
+    names += (".nntune-originals", ".nntune-original-abcd1234-Album")
     album = hashlib.sha256(b"Album").hexdigest()[:8]
     names += (f".nntune-import-{album}", f".nntune-move-{album}")
 
@@ -304,13 +305,19 @@ class WatcherTests(unittest.TestCase):
 
     def found(self, pattern="*.flac"):
         """The files that match, except the originals that the watcher set aside."""
-        paths = self.data.rglob(pattern)
-        return [path for path in paths if ".nntune-originals" not in path.parts]
+        aside = set(self.set_aside())
+        return [p for p in self.data.rglob(pattern) if aside.isdisjoint(p.parents)]
+
+    def set_aside(self):
+        """The albums that the watcher set aside, by name. Each has a record beside it."""
+        albums = []
+        for record in self.data.rglob(".nntune-original-????????.json"):
+            albums += record.parent.glob(f"{record.stem}-*")
+        return sorted(albums, key=lambda album: album.name.split("-", 3)[3])
 
     def originals(self):
         """Each drop that the watcher set aside, as the files that it has."""
-        albums = self.data.rglob(".nntune-originals/*")
-        return [self.files(album) for album in sorted(albums)]
+        return [self.files(album) for album in self.set_aside()]
 
     def audio(self):
         return sorted(path.read_bytes() for path in self.found())
@@ -328,6 +335,17 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.files(self.review / "Album"), album)
             reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
             self.assertIn("beets", reason)
+
+        self.kill_at_each_step(prepare, check)
+
+    def test_a_kill_at_any_step_moves_an_album_in_ready_to_review_once(self):
+        def prepare():
+            self.put({self.ready / "Alice" / "Album" / "01.flac": b"one"})
+
+        def check():
+            self.assertEqual([p.name for p in self.listed(self.review)], ["Album"])
+            self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
+            self.assertEqual(self.audio(), [b"one"])
 
         self.kill_at_each_step(prepare, check)
 
@@ -510,7 +528,6 @@ class WatcherTests(unittest.TestCase):
 
     def test_the_original_is_set_aside_whole(self):
         source, album = self.two_tracks(), self.inbox / "Album"
-        original = self.inbox / ".nntune-originals" / "Album"
         linked = self.data / "linked.flac"
         for after in ("never", "0", "1", "2"):
             step, killed = 1, True
@@ -520,6 +537,7 @@ class WatcherTests(unittest.TestCase):
                 self.put({album / name: files[name] for name in files})
                 files["1.flac"] = (source / "1.flac").read_bytes()
                 shutil.copy2(source / "1.flac", album / "1.flac")
+                files["2.flac"] = (source / "2.flac").read_bytes()
                 shutil.copy2(source / "2.flac", linked)
                 (album / "2.flac").symlink_to("../../linked.flac")
                 (album / "missing").symlink_to("nowhere")
@@ -531,15 +549,13 @@ class WatcherTests(unittest.TestCase):
                         self.run_pass(settle_seconds=0)
                         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
                         self.assertEqual(self.originals(), [files])
-                        links = [
-                            os.readlink(original / n) for n in ("2.flac", "missing")
-                        ]
-                        self.assertEqual(links, ["../../linked.flac", "nowhere"])
+                        (original,) = self.set_aside()
+                        self.assertTrue((original / "2.flac").samefile(linked))
+                        self.assertEqual(os.readlink(original / "missing"), "nowhere")
                         self.assertTrue((original / "Empty").is_dir())
                         self.assertEqual(self.listed(self.inbox), [])
                         self.assertEqual(self.listed(self.review), [])
-                        want = (source / "2.flac").read_bytes()
-                        self.assertEqual(linked.read_bytes(), want)
+                        self.assertEqual(linked.read_bytes(), files["2.flac"])
                 step += 9  # Other tests stop at every step.
 
     def test_what_beets_skips_goes_to_review_once(self):
@@ -610,14 +626,20 @@ class WatcherTests(unittest.TestCase):
                             self.assertEqual(len(self.listed(self.review)), 1)
                     step += every
 
-    def test_someone_elses_file_with_the_name_of_the_originals_is_kept(self):
-        shutil.copytree(self.two_tracks(), self.inbox / "Album")
-        (self.inbox / ".nntune-originals").write_bytes(b"mine")
-        self.run_pass(settle_seconds=0)
-        self.assertEqual((self.inbox / ".nntune-originals").read_bytes(), b"mine")
-        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-        tracks = self.inbox.glob(".nntune-originals-*/Album/*.flac")
-        self.assertEqual([path.name for path in sorted(tracks)], ["1.flac", "2.flac"])
+    def test_the_originals_never_join_what_someone_else_has(self):
+        source = self.two_tracks()
+        names = (".nntune-originals", ".nntune-original-Album", *self.names)
+        mine = {self.inbox / name / "Album" / "1.flac": b"mine" for name in names}
+        mine[self.inbox / ".nntune-original-abcd1234.json"] = b"mine"
+        self.put(mine)
+        for _ in range(2):
+            shutil.copytree(source, self.inbox / "Album")
+            self.run_pass(settle_seconds=0)
+        self.assertEqual({path: path.read_bytes() for path in mine}, mine)
+        someone_elses = {self.inbox / name for name in names}
+        aside = [album for album in self.set_aside() if album not in someone_elses]
+        self.assertEqual([self.files(p) for p in aside], [self.files(source)] * 2)
+        self.assertEqual({album.parent for album in aside}, {self.inbox})
 
     def test_an_album_never_joins_a_folder_that_has_its_name(self):
         source = self.two_tracks()
@@ -796,9 +818,9 @@ class WatcherTests(unittest.TestCase):
 
         These are either the originals that the watcher set aside, or all others.
         """
-        folders = {}
+        folders, aside = {}, set(self.set_aside())
         for path in root.rglob("*.flac"):
-            if (".nntune-originals" in path.parts) == originals:
+            if aside.isdisjoint(path.parents) != originals:
                 folders.setdefault(path.parent, []).append(self.track(path))
         return sorted(sorted(tracks) for tracks in folders.values())
 
@@ -1044,12 +1066,181 @@ class WatcherTests(unittest.TestCase):
                                 if p.suffix
                             }
                         self.assertEqual(review, [] if match and not disc else [files])
-                        original = self.inbox / ".nntune-originals" / "Album"
-                        target = os.readlink(original / "CD2" if disc else original)
-                        self.assertEqual(
-                            target, "../../outside" if disc else "../outside"
-                        )
+                        (original,) = self.set_aside()
+                        link = original / "CD2" if disc else original
+                        self.assertTrue(link.is_symlink() and link.samefile(outside))
                 step += 5
+
+    def test_an_album_is_checked_whatever_its_name_is(self):
+        """Only an album that the watcher set aside is no longer checked."""
+        os.environ["MATCH"] = ""
+        for self.separate_mounts in (True, False):
+            self.empty()
+            self.put({self.ready / "Album" / "1.flac": b"first"})
+            self.run_pass()
+            aside = {path: self.files(path) for path in self.set_aside()}
+            self.assertEqual(len(aside), self.separate_mounts)
+            names = [".nntune-originals", ".nntune-original-", *self.names]
+            names += [path.name for path in aside]
+            folders = [f"Mix{name}" for name in names]
+            folders += [f"Mix/{name}" for name in names]
+            folders += [f"Mix/{name}/CD1" for name in names]
+            folders += names[: -len(aside)] if aside else names
+            bad = {
+                self.ready / folder / track: f"{folder}/{track}".encode()
+                for folder in folders
+                for track in ("1.flac", "1.nntune-originals.flac")
+            }
+            self.put(bad)
+            for _ in range(2):
+                self.run_pass()
+                with self.subTest(separate_mounts=self.separate_mounts):
+                    self.assertEqual([path for path in bad if path.exists()], [])
+                    review = self.files(self.review).values()
+                    self.assertCountEqual(review, [b"first", *bad.values()])
+                    now = {path: self.files(path) for path in aside}
+                    self.assertEqual(now, aside)
+
+    def test_an_album_is_checked_before_it_is_published_whatever_its_name_is(self):
+        os.environ["MATCH"] = "1"
+        for name in (".nntune-originals", ".nntune-original-abcd1234-Album"):
+            for album, track in ((f"Mix{name}", "1.flac"), ("Mix", f"1{name}.flac")):
+                self.empty()
+                self.flac(self.inbox / album / track, 1, "TITLE=No track number")
+                with self.subTest(album=album, track=track):
+                    self.run_pass()
+                    self.assertEqual(self.listed(self.ready), [])
+                    (review,) = self.listed(self.review)
+                    self.assertEqual(list(self.files(review)), [track])
+                    self.assertEqual(self.entries(), {})
+
+    def through(self, folder):
+        """The tracks that someone who opens the folder finds in it, also behind links."""
+        found = {}
+        for path, folders, names in os.walk(folder, followlinks=True):
+            for loop in [name for name in folders if name == "Loop"]:
+                self.assertTrue(Path(path, loop).samefile(folder))
+                folders.remove(loop)
+            for track in (Path(path, name) for name in names):
+                if track.suffix == ".flac":
+                    found[str(track.relative_to(folder))] = track.read_bytes()
+        return found
+
+    def test_each_link_leads_to_the_same_file_after_its_album_moved(self):
+        tracks = {}
+        for number, name in enumerate(
+            ("one", "disc", "loose", "album", "own", "wrong")
+        ):
+            path = self.data.parent / "tracks" / f"{name}.flac"
+            self.flac(path, number, "TRACKNUMBER=1", f"TITLE={name}")
+            tracks[name] = path.read_bytes()
+        outside = self.data / ".outside"
+        there = {
+            outside / "1.flac": tracks["one"],
+            outside / "Disc" / "2.flac": tracks["disc"],
+            outside / "Loose.flac": tracks["loose"],
+            outside / "Linked" / "4.flac": tracks["album"],
+        }
+        # The same text leads here from a folder that is one level further up or down.
+        names = [path.relative_to(outside) for path in there]
+        for place in (self.data.parent, self.inbox, self.ready, self.review):
+            for name in names:
+                there[place / ".outside" / name] = tracks["wrong"]
+                there[place / ".outside" / name.with_name("nntune-manifest.json")] = b""
+        want = {
+            "1.flac": tracks["one"],
+            "CD2/1.flac": tracks["one"],
+            "Disc/2.flac": tracks["disc"],
+            "5.flac": tracks["own"],
+            "6.flac": tracks["own"],
+            "CD2/7.flac": tracks["own"],
+        }
+        loose = [{"Loose.flac": tracks["loose"]}, {"4.flac": tracks["album"]}]
+
+        def drop(album, whole):
+            self.put({album / "5.flac": tracks["own"]})
+            (album / "CD2").mkdir()
+            links = {
+                album / "1.flac": outside / "1.flac",
+                album / "CD2" / "1.flac": outside / "1.flac",
+                album / "Disc": outside / "Disc",
+                album / "6.flac": album / "5.flac",
+                album / "CD2" / "7.flac": album / "5.flac",
+                album / "Loop": album,
+                album / "CD2" / "Loop": album,
+                self.inbox / "Loose.flac": outside / "Loose.flac",
+                self.inbox / "Linked": outside / "Linked",
+            }
+            for link, target in links.items():
+                if not whole:  # Go up to the data folder, and down again by name.
+                    up = os.path.relpath(self.data, link.parent)
+                    target = Path(up, target.relative_to(self.data))
+                link.symlink_to(target)
+
+        for album, matches in (
+            (self.inbox / "Album", ("1", "")),
+            (self.ready / "Alice" / "Album", ("",)),
+        ):
+            for match, whole, self.separate_mounts in itertools.product(
+                matches, (True, False), (True, False)
+            ):
+                os.environ["MATCH"] = match
+                step, killed = 1, True
+                while killed:
+                    self.empty()
+                    self.put(there)
+                    drop(album, whole)
+                    killed = self.killed_before_change(step)
+                    second = not os.path.lexists(album)
+                    if second:  # From now on, the old name leads to another album.
+                        self.put({album / "5.flac": tracks["wrong"]})
+                    with self.subTest(
+                        album=album.parent.name,
+                        match=match,
+                        whole=whole,
+                        separate_mounts=self.separate_mounts,
+                        step=step,
+                    ):
+                        for _ in range(2):
+                            self.run_pass()
+                            aside = [self.through(p) for p in self.set_aside()]
+                            for drops in (want, *loose):
+                                self.assertEqual(aside.count(drops), 1)
+                            self.assertLessEqual(len(aside), 3 + second)
+                            review = [self.through(p) for p in self.review.iterdir()]
+                            if not match:
+                                for drops in (want, *loose):
+                                    self.assertEqual(review.count(drops), 1)
+                            now = {path: path.read_bytes() for path in there}
+                            self.assertEqual(now, there)
+                    step += 97
+
+    def test_a_repair_of_tags_never_reaches_a_linked_file(self):
+        outside = self.data / "outside" / "1.flac"
+        # metaflac writes in place if there is room for the tags. Otherwise it makes a file.
+        for padding in (4096, 0):
+            for link in ("whole", "relative", "hard"):
+                self.empty()
+                tags = ("TITLE=Echo", "ARTIST=Alice", "ARTIST=Alice", "TRACKNUMBER=1")
+                self.flac(outside, 1, *tags)
+                command = ["metaflac", "--dont-use-padding", f"--add-padding={padding}"]
+                subprocess.run([*command, outside], check=True)
+                track = self.ready / "Album" / "1.flac"
+                track.parent.mkdir()
+                if link == "hard":
+                    track.hardlink_to(outside)
+                else:
+                    text = outside if link == "whole" else "../../outside/1.flac"
+                    track.symlink_to(text)
+                before = (outside.read_bytes(), outside.stat().st_ino)
+                with self.subTest(link=link, padding=padding):
+                    for _ in range(2):
+                        self.run_pass()
+                    after = (outside.read_bytes(), outside.stat().st_ino)
+                    self.assertEqual(after, before)
+                    self.assertEqual(self.published(), [["Echo"]])
+                    _, fields = flac.read_flac_metadata(track)
+                    self.assertEqual(fields["ARTIST"], ["Alice"])
 
     def test_a_link_to_a_read_only_folder_can_be_imported(self):
         self.changes = self.changes | {"os.chmod"}
