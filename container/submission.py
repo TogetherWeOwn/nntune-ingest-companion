@@ -117,18 +117,20 @@ def submit_local(source, reference, outbox):
             saved = json.loads((target / "nntune-manifest.json").read_text())
             if check_output(source, reference, target) != saved:
                 raise BadAlbum("The submitted album has changed.")
+            # An interruption after delivery can leave the prepared copies behind.
+            if pending.exists():
+                shutil.rmtree(pending)
             return False
 
         pinned = pending / "sources.json"
-        if pending.exists():
-            if not pinned.is_file() or json.loads(pinned.read_text()) != inputs:
-                raise BadAlbum("Pending source digests do not match this album.")
-        else:
-            with TemporaryDirectory(dir=outbox, prefix=".init-") as tmp:
-                new = Path(tmp) / "pending"
-                new.mkdir(mode=0o700)
-                (new / "sources.json").write_text(json.dumps(inputs))
-                new.rename(pending)
+        if not any(pending.glob("*.flac")):
+            # Nothing is prepared yet, so a corrected album can start again.
+            if pending.exists():
+                shutil.rmtree(pending)
+            pending.mkdir(mode=0o700)
+            pinned.write_text(json.dumps(inputs))
+        elif not pinned.is_file() or json.loads(pinned.read_text()) != inputs:
+            raise BadAlbum("Pending source digests do not match this album.")
 
         with TemporaryDirectory(dir=pending) as tmp:
             work = Path(tmp)
