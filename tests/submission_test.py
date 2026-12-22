@@ -31,6 +31,10 @@ WORKING_NAMES = (
 )
 
 
+def content(path):
+    return os.readlink(path) if path.is_symlink() else path.read_bytes()
+
+
 def pcm(path):
     return subprocess.check_output(
         ["flac", "-dcs", "--force-raw-format", "--endian=little", "--sign=signed", path]
@@ -41,10 +45,10 @@ class SubmissionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        self.source = root / "source"
+        self.root = Path(tmp.name)
+        self.source = self.root / "source"
         self.source.mkdir()
-        self.outbox = root / "outbox"
+        self.outbox = self.root / "outbox"
         self.target = self.outbox / RELEASE
         self.release = fixture.repeated_titles(RELEASE)
         self.files = []
@@ -226,7 +230,7 @@ class SubmissionTests(unittest.TestCase):
             if folder / name != pending / "sources.json"
         ]
         kept = {
-            path: f"unrelated {path.name}".encode()
+            path: b"\xff unrelated " + path.name.encode()
             for path in (
                 *inside,
                 pending / "bonus.flac",
@@ -253,7 +257,7 @@ class SubmissionTests(unittest.TestCase):
             expected,
         )
         for path, data in kept.items():
-            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(content(path), data)
         result = json.loads((self.target / "nntune-manifest.json").read_text())
         for disc, (source, row) in enumerate(
             zip(self.files, result["tracks"], strict=True), 1
@@ -268,7 +272,10 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(row["tags"]["MUSICBRAINZ_TRACKID"], RECORDINGS[disc - 1])
 
     def submit_in_child(self, reference, kill_before=None):
-        """Return True on delivery, False on a replay, None if killed before that change."""
+        """Return True on delivery, False on a replay, None if killed.
+
+        kill_before is the number of a change or the name of its audit event.
+        """
         changes = {
             "os.mkdir",
             "os.symlink",
@@ -285,7 +292,7 @@ class SubmissionTests(unittest.TestCase):
             writes = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR)
             if writes or event in changes:
                 seen += 1
-                if seen == kill_before:
+                if kill_before in (seen, event):
                     os.kill(os.getpid(), signal.SIGKILL)
 
         child = os.fork()
@@ -317,6 +324,80 @@ class SubmissionTests(unittest.TestCase):
             shutil.rmtree(self.outbox)
             step += 1
         self.assertGreater(step, 20)
+        self.assertEqual(reference, submission.manifest(self.source))
+
+    def stage_another_submission(self, kind):
+        """Stop another submission just before delivery. Return its staged album and a link."""
+        source, outbox = self.root / "other source", self.outbox
+        shutil.copytree(self.source, source)
+        release = self.release
+        if kind == "another release":
+            release = {**self.release, "id": fixture.RELEASES[1]}
+        elif kind == "another outbox":
+            outbox = self.root / "other outbox"
+        if kind != "another outbox":
+            for path in source.iterdir():
+                audio = fixture.FLAC(path)
+                audio["musicbrainz_albumid"] = release["id"]
+                audio["remark"] = kind
+                audio.save()
+        with (
+            patch.multiple(self, source=source, outbox=outbox),
+            patch.object(fixture, "release", return_value=release),
+        ):
+            reference = submission.manifest(source)
+            self.assertIsNone(self.submit_in_child(reference, "os.rename"))
+        (album,) = outbox.glob(f".{release['id']}.*.work/*.album")
+        self.assertEqual(len(list(album.iterdir())), len(self.files) + 1)
+        aside = self.root / "aside"
+        aside.mkdir()
+        link = (album.parent / "000.flac").rename(aside / "002.flac")
+        album = album.rename(aside / album.name)
+        shutil.rmtree(source)
+        shutil.rmtree(outbox)
+        return album, link
+
+    def test_the_staged_album_of_another_submission_is_kept(self):
+        reference = self.tag_source()
+        # Load beets once for every child.
+        submission.submit_local(self.source, reference, self.outbox)
+        shutil.rmtree(self.outbox)
+        second = self.files[1].read_bytes()
+        self.files[1].unlink()
+        incomplete = submission.manifest(self.source)
+        self.files[1].write_bytes(second)
+        for kind in ("another release", "another source", "another outbox"):
+            for stage, event in (
+                ("resume", "os.rename"),
+                ("reset", "os.symlink"),
+                ("replay", "os.remove"),
+            ):
+                with self.subTest(kind=kind, stage=stage):
+                    others = self.stage_another_submission(kind)
+                    if stage == "reset":
+                        self.files[1].unlink()
+                        self.assertIsNone(self.submit_in_child(incomplete, event))
+                    else:
+                        self.assertIsNone(self.submit_in_child(reference, event))
+                    self.assertEqual(self.target.exists(), stage == "replay")
+                    (work,) = self.outbox.glob("*.work")
+                    kept = {}
+                    for path in others:
+                        path = path.rename(work / path.name)
+                        files = path.iterdir() if path.is_dir() else [path]
+                        kept.update((file, content(file)) for file in files)
+                    if stage == "reset":
+                        with self.assertRaisesRegex(pipeline.BadAlbum, "missing"):
+                            submission.submit_local(
+                                self.source, incomplete, self.outbox
+                            )
+                        self.files[1].write_bytes(second)
+                    self.assertEqual(self.submit_in_child(reference), stage != "replay")
+                    self.assertFalse(self.submit_in_child(reference))
+                    self.check_one_complete_submission(kept)
+                shutil.rmtree(self.root / "aside", ignore_errors=True)
+                shutil.rmtree(self.outbox, ignore_errors=True)
+                self.files[1].write_bytes(second)
         self.assertEqual(reference, submission.manifest(self.source))
 
     def test_a_refused_album_can_be_submitted_after_its_missing_disc_is_added(self):
