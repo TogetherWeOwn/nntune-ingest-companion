@@ -406,7 +406,10 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual([path for path in copies if not path.is_file()], [])
                 album = self.ready / "Alice" / "Album"
                 self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
-                self.assertEqual(len(list(self.data.rglob("*.flac"))), 3)
+                # beets had tagged these before the stop, so no other file is the same.
+                tagged = len(list(self.review.rglob("*.flac")))
+                self.assertEqual(tagged, int(float(after)))
+                self.assertEqual(len(list(self.data.rglob("*.flac"))), 3 + tagged)
 
     def test_an_import_that_fails_partway_goes_to_review_whole(self):
         source = self.two_tracks()
@@ -628,6 +631,34 @@ class WatcherTests(unittest.TestCase):
         (album,) = self.review.iterdir()
         self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
         self.assertIn("3.flac", (album / ".nntune-reason.txt").read_text())
+
+    def test_files_dropped_after_a_stopped_import_do_not_replace_or_join_its_files(
+        self,
+    ):
+        source, name = self.two_tracks(), "\u97f3" * 85  # 255 bytes, the limit on Linux
+        for what, track, sample, apart in (
+            ("another album with the same file name", "1.flac", 9, True),
+            ("another album with another file name", "9.flac", 9, True),
+            ("the same audio with other tags", "1.flac", 1, False),
+        ):
+            self.empty()
+            shutil.copytree(source, self.inbox / name)
+            self.pass_that_stops("2")
+            drop = self.inbox / name / track
+            self.flac(drop, sample, "TRACKNUMBER=1", "TITLE=Other")
+            with self.subTest(what):
+                for _ in range(2):
+                    self.run_pass(settle_seconds=0)
+                folders = {}
+                for path in self.data.rglob("*.flac"):
+                    show = ["metaflac", "--show-tag=TITLE", path]
+                    title = subprocess.check_output(show, text=True).strip()[6:]
+                    folders.setdefault(title, []).append(path.parent)
+                self.assertEqual(sorted(folders), ["Echo 1", "Echo 2", "Other"])
+                self.assertEqual([len(places) for places in folders.values()], [1] * 3)
+                if apart:
+                    self.assertEqual(folders["Echo 1"], folders["Echo 2"])
+                    self.assertNotEqual(folders["Echo 1"], folders["Other"])
 
     def test_each_library_entry_leads_to_its_own_recording(self):
         new, other = self.two_tracks(), self.two_tracks("Other", sample=4)
