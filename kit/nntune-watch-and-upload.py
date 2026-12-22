@@ -126,15 +126,19 @@ def end_work(work: Work) -> None:
         work.folder.rmdir()
 
 
+def add_to_name(path: Path, end: str) -> Path:
+    """Add end to the name, and keep the name within the usual limit of 255 bytes."""
+    start = os.fsencode(path.name)[: 255 - len(end)].decode("utf-8", "ignore")
+    return path.with_name(start + end)
+
+
 def free_path(path: Path, used: Callable[[Path], bool] = os.path.lexists) -> Path:
-    """Return path, or a free name like it that fits the usual limit of 255 bytes."""
-    name, number = path.name, int(time.time())
-    while used(path):
-        end = f"-{number}"
-        start = os.fsencode(name)[: 255 - len(end)].decode("utf-8", "ignore")
-        path = path.with_name(start + end)
+    """Return path, or a free path like it with a number after the name."""
+    free, number = path, int(time.time())
+    while used(free):
+        free = add_to_name(path, f"-{number}")
         number += 1
-    return path
+    return free
 
 
 def same_entry(a: Path, b: Path) -> bool:
@@ -247,12 +251,12 @@ def undo_import(work: Work) -> Tuple[Path, List[str]]:
     """Put back what beets had moved. Return the album and the files it still lacks."""
     files = work.record["files"]
     album = work.folder.parent / work.record["name"]
-    if any(
-        audio and os.path.lexists(album / name) and audio_of(album / name) != audio
-        for name, audio in files.items()
+    there = {n: a for n, a in files.items() if a and os.path.lexists(album / n)}
+    if any(audio_of(album / name) != audio for name, audio in there.items()) or (
+        not there and find_tracks(album)
     ):
         # A different album has this name now, so keep the two apart.
-        album = album.with_name(f"{album.name}-{work.folder.name[-8:]}")
+        album = add_to_name(album, f"-{work.folder.name[-8:]}")
     moved: Dict[str, List[Path]] = {}
     for track in find_tracks(work.away / "importing"):
         moved.setdefault(audio_of(track), []).append(track)
@@ -509,11 +513,9 @@ def finish_import(
         if error and len(missing) < len(files):
             move_to_needs_review(album, needs_review_dir, error)
         left = [path for path in importing.rglob("*") if not path.is_dir()]
-        known = set(files.values()) - {""}
-        if (missing and left) or any(
-            audio_of(track) not in known for track in find_tracks(importing)
-        ):
+        if (missing and left) or find_tracks(importing):
             # One of these can be what the album lacks, such as a half-written track.
+            # A track can also have tags that its replacement in the inbox does not have.
             reason = error or "The import was stopped, and these files are left over."
             move_to_needs_review(importing, needs_review_dir, reason, name)
         delete(entries(importing))  # The album has all of its files without these.
