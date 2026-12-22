@@ -245,7 +245,7 @@ class WatcherTests(unittest.TestCase):
     changes = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
     changes |= {"sqlite3.connect"}
 
-    def before_change(self, step, act):
+    def before_change(self, step, act, codes=(0, 2, -signal.SIGKILL)):
         """Run one pass in a child process that acts before its nth filesystem change.
 
         Return whether there were that many changes.
@@ -269,7 +269,7 @@ class WatcherTests(unittest.TestCase):
             finally:
                 os._exit(1)
         code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
-        self.assertIn(code, (0, 2, -signal.SIGKILL))
+        self.assertIn(code, codes)
         return code != 0
 
     def kill_at_each_step(self, prepare, check, every=1):
@@ -478,6 +478,23 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(os.waitpid(child, 0)[1], 0)
         self.assertEqual(os.listdir(self.inbox), ["Album"])
         self.assertEqual(os.listdir(self.ready), [])
+
+    def test_a_disk_that_is_full_at_any_step_leaves_no_stray_record(self):
+        def fill_disk():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+        self.separate_mounts, step, full = True, 1, True
+        while full:
+            self.empty()
+            self.put({self.ready / "Album" / "01.flac": b"one"})
+            full = self.before_change(step, fill_disk, codes=(0, 1, 2))
+            with self.subTest(step=step):
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
+                self.assertEqual(self.originals(), [{"01.flac": b"one"}])
+                records = [*self.ready.rglob(".nntune-original-????????.json")]
+                self.assertEqual(len(records), 1)
+            step += 1
 
     def test_an_import_that_outlives_the_watcher_is_waited_for(self):
         source = self.two_tracks()
