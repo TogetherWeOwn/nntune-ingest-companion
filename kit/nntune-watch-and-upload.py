@@ -6,6 +6,7 @@ import contextlib
 import errno
 import fcntl
 import filecmp
+import hashlib
 import importlib.util
 import json
 import os
@@ -30,12 +31,16 @@ MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
 FIELDS = {
     MOVE: {"folder", "away", "name", "source", "reason"},
-    IMPORT: {"folder", "away", "name", "files"},
+    IMPORT: {"folder", "away", "name"},
 }
 NEW = (
     "nntune_new"  # beets sets this field on what it imports. It never leaves the copy.
 )
 TABLES = {"items", "albums", "item_attributes", "album_attributes", "migrations"}
+SKIPPED = (
+    "beets skipped auto-tagging (ambiguous match or missing AcoustID key/match). "
+    "Tag manually with MusicBrainz Picard or `beet import` interactively."
+)
 
 spec = importlib.util.spec_from_file_location("nntune_validate_flac", DEFAULT_VALIDATOR)
 validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
@@ -54,9 +59,9 @@ def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
 class Work:
     """Two folders for one move or import, one on each side of it.
 
-    The watcher makes both folders itself, and nothing else writes in them. That is the
-    only proof that a file is its own, so it deletes nothing outside them. A name or
-    matching content proves nothing, because a person can have the same file.
+    The watcher makes both folders itself, and nothing else writes in them. An album that
+    it imports waits beside the first one. Only its place tells which drop a file belongs
+    to. A name or matching content does not, because a person can have the same file.
     """
 
     folder: Path  # Holds the record. Without a complete one, the folder is left alone.
@@ -72,7 +77,14 @@ def start_work(
     with contextlib.ExitStack() as undo:  # A full disk must not leave folders behind.
         folder = Path(tempfile.mkdtemp(prefix=kind, dir=parent))
         undo.callback(shutil.rmtree, folder)
-        away = Path(tempfile.mkdtemp(prefix=kind, dir=away_parent))
+        # With `incremental: yes`, beets skips a folder that it imported before. It knows
+        # the folder by its path, so albums with the same name need the same path.
+        name = hashlib.sha256(os.fsencode(record["name"])).hexdigest()[:8]
+        away = away_parent / f"{kind}{name}"
+        try:
+            away.mkdir(mode=0o700)
+        except FileExistsError:  # It can be someone else's.
+            away = Path(tempfile.mkdtemp(prefix=kind, dir=away_parent))
         undo.callback(away.rmdir)
         away_name = os.path.relpath(away, parent)
         record = {**record, "folder": folder.name, "away": away_name}
@@ -117,7 +129,8 @@ def wait_for_lock(file: IO[str]) -> None:
 
 
 def end_work(work: Work) -> None:
-    for name in ("copy", "reason", "move.json", "library.json", "library.db"):
+    names = ("copy", "reason", "move.json", "library.json", "library.db", "files.json")
+    for name in names:
         delete(entries(work.folder / name))
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
@@ -212,16 +225,21 @@ def finish_move(work: Work) -> bool:
 
 
 def move_to_needs_review(
-    src: Path, needs_review_dir: Path, reason: str, name: str = ""
+    src: Path,
+    needs_review_dir: Path,
+    reason: str,
+    name: str = "",
+    old: Optional[Path] = None,
 ) -> None:
+    """Move an album. If it changes meanwhile, it goes back to its old path."""
     name = name or src.name
     record = {
         "name": name,
-        "source": os.path.relpath(src, needs_review_dir),
+        "source": os.path.relpath(old or src, needs_review_dir),
         "reason": reason.strip() + "\n",
     }
     with start_work(MOVE, needs_review_dir, src.parent, record) as work:
-        # From here on, whatever has the old name is a new album.
+        # From here on, whatever is at the old path is a new album.
         src.rename(work.away / "album")
         if finish_move(work):
             print(f"[REVIEW] Moved {name} -> {needs_review_dir} ({reason})")
@@ -239,44 +257,28 @@ def unpublished(ready_dir: Path) -> List[Path]:
     return [p for p in find_tracks(ready_dir) if not (p.parent / MANIFEST).exists()]
 
 
-def audio_of(track: Path) -> str:
-    """Hash the audio, which stays the same when beets changes the tags."""
-    if track.suffix.lower() == ".flac" and track.is_file():
-        with contextlib.suppress(ValueError):  # beets cannot match a broken FLAC.
-            return validate_flac.audio_sha256(track)
-    return ""
+def taken_album(work: Work) -> Path:
+    """Where the album waits during its import.
+
+    It is as deep as in the inbox, so that a relative link in it still works.
+    """
+    return work.folder.with_name(work.folder.name + "-album")
 
 
-def undo_import(work: Work) -> Tuple[Path, List[str]]:
-    """Put back what beets had moved. Return the album and the files it still lacks."""
-    files = work.record["files"]
-    album = work.folder.parent / work.record["name"]
-    there = {n: a for n, a in files.items() if a and os.path.lexists(album / n)}
-    if any(audio_of(album / name) != audio for name, audio in there.items()) or (
-        not there and find_tracks(album)
-    ):
-        # A different album has this name now, so keep the two apart.
-        album = add_to_name(album, f"-{work.folder.name[-8:]}")
-    moved: Dict[str, List[Path]] = {}
-    for track in find_tracks(work.away / "importing"):
-        moved.setdefault(audio_of(track), []).append(track)
-    for audio in set(files.values()) - {""}:
-        originals = [album / name for name in files if files[name] == audio]
-        # Two tracks can have the same audio, so start with one that is not back yet.
-        tracks = moved.get(audio, [])
-        tracks.sort(key=lambda track: same_as_any(track, originals))
-        for original in originals:
-            if tracks and not os.path.lexists(original):
-                original.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(tracks[0], work.folder / "copy")
-                shutil.move(str(work.folder / "copy"), str(original))
-                tracks.pop(0).unlink()
-        delete([track for track in tracks if same_as_any(track, originals)])
-    return album, [name for name in files if not os.path.lexists(album / name)]
+def copied_album(work: Work) -> Path:
+    """The copy of the album that beets takes the tracks from."""
+    return work.away / "source" / work.record["name"]
 
 
-def same_as_any(track: Path, others: List[Path]) -> bool:
-    return any(same_entry(track, other) for other in others)
+def is_imported(work: Work) -> bool:
+    """Whether beets was done, so that the album has to be published."""
+    step = work.folder / "move.json"
+    return (work.away / "imported").is_dir() or step.exists()
+
+
+def digest_of(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
@@ -285,6 +287,8 @@ def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
     An entry in the real library must never lead to another recording. The final path of
     an album is not known until beets is done, so its entries stay in the copy until then.
     """
+    if not beets_config.is_file():
+        return f"Missing beets config: {beets_config}"
     proc = subprocess.run(
         ["beet", "-vv", "-c", str(beets_config), "config"],
         stdin=subprocess.DEVNULL,
@@ -326,6 +330,22 @@ class Added:
     album: Optional[int]
     stored: bytes
     path: Path  # Relative to the folder that beets worked in.
+
+
+def inbox_entries(
+    work: Work, library: sqlite3.Connection
+) -> List[Tuple[int, Optional[int], str]]:
+    """List the entries that a stop of an older version left for files in the inbox.
+
+    Return the id of each item, the id of its album, and the name of the file.
+    """
+    music = json.loads((work.folder / "library.json").read_text())["music"]
+    album, names = work.folder.parent / work.record["name"], {}
+    for name in json.loads((work.folder / "files.json").read_text()):
+        for path in (album / name, os.path.relpath(album / name, music)):
+            names[os.fsencode(path)] = name
+    rows = library.execute("SELECT id, album_id, path FROM items").fetchall()
+    return [(id, album_id, names[path]) for id, album_id, path in rows if path in names]
 
 
 def library_copy(work: Work) -> str:
@@ -466,30 +486,76 @@ def update_library(work: Work, ready_dir: Path) -> None:
             if track.album not in albums:
                 albums[track.album] = add("album", track.album)
             add("item", track.id, album_id=albums[track.album])
-        # A stop of an older version left entries for the files in the inbox. beets
-        # replaces those when it imports the files again.
-        for name in work.record["files"]:
-            path = work.folder.parent / work.record["name"] / name
-            either = (os.fsencode(path), os.fsencode(os.path.relpath(path, music)))
-            query = "SELECT id, album_id FROM main.items WHERE path IN (?, ?)"
-            for item, album in real.execute(query, either).fetchall():
-                remove("item", item)
-                query = "SELECT 1 FROM main.items WHERE album_id = ?"
-                if not real.execute(query, (album,)).fetchone():
-                    remove("album", album)
+        for item, album, _ in inbox_entries(work, real):  # beets replaced its copies.
+            remove("item", item)
+            query = "SELECT 1 FROM main.items WHERE album_id = ?"
+            if not real.execute(query, (album,)).fetchone():
+                remove("album", album)
         real.commit()
+
+
+def import_copy(work: Work, beets_config: Path, library: Path) -> str:
+    """Let beets import a copy of the album. Return what went wrong, if anything."""
+    source, importing = copied_album(work), work.away / "importing"
+
+    def broken_links(folder: str, names: List[str]) -> List[str]:
+        return [n for n in names if not os.path.exists(os.path.join(folder, n))]
+
+    try:
+        shutil.copytree(taken_album(work), source, ignore=broken_links)
+        copied = [path for path in source.rglob("*") if path.is_file()]
+        files = {str(path.relative_to(source)): digest_of(path) for path in copied}
+        (work.folder / "files.json").write_text(json.dumps(files))
+    except OSError as error:
+        return f"The album could not be copied: {error}"
+    with contextlib.closing(sqlite3.connect(library)) as own:
+        # beets replaces an entry when it imports a file with the same path.
+        for item, _, name in inbox_entries(work, own):
+            path = os.fsencode(source / name)
+            own.execute("UPDATE items SET path = ? WHERE id = ?", (path, item))
+        own.commit()
+    importing.mkdir()
+    beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
+    proc = subprocess.run(
+        [*beet, "import", "-q", "--set", f"{NEW}=1", str(source)],
+        capture_output=True,
+        text=True,
+        pass_fds=[work.lock.fileno()],
+    )
+    if proc.returncode != 0:
+        return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+    shutil.copy(library, work.folder / "library.db")
+    if not library_matches_files(work):
+        return "The files that beets moved do not match its library."
+    importing.rename(work.away / "imported")
+    return ""
+
+
+def delete_imported(work: Work) -> None:
+    """Delete the files that beets moved out of the copy, unless they changed since then."""
+    taken, source = taken_album(work), copied_album(work)
+    for name, digest in json.loads((work.folder / "files.json").read_text()).items():
+        file = taken / name
+        if (
+            file.is_file()
+            and not (source / name).exists()
+            and digest_of(file) == digest
+        ):
+            file.unlink()
+    folders = [path for path in entries(taken) if path.is_dir()]
+    delete([p for p in folders if not (source / p.relative_to(taken)).exists()])
 
 
 def finish_import(
     work: Work, needs_review_dir: Path, validator_path: Path, error: str = ""
 ) -> int:
-    """Publish what beets finished. Otherwise put the album back or send it to review.
+    """Publish what beets imported. Then give back the files that it did not import.
 
     Return how many albums failed validation.
     """
-    importing, imported = work.away / "importing", work.away / "imported"
+    taken, imported = taken_album(work), work.away / "imported"
     name, ready_dir, failures = work.record["name"], work.away.parent, 0
-    if (work.folder / "move.json").exists() or imported.is_dir():
+    if is_imported(work):
         update_library(work, ready_dir)
         for folder in album_folders(added_tracks(work)):
             album = imported / folder
@@ -503,76 +569,50 @@ def finish_import(
                 )
             else:
                 publish(work, folder, ready_dir)
-        delete([path for path in entries(imported) if path.is_dir()])
-    elif importing.is_dir():
-        files = work.record["files"]
-        album, missing = undo_import(work)
-        if missing:
-            error += "\nThe import was stopped, and these files are missing:\n"
-            error += "\n".join(missing)
-        if error and len(missing) < len(files):
-            move_to_needs_review(album, needs_review_dir, error)
-        left = [path for path in importing.rglob("*") if not path.is_dir()]
-        if (missing and left) or find_tracks(importing):
-            # One of these can be what the album lacks, such as a half-written track.
-            # A track can also have tags that its replacement in the inbox does not have.
-            reason = error or "The import was stopped, and these files are left over."
-            move_to_needs_review(importing, needs_review_dir, reason, name)
-        delete(entries(importing))  # The album has all of its files without these.
+        delete_imported(work)
+        if find_tracks(taken):
+            skipped = find_tracks(copied_album(work))
+            error = SKIPPED if skipped else "These tracks changed during the import."
+    if all(path.is_dir() for path in taken.rglob("*")):
+        delete(entries(taken))
+    if os.path.lexists(taken):
+        old = work.folder.parent / name
+        if error:
+            move_to_needs_review(taken, needs_review_dir, error, name, old)
+        else:
+            taken.rename(free_path(old))
+    # The rest is only copies.
+    delete([path for path in entries(imported) if path.is_dir()])
+    delete(entries(work.away / "importing"))
+    delete(entries(work.away / "source"))
     end_work(work)
     return failures
 
 
-def run_beets_on_album(
-    album_dir: Path,
+def import_album(
+    work: Work,
     beets_config: Path,
-    ready_dir: Path,
     needs_review_dir: Path,
     validator_path: Path,
-) -> Tuple[Optional[str], int]:
-    """Return why the album is still in the inbox, and how many albums failed validation."""
-    if not beets_config.is_file():
-        return f"Missing beets config: {beets_config}", 0
-    files = {
-        str(path.relative_to(album_dir)): audio_of(path)
-        for path in sorted(album_dir.rglob("*"))
-        if path.is_symlink() or not path.is_dir()
-    }
-    record = {"name": album_dir.name, "files": files}
-    with (
-        start_work(IMPORT, album_dir.parent, ready_dir, record) as work,
-        tempfile.TemporaryDirectory(prefix="nntune-") as temp,
-    ):
-        library = Path(temp) / "library.db"
-        error = copy_library(beets_config, work.folder, library)
-        if error:
-            end_work(work)
-            return error, 0
-        importing = work.away / "importing"
-        importing.mkdir()
-        beet = ["beet", "-c", str(beets_config), "-d", str(importing)]
-        beet += ["-l", str(library)]
-        proc = subprocess.run(
-            [*beet, "import", "-q", "--set", f"{NEW}=1", str(album_dir)],
-            capture_output=True,
-            text=True,
-            pass_fds=[work.lock.fileno()],
-        )
-        if proc.returncode != 0:
-            error = f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
-        else:
-            shutil.copy(library, work.folder / "library.db")
-            if library_matches_files(work):
-                importing.rename(work.away / "imported")
-            else:
-                error = "The files that beets moved do not match its library."
-        failures = finish_import(work, needs_review_dir, validator_path, error)
-    if list(album_dir.rglob("*.flac")):
-        return (
-            "beets skipped auto-tagging (ambiguous match or missing AcoustID key/match). "
-            "Tag manually with MusicBrainz Picard or `beet import` interactively."
-        ), failures
-    return None, failures
+    settle_seconds: float,
+) -> int:
+    """Import the album that the watcher took. After a stop, go on or start again.
+
+    The files that someone dropped stay as they are until beets has imported a copy of
+    all of them, so starting again needs nothing from the first try.
+    """
+    error = ""
+    if not is_imported(work) and find_tracks(taken_album(work)):
+        if not folder_is_settled(taken_album(work), settle_seconds):
+            return 0  # Someone is still writing it. The next pass looks again.
+        print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
+        delete(entries(work.away / "source"))
+        delete(entries(work.away / "importing"))
+        with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
+            library = Path(temp) / "library.db"
+            error = copy_library(beets_config, work.folder, library)
+            error = error or import_copy(work, beets_config, library)
+    return finish_import(work, needs_review_dir, validator_path, error)
 
 
 def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
@@ -611,36 +651,38 @@ def process_once(
         finish_move(work)
     failures = 0
     for work in unfinished_work(inbox_dir, IMPORT):
-        failures += finish_import(work, needs_review_dir, validator_path)
+        if skip_beets:
+            failures += finish_import(work, needs_review_dir, validator_path)
+        else:
+            failures += import_album(
+                work, beets_config, needs_review_dir, validator_path, settle_seconds
+            )
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
             if item.name.startswith("."):
                 continue
-            if item.is_file() and item.suffix.lower() == ".flac":
-                wrapped = inbox_dir / item.stem
-                suffix = 1
-                while os.path.lexists(wrapped / item.name) or (
-                    os.path.lexists(wrapped) and not wrapped.is_dir()
-                ):
-                    wrapped = inbox_dir / f"{item.stem}-{suffix}"
-                    suffix += 1
-                wrapped.mkdir(exist_ok=True)
-                shutil.move(str(item), str(wrapped / item.name))
-                item = wrapped
-            if not item.is_dir():
+            loose = item.is_file() and item.suffix.lower() == ".flac"
+            if not loose and not item.is_dir():
                 continue
-            if not folder_is_settled(item, settle_seconds):
+            if not loose and not find_tracks(item):  # Left of an album, or new.
+                with contextlib.suppress(OSError):  # It is not empty, or gone.
+                    if time.time() - item.stat().st_mtime > settle_seconds:
+                        item.rmdir()
                 continue
-            print(f"[INBOX] Processing {item.name} via beets + AcoustID...")
-            err, failed = run_beets_on_album(
-                item, beets_config, ready_dir, needs_review_dir, validator_path
-            )
-            failures += failed
-            if err:
-                move_to_needs_review(item, needs_review_dir, err)
-            elif item.is_dir() and not any(item.iterdir()):
-                item.rmdir()
+            if not loose and not folder_is_settled(item, settle_seconds):
+                continue
+            record = {"name": item.stem if loose else item.name}
+            with start_work(IMPORT, inbox_dir, ready_dir, record) as work:
+                # From here on, whatever has the old name is a new album.
+                taken = taken_album(work)
+                if loose:
+                    taken.mkdir()
+                    taken /= item.name
+                item.rename(taken)
+                failures += import_album(
+                    work, beets_config, needs_review_dir, validator_path, settle_seconds
+                )
 
     for album_dir, err in invalid_albums(ready_dir, validator_path):
         failures += 1
