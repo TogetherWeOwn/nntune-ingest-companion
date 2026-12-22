@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import struct
@@ -263,6 +264,13 @@ class WatcherTests(unittest.TestCase):
                 step += 1
             self.assertGreater(step, 5)
 
+    def listed(self, folder):
+        """What is in a folder, except a private one from a stop before it had a record."""
+        for path in folder.glob(".nntune-*-????????"):
+            left = [(p.name, p.read_bytes()) for p in path.rglob("*") if p.is_file()]
+            self.assertIn(left, ([], [("record.json", b"")]))
+        return [p for p in folder.iterdir() if not p.name.startswith(".nntune-")]
+
     def files(self, root):
         """Everything under root, except empty folders and what the watcher writes."""
         return {
@@ -285,8 +293,8 @@ class WatcherTests(unittest.TestCase):
             self.put({self.inbox / "Album" / name: album[name] for name in album})
 
         def check():
-            self.assertEqual(list(self.inbox.iterdir()), [])
-            self.assertEqual([path.name for path in self.review.iterdir()], ["Album"])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assertEqual([p.name for p in self.listed(self.review)], ["Album"])
             self.assertEqual(self.files(self.review / "Album"), album)
             reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
             self.assertIn("beets", reason)
@@ -311,6 +319,171 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.audio(), [b"one"])
 
         self.kill_at_each_step(prepare, check)
+
+    def lookalikes(self, track, manifest):
+        """What a person could have that looks like the watcher's or beets' own work."""
+        kept = {}
+        for folder in (self.inbox, self.ready, self.review):
+            for place in (folder, folder / "Other" / "Nested"):
+                for name in (".1.flac.x.beets", ".Echo.beets", "1.flac.beets"):
+                    kept[place / name] = track
+                kept[place / ".part.beets"] = track[:4]
+                kept[place / ".empty.beets"] = b""
+                for name in (".nntune-import-abcd1234", ".nntune-move-abcd1234"):
+                    kept[place / name / "record.json"] = b""
+                    kept[place / name.replace("abcd", "copy") / "copy"] = track
+        for number, part in enumerate((manifest, manifest[:9], b"")):
+            album = self.ready / f"Prepared {number}"
+            kept[album / ".nntune-manifest.json.partial"] = part
+            kept[album / f".nntune-manifest.json.{number}.partial"] = part
+        return kept
+
+    def test_files_that_were_there_first_are_never_changed_or_deleted(self):
+        source = self.two_tracks()
+        prepared = self.data.parent / "prepared.flac"
+        self.flac(prepared, 5, "TRACKNUMBER=1", "TITLE=Ready")
+        self.put({self.ready / "Prepared 0" / "1.flac": prepared.read_bytes()})
+        self.run_pass()
+        manifest = (self.ready / "Prepared 0" / "nntune-manifest.json").read_bytes()
+        kept = self.lookalikes((source / "1.flac").read_bytes(), manifest)
+        empty = [self.inbox / ".nntune-import-none1234", self.ready / ".nntune-import-"]
+
+        for after in ("never", "0", "0.5", "1", "2"):
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                self.put(kept)
+                for folder in empty:
+                    folder.mkdir()
+                for number in range(3):
+                    album = self.ready / f"Prepared {number}"
+                    self.put({album / "1.flac": prepared.read_bytes()})
+                shutil.copytree(source, self.inbox / "Album")
+                self.pass_that_stops(after)
+                killed = after != "never" and self.killed_before_change(step)
+                self.run_pass(settle_seconds=0)
+                with self.subTest(after=after, step=step):
+                    changed = [
+                        str(path.relative_to(self.data))
+                        for path, content in kept.items()
+                        if not path.is_file() or path.read_bytes() != content
+                    ]
+                    self.assertEqual(changed, [])
+                    self.assertEqual([f for f in empty if not f.is_dir()], [])
+                    want = [["Echo 1", "Echo 2"], ["Ready"], ["Ready"], ["Ready"]]
+                    self.assertEqual(self.published(), want)
+                step += 5  # Other tests stop at every step.
+
+    def test_a_record_without_every_field_is_left_alone(self):
+        kept = {}
+        for folder in (self.inbox, self.ready, self.review):
+            for name in (".nntune-import-abcd1234", ".nntune-move-abcd1234"):
+                record = json.dumps({"folder": name}).encode()
+                kept[folder / name / "record.json"] = record
+        self.put(kept)
+        self.run_pass()
+        self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+
+    def test_files_that_arrive_after_a_stop_are_never_deleted(self):
+        source = self.two_tracks()
+        for after in ("0.5", "1", "2"):
+            self.empty()
+            shutil.copytree(source, self.inbox / "Album")
+            self.pass_that_stops(after)
+            copies = [self.ready / "Mine" / n for n in ("1.flac", ".1.flac.x.beets")]
+            self.put({path: (source / "1.flac").read_bytes() for path in copies})
+            shutil.copytree(source, self.inbox / "Album", dirs_exist_ok=True)
+            with self.subTest(after=after):
+                self.run_pass(settle_seconds=0)
+                self.assertEqual([path for path in copies if not path.is_file()], [])
+                album = self.ready / "Alice" / "Album"
+                self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
+                self.assertEqual(len(list(self.data.rglob("*.flac"))), 3)
+
+    def test_an_import_that_fails_partway_goes_to_review_whole(self):
+        source = self.two_tracks()
+        for after in ("0", "0.5", "1", "1.5"):
+            self.empty()
+            shutil.copytree(source, self.inbox / "Album")
+            with self.subTest(after=after):
+                self.pass_that_stops(after, stop="echo no space left; exit 1")
+                (album,) = self.review.iterdir()
+                self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
+                reason = (album / ".nntune-reason.txt").read_text()
+                self.assertIn("no space left", reason)
+                self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+                self.assertEqual(self.listed(self.inbox), [])
+
+    def test_a_full_disk_leaves_no_folders_behind(self):
+        self.put({self.inbox / "Album" / "01.flac": b"one"})
+        child = os.fork()
+        if not child:
+            try:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+                with self.assertRaises(OSError):
+                    self.run_pass()
+                os._exit(0)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitpid(child, 0)[1], 0)
+        self.assertEqual(os.listdir(self.inbox), ["Album"])
+        self.assertEqual(os.listdir(self.ready), [])
+
+    def test_an_import_that_outlives_the_watcher_is_waited_for(self):
+        source = self.two_tracks()
+        for after in ("0", "0.5", "1", "1.5"):
+            self.empty()
+            shutil.copytree(source, self.inbox / "Album")
+            with self.subTest(after=after):
+                self.pass_that_stops(after, stop="kill -9 $PPID; sleep 0.3")
+                self.run_pass(settle_seconds=0)
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(len(list(self.data.rglob("*.flac*"))), 2)
+
+    def test_a_track_that_a_stop_damaged_is_kept(self):
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        self.pass_that_stops("1")
+        (track,) = self.ready.rglob("1.flac")
+        damaged = track.read_bytes()[:-9]
+        track.write_bytes(damaged)
+        self.run_pass(settle_seconds=0)
+        found = {path.name: path.read_bytes() for path in self.review.rglob("*.flac")}
+        self.assertEqual(found.keys(), {"1.flac", "2.flac"})
+        self.assertEqual(found["1.flac"], damaged)
+        self.assertEqual(self.published(), [])
+
+    def test_an_album_never_joins_a_folder_that_has_its_name(self):
+        source = self.two_tracks()
+        kept = {self.ready / "Alice" / "Album" / "cover.jpg": b"mine"}
+        for after in ("never", "1", "2"):
+            self.empty()
+            self.put(kept)
+            shutil.copytree(source, self.inbox / "Album")
+            with self.subTest(after=after):
+                self.pass_that_stops(after)
+                self.run_pass(settle_seconds=0)
+                self.assertEqual({p: p.read_bytes() for p in kept}, kept)
+                self.assertEqual(
+                    os.listdir(self.ready / "Alice" / "Album"), ["cover.jpg"]
+                )
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+
+    def test_the_same_album_dropped_again_after_a_stop_is_kept(self):
+        album = {"01.flac": b"one", "02.flac": b"two"}
+        for self.separate_mounts in (True, False):
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                self.put({self.inbox / "Album" / name: album[name] for name in album})
+                killed = self.killed_before_change(step)
+                taken = not (self.inbox / "Album").exists()
+                if taken:
+                    self.put({self.inbox / "Album" / n: album[n] for n in album})
+                with self.subTest(step=step, separate_mounts=self.separate_mounts):
+                    self.run_pass()
+                    albums = [self.files(path) for path in self.listed(self.review)]
+                    self.assertEqual(albums, [album] * (1 + taken))
+                step += 1
 
     def test_an_album_dropped_after_a_stop_is_not_taken_for_the_original(self):
         first = {"01.flac": b"one", "02.flac": b"two", "cover.jpg": b"same"}
@@ -367,43 +540,60 @@ class WatcherTests(unittest.TestCase):
         )
         os.utime(path, (1, 1))
 
-    def test_an_interrupted_import_is_never_published_in_part(self):
-        """The stand-in moves and tags tracks one at a time, like beets, and stops partway."""
-        # Tracks 1 and 3 have the same audio, so only their tags tell them apart.
-        source = self.data.parent / "source"
-        for number, sample in ((1, 1), (2, 2), (3, 1)):
-            path = source / f"{number}.flac"
-            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
+    def beet_that_stops_after(self):
+        """Move and tag tracks one at a time, like beets, and stop the watcher partway."""
         self.beet.write_text(
             "#!/bin/sh\n"
-            f'album="{self.ready}/Alice/$(basename "$5")"; moved=0\n'
-            'for track in "$5"/*.flac; do\n'
-            '  [ "$moved" = "$STOP_AFTER" ] && kill -9 $PPID && exit\n'
+            f'ready="{self.ready}"; [ "$3" = -d ] && ready=$4\n'
+            "for drop; do :; done\n"
+            'album="$ready/Alice/$(basename "$drop")"; moved=0\n'
+            'for track in "$drop"/*.flac; do\n'
+            '  [ "$moved" = "$STOP_AFTER" ] && eval "${STOP:-kill -9 $PPID; exit}"\n'
             '  mkdir -p "$album"; name=$(basename "$track")\n'
             '  cp -p "$track" "$album/.$name.x.beets"\n'
-            '  [ "$moved.5" = "$STOP_AFTER" ] && kill -9 $PPID && exit\n'
+            '  [ "$moved.5" = "$STOP_AFTER" ] && eval "${STOP:-kill -9 $PPID; exit}"\n'
             '  mv "$album/.$name.x.beets" "$album/$name"; rm "$track"\n'
             '  metaflac --set-tag=COMMENT=tagged "$album/$name"; moved=$((moved+1))\n'
             "done\n"
             '[ "$moved" != "$STOP_AFTER" ] || kill -9 $PPID\n'
         )
 
+    def two_tracks(self):
+        source = self.data.parent / "source"
+        for number in (1, 2):
+            path = source / f"{number}.flac"
+            self.flac(path, number, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
+        self.beet_that_stops_after()
+        return source
+
+    def published(self):
+        """The titles that each manifest in ready/ lists."""
+        texts = [p.read_text() for p in self.ready.rglob("nntune-manifest.json")]
+        tracks = [json.loads(text)["tracks"] for text in texts]
+        return sorted([track["tags"]["TITLE"] for track in album] for album in tracks)
+
+    def pass_that_stops(self, after, stop=""):
+        child = os.fork()
+        if not child:
+            try:
+                os.environ.update(STOP_AFTER=after, STOP=stop)
+                self.run_pass()
+            finally:
+                os._exit(0)
+        return os.waitpid(child, 0)[1]
+
+    def test_an_interrupted_import_is_never_published_in_part(self):
+        # Tracks 1 and 3 have the same audio, so only their tags tell them apart.
+        source = self.data.parent / "source"
+        for number, sample in ((1, 1), (2, 2), (3, 1)):
+            path = source / f"{number}.flac"
+            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
+        self.beet_that_stops_after()
+
         def stop_import(after):
             self.empty()
             shutil.copytree(source, self.inbox / "Album")
-            child = os.fork()
-            if not child:
-                try:
-                    os.environ["STOP_AFTER"] = after
-                    self.run_pass()
-                finally:
-                    os._exit(1)
-            self.assertEqual(os.waitpid(child, 0)[1], signal.SIGKILL)
-
-        def published():
-            texts = [p.read_text() for p in self.ready.rglob("nntune-manifest.json")]
-            tracks = [json.loads(text)["tracks"] for text in texts]
-            return [[track["tags"]["TITLE"] for track in album] for album in tracks]
+            self.assertEqual(self.pass_that_stops(after), signal.SIGKILL)
 
         want = ["Echo 1", "Echo 2", "Echo 3"]
         for after in ("0", "0.5", "1", "1.5", "2", "2.5", "3"):
@@ -412,11 +602,12 @@ class WatcherTests(unittest.TestCase):
                 stop_import(after)
                 killed = self.killed_before_change(step)
                 with self.subTest(after=after, step=step):
-                    self.assertIn(published(), ([], [want]))
+                    self.assertIn(self.published(), ([], [want]))
                     self.run_pass(settle_seconds=0)
-                    self.assertEqual(published(), [want])
+                    self.assertEqual(self.published(), [want])
                     self.assertEqual(len(list(self.data.rglob("*.flac*"))), 3)
-                    self.assertEqual(list(self.inbox.iterdir()), [])
+                    self.assertEqual(self.listed(self.inbox), [])
+                    self.assertEqual(self.listed(self.review), [])
                 step += 1 if after in ("0.5", "2") else 1000
 
         # Someone replaces the album before the next start.
@@ -424,7 +615,7 @@ class WatcherTests(unittest.TestCase):
         shutil.rmtree(self.inbox / "Album")
         self.flac(self.inbox / "Album" / "1.flac", 9, "TRACKNUMBER=1", "TITLE=Other")
         self.run_pass(settle_seconds=0)
-        self.assertEqual(published(), [["Other"]])
+        self.assertEqual(self.published(), [["Other"]])
         (album,) = self.review.iterdir()
         self.assertEqual(set(self.files(album)), {"1.flac", "2.flac"})
         self.assertIn("3.flac", (album / ".nntune-reason.txt").read_text())
@@ -480,7 +671,7 @@ class WatcherTests(unittest.TestCase):
             "import os, runpy, signal, sys\n"
             "def stop(event, args, seen=[]):\n"
             "    if event != 'open' or seen or '.json' not in str(args[0]): return\n"
-            "    if args[2] & os.O_TRUNC:\n"
+            "    if args[2] & os.O_CREAT:\n"
             "        seen.append(args)\n"
             "        os.close(os.open(args[0], args[2], 0o644))\n"
             "        os.kill(os.getppid(), signal.SIGKILL)\n"
@@ -501,9 +692,8 @@ class WatcherTests(unittest.TestCase):
         self.run_pass()
         manifest = json.loads((album / "nntune-manifest.json").read_text())
         self.assertEqual(manifest["track_count"], 1)
-        self.assertEqual(
-            {path.name for path in album.iterdir()}, {"01.flac", "nntune-manifest.json"}
-        )
+        names = {path.name for path in album.iterdir() if path.stat().st_size}
+        self.assertEqual(names, {"01.flac", "nntune-manifest.json"})
 
 
 class ValidatorTests(unittest.TestCase):
