@@ -269,6 +269,7 @@ class WatcherTests(unittest.TestCase):
         self.assertGreater(step, 10)
 
     def test_loose_files_that_share_a_name_are_all_kept(self):
+        (self.inbox / "Echo-1").write_text("a file where a folder could go")
         for content in (b"one", b"two", b"three"):
             (self.inbox / "Echo.flac").write_bytes(content)
             self.run_pass(settle_seconds=60)
@@ -277,13 +278,17 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(len(list(self.review.iterdir())), 3)
 
     def test_different_albums_that_share_a_name_are_all_kept(self):
-        for content in (b"one", b"two", b"three"):
+        # Same sizes and times throughout, and the second drop repeats the first one's audio.
+        for link, content in enumerate((b"one", b"one", b"two")):
             album = self.inbox / "Album"
             album.mkdir()
             (album / "01.flac").write_bytes(content)
+            os.utime(album / "01.flac", (1, 1))
+            (album / "cover.jpg").symlink_to(f"missing-{link}")
             self.run_pass()
-        self.assertEqual(self.audio(), [b"one", b"three", b"two"])
-        self.assertEqual(len(list(self.review.iterdir())), 3)
+        self.assertEqual(self.audio(), [b"one", b"one", b"two"])
+        links = {os.readlink(path) for path in self.review.glob("*/cover.jpg")}
+        self.assertEqual(links, {"missing-0", "missing-1", "missing-2"})
 
     def test_the_longest_folder_name_can_be_moved_to_review(self):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux

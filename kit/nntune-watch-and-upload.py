@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import filecmp
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,11 @@ DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 REASON = ".nntune-reason.txt"
+# Docker mounts each folder separately, so an album is copied to review and then deleted.
+# These folder names record how far that got, for the next pass to finish.
 CLAIMED = ".to-review"
+COPIED = ".copied"
+PARTIAL = ".partial"
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
@@ -27,50 +30,47 @@ def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
     return True
 
 
-def holds_copy(folder: Path, album: Path) -> bool:
-    return all(
-        (folder / item.relative_to(album)).is_file()
-        and filecmp.cmp(item, folder / item.relative_to(album), shallow=False)
-        for item in album.rglob("*")
-        if item.is_file()
-    )
-
-
-def finish_move(claim: Path, needs_review_dir: Path) -> Path:
-    """Move a claimed album. The next pass calls this again after an interruption."""
-    partial = needs_review_dir / ".partial"
-    if partial.exists():
-        shutil.rmtree(partial)
-    for folder in sorted(needs_review_dir.iterdir()):
-        if folder.is_dir() and holds_copy(folder, claim):
-            shutil.rmtree(claim)
-            return folder
-    dest = needs_review_dir / claim.name
+def review_path(needs_review_dir: Path, name: str) -> Path:
+    dest = needs_review_dir / name
     suffix = int(time.time())
     while dest.exists():
-        dest = needs_review_dir / f"{claim.name}-{suffix}"
+        dest = needs_review_dir / f"{name}-{suffix}"
         suffix += 1
+    return dest
+
+
+def finish_copied(copied: Path, needs_review_dir: Path) -> None:
+    """Give the complete copy its name, then delete the original."""
+    partial = needs_review_dir / PARTIAL
+    if partial.exists():
+        (album,) = copied.iterdir()
+        partial.rename(review_path(needs_review_dir, album.name))
+    shutil.rmtree(copied)
+
+
+def finish_claimed(claimed: Path, needs_review_dir: Path) -> None:
+    partial = needs_review_dir / PARTIAL
+    if partial.exists():
+        shutil.rmtree(partial)
+    for album in claimed.iterdir():
+        shutil.copytree(album, partial, symlinks=True)
+        finish_copied(claimed.rename(claimed.with_name(COPIED)), needs_review_dir)
+        return
+    claimed.rmdir()
+
+
+def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> None:
+    (src / REASON).write_text(reason.strip() + "\n", encoding="utf-8")
     try:
-        claim.rename(dest)
+        src.rename(review_path(needs_review_dir, src.name))
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        # Docker mounts each folder separately, so the album has to be copied.
-        shutil.copytree(claim, partial, symlinks=True)
-        partial.rename(dest)
-        shutil.rmtree(claim)
-    return dest
-
-
-def move_to_needs_review(src: Path, needs_review_dir: Path, reason: str) -> Path:
-    (src / REASON).write_text(reason.strip() + "\n", encoding="utf-8")
-    claim = src.parent / CLAIMED / src.name
-    claim.parent.mkdir(exist_ok=True)
-    src.rename(claim)
-    dest = finish_move(claim, needs_review_dir)
-    claim.parent.rmdir()
-    print(f"[REVIEW] Moved {src.name} -> {dest} ({reason})")
-    return dest
+        claimed = src.parent / CLAIMED
+        claimed.mkdir()
+        src.rename(claimed / src.name)
+        finish_claimed(claimed, needs_review_dir)
+    print(f"[REVIEW] Moved {src.name} -> {needs_review_dir} ({reason})")
 
 
 def run_beets_on_album(album_dir: Path, beets_config: Path) -> Optional[str]:
@@ -135,11 +135,10 @@ def process_once(
 ) -> int:
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
-    for d in (inbox_dir, ready_dir):
-        for claims in sorted(d.rglob(CLAIMED)):
-            for claim in sorted(claims.iterdir()):
-                finish_move(claim, needs_review_dir)
-            claims.rmdir()
+    for name, finish in ((COPIED, finish_copied), (CLAIMED, finish_claimed)):
+        for d in (inbox_dir, ready_dir):
+            for folder in sorted(d.rglob(name)):
+                finish(folder, needs_review_dir)
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -148,7 +147,7 @@ def process_once(
             if item.is_file() and item.suffix.lower() == ".flac":
                 wrapped = inbox_dir / item.stem
                 suffix = 1
-                while (wrapped / item.name).exists():
+                while wrapped.is_file() or (wrapped / item.name).exists():
                     wrapped = inbox_dir / f"{item.stem}-{suffix}"
                     suffix += 1
                 wrapped.mkdir(exist_ok=True)

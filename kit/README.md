@@ -45,7 +45,7 @@ Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
 
-If the watcher stops while it moves an album to `music/needs-review/`, the next start finishes the move. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
+If the watcher stops while it moves an album to `music/needs-review/`, it finishes the move after it starts again. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
 
 ### 3. Run directly without Docker (Linux/macOS with `flac`, `metaflac`, `fpcalc`, and `beets` installed)
 One-off validation + duplicate-tag repair on an already tagged album folder:
