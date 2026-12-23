@@ -248,6 +248,54 @@ def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Pat
     return here
 
 
+class LinkStuck(Exception):
+    """A link needs another text, but its folder would not stay as it is.
+
+    Without that text, the link could lead to a file of another album. So its album waits.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(
+            f"The watcher cannot change the links in {folder} and keep the permissions "
+            "of that folder. As root, give the folder to the user and group of the "
+            "watcher, or make it writable for the watcher."
+        )
+
+
+def can_restore(folder: Path, near: Path) -> bool:
+    """Whether the watcher can change the permissions of a folder and give all of them back.
+
+    Without root, Linux removes the setgid bit at any such change if the watcher is not in
+    the group of the folder. It reports no error, and the watcher cannot set the bit again.
+    So try it first on a file of the watcher, which is in the folder near.
+    """
+    now = folder.stat()
+    if os.geteuid() not in (0, now.st_uid):
+        return False
+    if not now.st_mode & stat.S_ISGID:
+        return True
+    try:
+        with tempfile.TemporaryFile(prefix=".nntune-", dir=near) as file:
+            os.fchown(file.fileno(), -1, now.st_gid)
+            os.fchmod(file.fileno(), stat.S_ISGID | 0o700)
+            return bool(os.fstat(file.fileno()).st_mode & stat.S_ISGID)
+    except OSError:
+        return False
+
+
+def check_link(link: Path, near: Path) -> None:
+    """Raise LinkStuck if a link cannot get another text with its folder left as it is."""
+    folder = link.parent.stat()
+    if not os.access(link.parent, os.W_OK):
+        free = can_restore(link.parent, near)
+    elif folder.st_mode & stat.S_ISVTX:  # Only an owner can replace the link.
+        free = os.geteuid() in (0, folder.st_uid, link.lstat().st_uid)
+    else:
+        free = True
+    if not free:
+        raise LinkStuck(link.parent)
+
+
 def change_link(link: Path, text: str, spare: Path) -> None:
     """Give a link another text in one step, also in a read-only folder.
 
@@ -255,6 +303,7 @@ def change_link(link: Path, text: str, spare: Path) -> None:
     the next start which permissions the folder had.
     """
     folder, record = link.parent, spare.with_name(MODE)
+    check_link(link, spare.parent)
     spare.unlink(missing_ok=True)
     spare.symlink_to(text)
     try:
@@ -264,30 +313,35 @@ def change_link(link: Path, text: str, spare: Path) -> None:
             record.write_text(json.dumps({"folder": path, "mode": mode}))
             folder.chmod(mode | 0o700)
         spare.replace(link)
-    except PermissionError:  # The folder is someone else's.
+    except PermissionError as error:
         spare.unlink()
+        raise LinkStuck(folder) from error
     finally:
-        restore_mode(record)
+        restore_mode(record, checked=True)
 
 
-def restore_mode(record: Path) -> None:
-    """Give the folder in the record its own permissions again."""
+def restore_mode(record: Path, checked: bool = False) -> None:
+    """Give the folder in the record its own permissions again.
+
+    After a stop, the watcher can start again without the group that it had before.
+    """
     # Without a whole record, the folder was not changed yet.
     with contextlib.suppress(FileNotFoundError, ValueError):
         kept = json.loads(record.read_text())
         folder = record.parent / kept["folder"]
         if stat.S_IMODE(folder.stat().st_mode) != kept["mode"]:
+            if not checked and not can_restore(folder, record.parent):
+                raise LinkStuck(folder)
             folder.chmod(kept["mode"])
     record.unlink(missing_ok=True)
 
 
-def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
-    """Let each link in an album that moves lead to the same file as before.
+def links_to_change(album: Path, old: Path, new: Path) -> Dict[Path, str]:
+    """List the links in an album that would lead elsewhere after it moves, and their texts.
 
-    Otherwise it could lead to a file of another album. The album goes from old to the
-    folder that has new in it. The name of new is one that no link can have in its text.
+    The album goes from old to the folder that has new in it. The name of new is one that
+    no link can have in its text.
     """
-    restore_mode(spare.with_name(MODE))
     old, new = (path.parent.resolve() / path.name for path in (old, new))
     texts = {}
     for link in entries(album):
@@ -301,7 +355,22 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
             target = new / target.relative_to(old)
         if target_of(text, inside, new, album) != target:
             texts[link] = os.path.relpath(target, (new / inside).parent)
-    for link, text in texts.items():
+    return texts
+
+
+def check_links(album: Path, old: Path, kind: str) -> None:
+    """Raise LinkStuck before an album moves if a link in it cannot be kept right."""
+    for link in links_to_change(album, old, old.with_name(kind)):
+        check_link(link, album.parent)
+
+
+def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
+    """Let each link in an album that moved lead to the same file as before.
+
+    Otherwise it could lead to a file of another album.
+    """
+    restore_mode(spare.with_name(MODE))
+    for link, text in links_to_change(album, old, new).items():
         change_link(link, text, spare)
 
 
@@ -362,10 +431,11 @@ def move_to_needs_review(
     old: Optional[Path] = None,
 ) -> None:
     """Move an album. If it changes meanwhile, it goes back to its old path."""
-    name = name or src.name
+    name, old = name or src.name, old or src
+    check_links(src, old, MOVE)
     record = {
         "name": name,
-        "source": os.path.relpath(old or src, needs_review_dir),
+        "source": os.path.relpath(old, needs_review_dir),
         "reason": reason.strip() + "\n",
     }
     with start_work(MOVE, needs_review_dir, src.parent, record) as work:
@@ -805,19 +875,32 @@ def process_once(
     skip_beets: bool,
     settle_seconds: float,
 ) -> int:
+    failures = 0
+
+    @contextlib.contextmanager
+    def waits(album: Path) -> Iterator[None]:
+        """Let an album wait where it is if a link in it is stuck. The others go on."""
+        nonlocal failures
+        try:
+            yield
+        except LinkStuck as stuck:
+            failures += 1
+            print(f"[WAIT] {album} waits. {stuck}")
+
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
     for work in unfinished_work(needs_review_dir, MOVE):
-        finish_move(work)
-    failures = 0
+        with waits(work.away / "album"):
+            finish_move(work)
     for work in unfinished_work(inbox_dir, IMPORT):
-        keep_taken_links(work)
-        if skip_beets:
-            failures += finish_import(work, needs_review_dir, validator_path)
-        else:
-            failures += import_album(
-                work, beets_config, needs_review_dir, validator_path, settle_seconds
-            )
+        with waits(taken_album(work)):
+            keep_taken_links(work)
+            if skip_beets:
+                failures += finish_import(work, needs_review_dir, validator_path)
+            else:
+                failures += import_album(
+                    work, beets_config, needs_review_dir, validator_path, settle_seconds
+                )
 
     if not skip_beets:
         for item in sorted(inbox_dir.iterdir()):
@@ -834,20 +917,26 @@ def process_once(
             if not loose and not folder_is_settled(item, settle_seconds):
                 continue
             record = {"name": item.stem if loose else item.name}
-            with start_work(IMPORT, inbox_dir, ready_dir, record) as work:
-                # From here on, whatever has the old name is a new album.
-                taken = taken_album(work)
-                if loose:
-                    taken.mkdir()
-                    taken /= item.name
-                    if item.is_symlink():  # It will be one folder deeper.
-                        link = os.path.join(os.pardir, os.readlink(item))
-                        (work.folder / "loose").symlink_to(link)
-                item.rename(taken)
-                keep_taken_links(work)
-                failures += import_album(
-                    work, beets_config, needs_review_dir, validator_path, settle_seconds
-                )
+            with waits(item):
+                check_links(item, item, IMPORT)
+                with start_work(IMPORT, inbox_dir, ready_dir, record) as work:
+                    # From here on, whatever has the old name is a new album.
+                    taken = taken_album(work)
+                    if loose:
+                        taken.mkdir()
+                        taken /= item.name
+                        if item.is_symlink():  # It will be one folder deeper.
+                            link = os.path.join(os.pardir, os.readlink(item))
+                            (work.folder / "loose").symlink_to(link)
+                    item.rename(taken)
+                    keep_taken_links(work)
+                    failures += import_album(
+                        work,
+                        beets_config,
+                        needs_review_dir,
+                        validator_path,
+                        settle_seconds,
+                    )
 
     unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
@@ -857,7 +946,8 @@ def process_once(
             # This folder holds the other albums, and under Docker it is a mount.
             print(f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})")
         else:
-            move_to_needs_review(album_dir, needs_review_dir, err)
+            with waits(album_dir):
+                move_to_needs_review(album_dir, needs_review_dir, err)
 
     return 1 if failures else 0
 

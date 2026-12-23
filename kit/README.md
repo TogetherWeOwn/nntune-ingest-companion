@@ -57,6 +57,7 @@ Each original has a hidden folder of its own, beside the place where you dropped
 
 - If a program was still writing to a file, the original has all of it.
 - A link in an original leads to the same file as before. A link to another album in `music/inbox/` stops working when the watcher takes that album.
+- Sometimes the watcher has to change the text of a link for that. If it could not give the folder of the link its exact permissions back, the album waits where you put it, and the other albums go on. The log then has a line that starts with `[WAIT]`. It names the folder and says what to do. This can only happen when the watcher does not run as root.
 - An original needs as much space as its album. While the watcher works on an album, it can need up to three times that space.
 - After a stop, a `.json` file can remain without its folder. You can delete it.
 
