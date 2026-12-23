@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
+MODE = "mode.json"
 MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
 ORIGINAL = ".nntune-original-"
@@ -246,19 +248,36 @@ def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Pat
 
 
 def change_link(link: Path, text: str, spare: Path) -> None:
-    """Give a link another text in one step, also in a read-only folder."""
-    folder = link.parent
-    mode = folder.stat().st_mode
+    """Give a link another text in one step, also in a read-only folder.
+
+    The watcher can stop before it makes the folder read-only again. The record then tells
+    the next start which permissions the folder had.
+    """
+    folder, record = link.parent, spare.with_name(MODE)
     spare.unlink(missing_ok=True)
     spare.symlink_to(text)
     try:
         if not os.access(folder, os.W_OK):
+            mode = stat.S_IMODE(folder.stat().st_mode)
+            path = os.path.relpath(folder, record.parent)
+            record.write_text(json.dumps({"folder": path, "mode": mode}))
             folder.chmod(mode | 0o700)
         spare.replace(link)
-        if folder.stat().st_mode != mode:
-            folder.chmod(mode)
     except PermissionError:  # The folder is someone else's.
         spare.unlink()
+    finally:
+        restore_mode(record)
+
+
+def restore_mode(record: Path) -> None:
+    """Give the folder in the record its own permissions again."""
+    # Without a whole record, the folder was not changed yet.
+    with contextlib.suppress(FileNotFoundError, ValueError):
+        kept = json.loads(record.read_text())
+        folder = record.parent / kept["folder"]
+        if stat.S_IMODE(folder.stat().st_mode) != kept["mode"]:
+            folder.chmod(kept["mode"])
+    record.unlink(missing_ok=True)
 
 
 def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
@@ -267,6 +286,7 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
     Otherwise it could lead to a file of another album. The album goes from old to the
     folder that has new in it. The name of new is one that no link can have in its text.
     """
+    restore_mode(spare.with_name(MODE))
     old, new = (path.parent.resolve() / path.name for path in (old, new))
     texts = {}
     for link in entries(album):
