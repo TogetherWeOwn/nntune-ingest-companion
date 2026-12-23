@@ -20,7 +20,8 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, IO, Iterable, Iterator, List, Optional
+from typing import Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
@@ -779,9 +780,16 @@ def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
     return None
 
 
-def invalid_albums(root: Path, validator_path: Path) -> Iterator[Tuple[Path, str]]:
-    """Validate each folder that has no manifest yet. List the ones that fail, and why."""
+def invalid_albums(
+    root: Path, validator_path: Path, waiting: Iterable[Path] = ()
+) -> Iterator[Tuple[Path, str]]:
+    """Validate each folder that has no manifest yet. List the ones that fail, and why.
+
+    Skip the folders in waiting. An album or a copy in those belongs to unfinished work.
+    """
     for folder in sorted({track.parent for track in unpublished(root)}):
+        if not set(folder.parents).isdisjoint(waiting):
+            continue
         if folder.is_dir():  # It can have gone to review with the folder above it.
             error = run_validator(folder, validator_path)
             if error:
@@ -841,7 +849,9 @@ def process_once(
                     work, beets_config, needs_review_dir, validator_path, settle_seconds
                 )
 
-    for album_dir, err in invalid_albums(ready_dir, validator_path):
+    unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
+    waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
+    for album_dir, err in invalid_albums(ready_dir, validator_path, waiting):
         failures += 1
         if album_dir == ready_dir:
             # This folder holds the other albums, and under Docker it is a mount.
