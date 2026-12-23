@@ -11,6 +11,7 @@ import resource
 import shutil
 import signal
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -1240,29 +1241,88 @@ class WatcherTests(unittest.TestCase):
                             self.assertEqual(now, there)
                     step += 97
 
+    def modes(self):
+        """The permissions of everything, by the number that it keeps when it moves."""
+        found = (path.lstat() for path in self.data.rglob("*") if not path.is_symlink())
+        return {entry.st_ino: oct(stat.S_IMODE(entry.st_mode)) for entry in found}
+
     def test_a_link_in_a_read_only_album_keeps_its_file(self):
         self.changes = self.changes | {"os.chmod"}
-        source, album = self.two_tracks(), self.inbox / "Album"
-        step, killed = 1, True
-        while killed:
-            self.empty()
+        source, outside = self.two_tracks(), self.data / "outside"
+
+        def drop(album, mode):
             shutil.copytree(source, album)
             (album / "Extras").mkdir()
+            self.put({album / "Scans" / "1.png": b"scan"})
             (album / "1.flac").rename(album / "Extras" / "one")
             (album / "1.flac").symlink_to(album / "Extras" / "one")
-            album.chmod(0o555)
-            killed = self.killed_before_change(step)
-            with self.subTest(step=step):
-                self.run_pass()
-                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
-                (original,) = self.set_aside()
-                link, track = original / "1.flac", original / "Extras" / "one"
-                self.assertTrue(link.is_symlink() and link.samefile(track))
-                if not killed:
-                    self.assertEqual(original.stat().st_mode & 0o777, 0o555)
-            for path in self.data.rglob("*/"):
-                path.chmod(0o755)
-            step += 1
+            (album / "Extras" / "two").symlink_to(album / "2.flac")
+            if album.parent != self.inbox:  # A track that is there twice is not valid.
+                shutil.copy2(album / "1.flac", album / "3.flac")
+            self.put({outside / "1.flac": b"other"})
+            for path, bits in (
+                (outside / "1.flac", 0o440),
+                (outside, 0o550),
+                (album / "2.flac", 0o444),
+                (album / "Scans", 0o555),
+                (album / "Extras", 0o2510),
+                (album, mode),
+            ):
+                path.chmod(bits)
+
+        # Without root, a folder must be writable to go to review, but not what is in it.
+        for album, match, mode in (
+            (self.inbox / "Album", "1", 0o555),
+            (self.inbox / "Album", "", 0o755),
+            (self.ready / "Alice" / "Album", "", 0o755),
+        ):
+            os.environ["MATCH"] = match
+            for self.separate_mounts in (True, False):
+                step, again, killed = 1, 0, True
+                while killed:
+                    self.empty()
+                    drop(album, mode)
+                    modes, files = self.modes(), self.files(album)
+                    killed = self.killed_before_change(step)
+                    changed = modes.items() - self.modes().items()
+                    if again:
+                        self.killed_before_change(again)
+                    with self.subTest(
+                        album=album.parent.name,
+                        match=match,
+                        separate_mounts=self.separate_mounts,
+                        step=step,
+                        again=again,
+                    ):
+                        for _ in range(2):
+                            self.run_pass()
+                            self.assertEqual(
+                                modes.items() - self.modes().items(), set()
+                            )
+                            (original,) = self.set_aside()
+                            self.assertEqual(self.files(original), files)
+                            for link, track in (
+                                ("1.flac", "Extras/one"),
+                                ("Extras/two", "2.flac"),
+                            ):
+                                link, track = original / link, original / track
+                                self.assertTrue(link.is_symlink())
+                                self.assertTrue(link.samefile(track))
+                            self.assertEqual(self.files(outside), {"1.flac": b"other"})
+                            review = [self.files(p) for p in self.listed(self.review)]
+                            if match:
+                                self.check_published()
+                                self.assertEqual(
+                                    self.published(), [["Echo 1", "Echo 2"]]
+                                )
+                            self.assertEqual(review, [] if match else [files])
+                    for path in self.data.rglob("*/"):
+                        path.chmod(0o755)
+                    # After a stop inside the repair, stop at each step of the next one too.
+                    more = changed and self.separate_mounts and again < 16
+                    again = again + 1 if more else 0
+                    if not again:  # The repair of the links comes first.
+                        step += 1 if step < 25 else 9
 
     def test_a_repair_of_tags_never_reaches_a_linked_file(self):
         outside = self.data / "outside" / "1.flac"
