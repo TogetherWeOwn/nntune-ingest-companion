@@ -1171,6 +1171,8 @@ class WatcherTests(unittest.TestCase):
             "5.flac": tracks["own"],
             "6.flac": tracks["own"],
             "CD2/7.flac": tracks["own"],
+            "8.flac": tracks["one"],
+            "9.flac": tracks["album"],
         }
         loose = [{"Loose.flac": tracks["loose"]}, {"4.flac": tracks["album"]}]
 
@@ -1183,6 +1185,7 @@ class WatcherTests(unittest.TestCase):
                 album / "Disc": outside / "Disc",
                 album / "6.flac": album / "5.flac",
                 album / "CD2" / "7.flac": album / "5.flac",
+                album / "9.flac": album / "Disc" / ".." / "Linked" / "4.flac",
                 album / "Loop": album,
                 album / "CD2" / "Loop": album,
                 self.inbox / "Loose.flac": outside / "Loose.flac",
@@ -1193,6 +1196,8 @@ class WatcherTests(unittest.TestCase):
                     up = os.path.relpath(self.data, link.parent)
                     target = Path(up, target.relative_to(self.data))
                 link.symlink_to(target)
+            up = os.path.relpath(self.data, album)
+            (album / "8.flac").symlink_to(Path("CD2", "..", up, ".outside", "1.flac"))
 
         for album, matches in (
             (self.inbox / "Album", ("1", "")),
@@ -1231,6 +1236,30 @@ class WatcherTests(unittest.TestCase):
                             now = {path: path.read_bytes() for path in there}
                             self.assertEqual(now, there)
                     step += 97
+
+    def test_a_link_in_a_read_only_album_keeps_its_file(self):
+        self.changes = self.changes | {"os.chmod"}
+        source, album = self.two_tracks(), self.inbox / "Album"
+        step, killed = 1, True
+        while killed:
+            self.empty()
+            shutil.copytree(source, album)
+            (album / "Extras").mkdir()
+            (album / "1.flac").rename(album / "Extras" / "one")
+            (album / "1.flac").symlink_to(album / "Extras" / "one")
+            album.chmod(0o555)
+            killed = self.killed_before_change(step)
+            with self.subTest(step=step):
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                (original,) = self.set_aside()
+                link, track = original / "1.flac", original / "Extras" / "one"
+                self.assertTrue(link.is_symlink() and link.samefile(track))
+                if not killed:
+                    self.assertEqual(original.stat().st_mode & 0o777, 0o555)
+            for path in self.data.rglob("*/"):
+                path.chmod(0o755)
+            step += 1
 
     def test_a_repair_of_tags_never_reaches_a_linked_file(self):
         outside = self.data / "outside" / "1.flac"
