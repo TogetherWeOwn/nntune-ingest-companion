@@ -1330,19 +1330,20 @@ class WatcherTests(unittest.TestCase):
         source = self.two_tracks()
         for match in ("1", ""):  # Without a match, the album is not valid either.
             os.environ["MATCH"] = match
-            step, killed = 1, True
-            while killed:
+            step, waits = 1, True
+            while waits:
                 self.empty()
                 shutil.copytree(source, self.inbox / "Album")
                 if not match:
                     (self.inbox / "Album" / "1.flac").unlink()
                 files = self.files(self.inbox / "Album")
-                killed = self.killed_before_change(step)
+                self.assertTrue(self.killed_before_change(step))
                 for track in self.inbox.glob(".nntune-import-*-album/2.flac"):
                     os.utime(track)
                     with self.subTest(match=match, step=step):
                         self.run_pass()
-                        if track.exists():  # Otherwise beets was done with it.
+                        waits = track.exists()  # Until beets is done with it.
+                        if waits:
                             self.assertEqual(self.listed(self.review), [])
                             self.assertEqual(self.published(), [])
                             os.utime(track, (1, 1))
@@ -1462,7 +1463,9 @@ class WatcherTests(unittest.TestCase):
                         review, [] if match else [files, self.files(later)]
                     )
                 self.own_everything()
-                step += 1 if case == "other group" and step < 4 else 31
+                if case != "other group":
+                    break  # Other tests stop at every step.
+                step += 1 if step < 4 else 31
 
     def test_a_stopped_repair_waits_until_it_can_give_the_permissions_back(self):
         """The watcher can start again without the group that it had before."""
