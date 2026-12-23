@@ -1467,6 +1467,7 @@ class WatcherTests(unittest.TestCase):
     def test_a_stopped_repair_waits_until_it_can_give_the_permissions_back(self):
         """The watcher can start again without the group that it had before."""
         self.changes = self.changes | {"os.chmod"}
+        later = self.two_tracks("Next", 3)
         self.two_tracks()
         for album in (self.inbox / "Album", self.ready / "Alice" / "Album"):
             step, stops = 1, 0
@@ -1479,14 +1480,17 @@ class WatcherTests(unittest.TestCase):
                     stops += 1
                     (extras,) = self.data.rglob("Extras")
                     self.as_root("chgrp", "0", extras)
+                    shutil.copytree(later, album)  # The old text leads to this one now.
                     with self.subTest(album=album.parent.name, step=step):
                         for _ in range(2):
                             self.assertIn("[WAIT]", self.run_pass())
                             self.assertEqual(self.modes()[number], oct(0o2755))
+                            self.assertEqual(self.published(), [["Next 1", "Next 2"]])
                         self.as_root("chgrp", str(os.getgid()), extras)
                         self.assertNotIn("[WAIT]", self.run_pass())
                         self.assertEqual(self.modes()[number], oct(0o2555))
-                        (original,) = self.set_aside()
+                        aside = self.set_aside()
+                        (original,) = (p for p in aside if (p / "Extras").exists())
                         self.assertEqual(self.files(original), files)
                         link = original / "Extras" / "two"
                         self.assertTrue(link.samefile(original / "2.flac"))
