@@ -657,6 +657,9 @@ class WatcherTests(unittest.TestCase):
         aside = [album for album in self.set_aside() if album not in someone_elses]
         self.assertEqual([self.files(p) for p in aside], [self.files(source)] * 2)
         self.assertEqual({album.parent for album in aside}, {self.inbox})
+        for album in aside:  # Another user can run the watcher later.
+            record = album.with_name(album.name.replace("-Album", ".json"))
+            self.assertEqual(record.stat().st_mode & 0o777, 0o644)
 
     def test_an_album_never_joins_a_folder_that_has_its_name(self):
         source = self.two_tracks()
