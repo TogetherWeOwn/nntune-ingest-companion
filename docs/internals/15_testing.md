@@ -2,11 +2,7 @@
 
 ## What to test
 
-- **Proof is not a permanent test.** Every fix needs proof in the PR: a repro, a temporary test or a staging run. Zero new tests is a valid outcome for a narrow fix.
-- **Keep bar.** Commit a new test only when it catches a realistic regression that existing tests miss, and either an operator would hit it or it guards the Access check, scratch wiping, the validator or tag correctness.
-- **Leave out:** trivial logic, mock-call mirrors, exotic edges with harmless outcomes, page copy and spacing.
-- **Extend before you add.** Add a case to an existing test before writing a new one.
-- **No sleeps.** A test that needs a timeout or a retry to pass is wrong.
+"Assert what the code's users can observe, so that the test fails when that behavior breaks and keeps passing when only the internals change." ([pstack](https://github.com/backnotprop/pstack/blob/main/skills/principle-test-behavior-not-implementation/SKILL.md))
 
 ## Suites
 
