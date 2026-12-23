@@ -202,6 +202,7 @@ def set_aside(album: Path, name: str, parent: Path) -> None:
     original = add_to_name(record.with_name(f"{record.stem}-{name}"), "")
     try:
         with open(handle, "w") as file:
+            os.fchmod(handle, 0o644)  # The watcher can run as another user next time.
             file.write(json.dumps({"folder": original.name, "name": name}))
         album.rename(original)
     except OSError:  # A full disk must not leave a record behind at each new start.
