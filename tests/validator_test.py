@@ -1324,6 +1324,34 @@ class WatcherTests(unittest.TestCase):
                     if not again:  # The repair of the links comes first.
                         step += 1 if step < 25 else 9
 
+    def test_the_copies_of_an_import_that_waits_are_no_albums(self):
+        """After a stop, a program can still write to the album. Then the import waits."""
+        source = self.two_tracks()
+        for match in ("1", ""):  # Without a match, the album is not valid either.
+            os.environ["MATCH"] = match
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                shutil.copytree(source, self.inbox / "Album")
+                if not match:
+                    (self.inbox / "Album" / "1.flac").unlink()
+                files = self.files(self.inbox / "Album")
+                killed = self.killed_before_change(step)
+                for track in self.inbox.glob(".nntune-import-*-album/2.flac"):
+                    os.utime(track)
+                    with self.subTest(match=match, step=step):
+                        self.run_pass()
+                        if track.exists():  # Otherwise beets was done with it.
+                            self.assertEqual(self.listed(self.review), [])
+                            self.assertEqual(self.published(), [])
+                            os.utime(track, (1, 1))
+                        self.run_pass()
+                        self.check_published()
+                        review = [self.files(p) for p in self.listed(self.review)]
+                        self.assertEqual(review, [] if match else [files])
+                        self.assertEqual(self.originals(), [files])
+                step += 1
+
     def test_a_repair_of_tags_never_reaches_a_linked_file(self):
         outside = self.data / "outside" / "1.flac"
         # metaflac writes in place if there is room for the tags. Otherwise it makes a file.
