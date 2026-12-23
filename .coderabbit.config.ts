@@ -16,12 +16,6 @@ const DOC_RULES = [
     instructions:
       "Keep the Worker's routes, status codes and error codes in step with docs/api.md.",
   },
-  {
-    files: "AGENTS.md",
-    applyTo: "docs/internals/**/*.md",
-    instructions:
-      "Hold internal doc edits to the Documentation rules in AGENTS.md: keep only durable architectural decisions, trust boundaries, conventions, and cross-cutting traps. Flag single-feature walkthroughs, field/method catalogs, exact constants/timeouts/migration numbers, and PR appends.",
-  },
 ] as const;
 
 export default defineConfig((ctx) => ({
