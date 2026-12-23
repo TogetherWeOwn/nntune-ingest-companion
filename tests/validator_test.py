@@ -227,7 +227,7 @@ class WatcherTests(unittest.TestCase):
             os.utime(path, (1, 1))
 
     def run_pass(self, settle_seconds=5, validator=validator):
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             watch.process_once(
                 self.inbox,
                 self.ready,
@@ -237,6 +237,7 @@ class WatcherTests(unittest.TestCase):
                 skip_beets=False,
                 settle_seconds=settle_seconds,
             )
+        return out.getvalue()
 
     def killed_before_change(self, step):
         """Run one pass in a child process that is killed before its nth filesystem change."""
@@ -1350,6 +1351,146 @@ class WatcherTests(unittest.TestCase):
                         review = [self.files(p) for p in self.listed(self.review)]
                         self.assertEqual(review, [] if match else [files])
                         self.assertEqual(self.originals(), [files])
+                step += 1
+
+    def as_root(self, *command):
+        """Give a file what the watcher cannot give it. Without sudo, skip the test."""
+        sudo = shutil.which("sudo")
+        if not os.getuid() or not sudo:
+            self.skipTest("needs a normal user with sudo")
+        if subprocess.run([sudo, "-n", *command], stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("sudo asks for a password")
+
+    def drop_with_link(self, album):
+        """Drop an album with a link in a read-only setgid folder. Return the folder."""
+        shutil.copytree(self.data.parent / "Echo", album)
+        extras = album / "Extras"
+        extras.mkdir()
+        (extras / "two").symlink_to(album / "2.flac")
+        if album.parent != self.inbox:  # A track that is there twice is not valid.
+            shutil.copy2(album / "1.flac", album / "3.flac")
+        extras.chmod(0o2555)
+        return extras
+
+    def own_everything(self):
+        self.as_root("chown", "-hR", f"{os.getuid()}:{os.getgid()}", self.data)
+        for path in self.data.rglob("*/"):
+            path.chmod(0o755)
+
+    def test_an_album_waits_if_a_folder_in_it_would_lose_permissions(self):
+        """Linux removes the setgid bit if the watcher is not in the group of the folder."""
+        self.changes = self.changes | {"os.chmod"}
+        self.two_tracks()
+        later = self.two_tracks("Next", 3)
+        # What makes the album wait, what lets it go on, and the permissions after that.
+        me = f"{os.getuid()}:{os.getgid()}"
+        cases = {
+            "own group": ((), (), 0o2555),
+            "other group": (("chgrp", "0"), ("chmod", "2755"), 0o2755),
+            "other owner": (("chown", "0:0"), ("chown", me), 0o2555),
+            "other owner, sticky": (("chmod", "3777"), ("chmod", "2777"), 0o2777),
+        }
+        places = (
+            (self.inbox / "Album", "1"),
+            (self.inbox / "Album", ""),
+            (self.ready / "Alice" / "Album", ""),
+        )
+        for (case, (change, allow, after)), (
+            album,
+            match,
+        ), self.separate_mounts in itertools.product(
+            cases.items(), places, (True, False)
+        ):
+            if "owner" in case and not self.separate_mounts:
+                continue
+            os.environ["MATCH"] = match
+            # Without links, an album goes to review itself if the folders are on one mount.
+            whole = [self.files(later)] if match or self.separate_mounts else []
+            step, killed = 1, True
+            while killed:
+                self.empty()
+                extras = self.drop_with_link(album)
+                if "sticky" in case:
+                    self.as_root("chown", "-h", "0:0", extras, extras / "two")
+                if change:
+                    self.as_root(*change, extras)
+                shutil.copytree(later, self.inbox / "Later")
+                modes, files = self.modes(), self.files(album)
+                text, number = os.readlink(extras / "two"), album.stat().st_ino
+                killed = self.killed_before_change(step)
+                with self.subTest(
+                    case=case,
+                    album=album.parent.name,
+                    match=match,
+                    separate_mounts=self.separate_mounts,
+                    step=step,
+                ):
+                    for _ in range(2):
+                        said = self.run_pass()
+                        self.assertEqual(modes.items() - self.modes().items(), set())
+                        review = [self.files(p) for p in self.listed(self.review)]
+                        if match:
+                            self.check_published()
+                        if not change:
+                            self.assertNotIn("[WAIT]", said)
+                            continue
+                        # It is as it was dropped, and the other album did not wait for it.
+                        self.assertIn(f"[WAIT] {album}", said)
+                        self.assertIn(str(extras), said)
+                        self.assertEqual(album.stat().st_ino, number)
+                        self.assertEqual(self.files(album), files)
+                        self.assertEqual(os.readlink(extras / "two"), text)
+                        self.assertEqual(self.originals(), whole)
+                        want = [["Next 1", "Next 2"]] if match else []
+                        self.assertEqual(self.published(), want)
+                        self.assertEqual(review, [] if match else [self.files(later)])
+                    if change:
+                        self.as_root(*allow, extras)
+                        modes[extras.stat().st_ino] = oct(after)
+                        self.assertNotIn("[WAIT]", self.run_pass())
+                    self.assertEqual(modes.items() - self.modes().items(), set())
+                    original = self.set_aside()[0]
+                    self.assertEqual(self.files(original), files)
+                    link = original / "Extras" / "two"
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue(link.samefile(original / "2.flac"))
+                    self.assertFalse(os.path.lexists(album))
+                    review = [self.files(p) for p in self.listed(self.review)]
+                    want = [["Echo 1", "Echo 2"], ["Next 1", "Next 2"]] if match else []
+                    self.assertEqual(self.published(), want)
+                    self.assertCountEqual(
+                        review, [] if match else [files, self.files(later)]
+                    )
+                self.own_everything()
+                step += 1 if case == "other group" and step < 4 else 31
+
+    def test_a_stopped_repair_waits_until_it_can_give_the_permissions_back(self):
+        """The watcher can start again without the group that it had before."""
+        self.changes = self.changes | {"os.chmod"}
+        self.two_tracks()
+        for album in (self.inbox / "Album", self.ready / "Alice" / "Album"):
+            step, stops = 1, 0
+            while stops < 2:
+                self.empty()
+                extras = self.drop_with_link(album)
+                number, files = extras.stat().st_ino, self.files(album)
+                self.assertTrue(self.killed_before_change(step))
+                if self.modes()[number] == oct(0o2755):  # It stopped inside the repair.
+                    stops += 1
+                    (extras,) = self.data.rglob("Extras")
+                    self.as_root("chgrp", "0", extras)
+                    with self.subTest(album=album.parent.name, step=step):
+                        for _ in range(2):
+                            self.assertIn("[WAIT]", self.run_pass())
+                            self.assertEqual(self.modes()[number], oct(0o2755))
+                        self.as_root("chgrp", str(os.getgid()), extras)
+                        self.assertNotIn("[WAIT]", self.run_pass())
+                        self.assertEqual(self.modes()[number], oct(0o2555))
+                        (original,) = self.set_aside()
+                        self.assertEqual(self.files(original), files)
+                        link = original / "Extras" / "two"
+                        self.assertTrue(link.samefile(original / "2.flac"))
+                self.own_everything()
                 step += 1
 
     def test_a_repair_of_tags_never_reaches_a_linked_file(self):
