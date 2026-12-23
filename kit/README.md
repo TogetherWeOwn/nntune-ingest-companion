@@ -80,7 +80,7 @@ The watcher never deletes an original. Delete them yourself, one album at a time
 
 To import an original again, replace step 4 with this command. It moves nothing if `music/inbox/Album` exists.
 ```bash
-docker compose run --rm --entrypoint sh nntune-ingest-companion -c 'cd /data/inbox && [ ! -e Album ] && mv .nntune-original-k3v9x2ab-Album Album && rm .nntune-original-k3v9x2ab.json'
+docker compose run --rm --entrypoint sh nntune-ingest-companion -c 'cd /data/inbox && [ ! -e Album ] && [ ! -L Album ] && mv .nntune-original-k3v9x2ab-Album Album && rm .nntune-original-k3v9x2ab.json'
 ```
 If beets imported the album before, it now goes to `music/needs-review/`. For an original in a folder in `music/ready/`, use that folder in the commands.
 

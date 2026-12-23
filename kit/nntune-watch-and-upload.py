@@ -223,41 +223,64 @@ def originals(root: Path) -> Set[Path]:
     return found
 
 
-def moved_link(link: str, inside: Path, old: Path, new: Path) -> str:
-    """Return what a link at inside must say after its album moved from old to new."""
-    base, rest = (old / inside).parent, list(Path(link).parts)
-    if not os.path.isabs(link):
-        if rest[:1] != [".."]:
-            return link
-        while rest[:1] == [".."]:
-            base = base.parent
-            del rest[0]
-        if base.is_relative_to(old):
-            return link
-    target, start = base.joinpath(*rest), (new / inside).parent
-    for path in (target, *target.parents):  # It can use the old name of its own album.
-        if path.name == old.name and path.parent.resolve() == old.parent:
-            return os.path.relpath(new / target.relative_to(path), start)
-    if os.path.isabs(link) or old.parent == new.parent:
-        return link
-    return os.path.join(os.path.relpath(base, start), *rest)
+def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Path]:
+    """Return where a link at inside leads if its album is at place, or None if nowhere.
+
+    The files of that album are in the folder album now. The last part can be a link too,
+    or be missing.
+    """
+    here, rest, links = (place / inside).parent, [*reversed(Path(text).parts)], 0
+    while rest:
+        part = rest.pop()
+        here = here.parent if part == ".." else here / part
+        now = album / here.relative_to(place) if here.is_relative_to(place) else here
+        if rest and os.path.islink(now):
+            if links == 40:  # The limit that Linux has too.
+                return None
+            rest += reversed(Path(os.readlink(now)).parts)
+            here, links = here.parent, links + 1
+        elif rest[-1:] == [".."] and not os.path.isdir(now):
+            return None
+    return here
+
+
+def change_link(link: Path, text: str, spare: Path) -> None:
+    """Give a link another text in one step, also in a read-only folder."""
+    folder = link.parent
+    mode = folder.stat().st_mode
+    spare.unlink(missing_ok=True)
+    spare.symlink_to(text)
+    try:
+        if not os.access(folder, os.W_OK):
+            folder.chmod(mode | 0o700)
+        spare.replace(link)
+        if folder.stat().st_mode != mode:
+            folder.chmod(mode)
+    except PermissionError:  # The folder is someone else's.
+        spare.unlink()
 
 
 def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
-    """Let each link in an album that moves from old to new lead to the same file as before.
+    """Let each link in an album that moves lead to the same file as before.
 
-    Otherwise it could lead to a file of another album.
+    Otherwise it could lead to a file of another album. The album goes from old to the
+    folder that has new in it. The name of new is one that no link can have in its text.
     """
     old, new = (path.parent.resolve() / path.name for path in (old, new))
+    texts = {}
     for link in entries(album):
         if link == album or not link.is_symlink():
             continue
-        before = os.readlink(link)
-        after = moved_link(before, link.relative_to(album), old, new)
-        if after != before:
-            spare.unlink(missing_ok=True)
-            spare.symlink_to(after)
-            spare.replace(link)
+        text, inside = os.readlink(link), link.relative_to(album)
+        target = target_of(text, inside, old, album)
+        if target is None:
+            continue
+        if target.is_relative_to(old):
+            target = new / target.relative_to(old)
+        if target_of(text, inside, new, album) != target:
+            texts[link] = os.path.relpath(target, (new / inside).parent)
+    for link, text in texts.items():
+        change_link(link, text, spare)
 
 
 def copy_album(source: Path, copy: Path) -> bool:
@@ -275,12 +298,12 @@ def finish_move(work: Work) -> bool:
     """Carry on from any step. The folder has the album once it has all of it."""
     source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
     taken, album = work.away / "album", work.folder / "album"
-    target = work.folder.parent / work.record["name"]
     if os.path.lexists(taken) and not os.path.lexists(album):
         original, old, copy = taken, source, work.folder / "copy"
         if taken.is_symlink():  # Work on the album must not change what it leads to.
             original = old = (source.parent / os.readlink(taken)).resolve()
-        keep_links(taken, source, source, work.away / "link")
+        beside = source.with_name(work.folder.name)
+        keep_links(taken, source, beside, work.away / "link")
         if not any(entry.is_symlink() for entry in entries(taken)):
             try:
                 taken.rename(album)
@@ -288,7 +311,7 @@ def finish_move(work: Work) -> bool:
                 if error.errno != errno.EXDEV:
                     raise
         if os.path.lexists(taken) and copy_album(original, copy):
-            keep_links(copy, old, target, work.folder / "link")
+            keep_links(copy, old, work.folder, work.folder / "link")
             copy.rename(album)
     if os.path.lexists(album) and os.path.lexists(taken):
         set_aside(taken, work.record["name"], source.parent)
@@ -304,7 +327,7 @@ def finish_move(work: Work) -> bool:
             note.rename(free_path(note))
         if not os.path.lexists(note):
             shutil.move(str(reason), str(note))
-    album.rename(free_path(target))
+    album.rename(free_path(work.folder.parent / work.record["name"]))
     end_work(work)
     return True
 
@@ -358,11 +381,12 @@ def taken_album(work: Work) -> Path:
 def keep_taken_links(work: Work) -> None:
     """Let the links in the album that the watcher took lead to the same files as before."""
     taken, loose = taken_album(work), work.folder / "loose"
-    if os.path.lexists(loose):  # A stop can come before the link gets its new text.
-        for link in taken.iterdir():
-            loose.replace(link)
-    old = work.folder.parent / work.record["name"]
-    keep_links(taken, old, old, work.folder / "link")
+    if os.path.lexists(loose):
+        for link in taken.glob("*"):  # It is gone once it is set aside.
+            change_link(link, os.readlink(loose), work.folder / "link")
+    else:
+        old = work.folder.parent / work.record["name"]
+        keep_links(taken, old, taken, work.folder / "link")
 
 
 def copied_album(work: Work) -> Path:
