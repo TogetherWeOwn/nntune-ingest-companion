@@ -248,7 +248,11 @@ def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Pat
     return here
 
 
-class LinkStuck(Exception):
+class AlbumWaits(Exception):
+    """An album stays where it is until someone changes a folder. The others go on."""
+
+
+class LinkStuck(AlbumWaits):
     """A link needs another text, but its folder would not stay as it is.
 
     Without that text, the link could lead to a file of another album. So its album waits.
@@ -260,6 +264,22 @@ class LinkStuck(Exception):
             "of that folder. As root, give the folder to the user and group of the "
             "watcher, or make it writable for the watcher."
         )
+
+
+def check_writable(album: Path, name: str, reason: str) -> None:
+    """Raise AlbumWaits if an album cannot move to another folder.
+
+    A folder that gets another parent changes itself, because it has an entry for "..".
+    So without root, Linux refuses that for a read-only folder, whatever is in it.
+    """
+    for folder in (album.parent, album):
+        if folder == album and album.is_symlink():  # Only the link moves.
+            continue
+        if folder.is_dir() and not os.access(folder, os.W_OK):
+            raise AlbumWaits(
+                f"The watcher cannot move {name} to review, because {folder} is "
+                f"read-only for it. Make that folder writable. ({reason.strip()})"
+            )
 
 
 def can_restore(folder: Path, near: Path) -> bool:
@@ -389,12 +409,14 @@ def finish_move(work: Work) -> bool:
     """Carry on from any step. The folder has the album once it has all of it."""
     source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
     taken, album = work.away / "album", work.folder / "album"
+    why = work.record["name"], work.record["reason"]
     if os.path.lexists(taken) and not os.path.lexists(album):
         original, old, copy = taken, source, work.folder / "copy"
         if taken.is_symlink():  # Work on the album must not change what it leads to.
             original = old = (source.parent / os.readlink(taken)).resolve()
         beside = source.with_name(work.folder.name)
         keep_links(taken, source, beside, work.away / "link")
+        check_writable(taken, *why)  # Someone can make it read-only after a stop.
         if not any(entry.is_symlink() for entry in entries(taken)):
             try:
                 taken.rename(album)
@@ -404,6 +426,8 @@ def finish_move(work: Work) -> bool:
         if os.path.lexists(taken) and copy_album(original, copy):
             keep_links(copy, old, work.folder, work.folder / "link")
             copy.rename(album)
+    for folder in (taken, album):
+        check_writable(folder, *why)
     if os.path.lexists(album) and os.path.lexists(taken):
         set_aside(taken, work.record["name"], source.parent)
     if os.path.lexists(taken):  # Someone was still writing in it.
@@ -432,6 +456,7 @@ def move_to_needs_review(
 ) -> None:
     """Move an album. If it changes meanwhile, it goes back to its old path."""
     name, old = name or src.name, old or src
+    check_writable(src, name, reason)
     check_links(src, old, MOVE)
     record = {
         "name": name,
@@ -824,8 +849,12 @@ def import_album(
     The files that someone dropped stay as they are until beets has imported a copy of
     all of them, so starting again needs nothing from the first try.
     """
-    error = ""
-    if not is_imported(work) and find_tracks(taken_album(work)):
+    known, failed = "", work.folder / "reason"
+    unfinished = not is_imported(work) and find_tracks(taken_album(work))
+    if unfinished and failed.exists():  # The album waits to go to review.
+        known = failed.read_text(encoding="utf-8")
+    error = known
+    if unfinished and not known:
         if not folder_is_settled(taken_album(work), settle_seconds):
             return 0  # Someone is still writing it. The next pass looks again.
         print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
@@ -835,7 +864,12 @@ def import_album(
             library = Path(temp) / "library.db"
             error = copy_library(beets_config, work.folder, library)
             error = error or import_copy(work, beets_config, library)
-    return finish_import(work, needs_review_dir, validator_path, error)
+    try:
+        return finish_import(work, needs_review_dir, validator_path, error)
+    except AlbumWaits:
+        if error != known:  # Otherwise beets would try again at each pass.
+            failed.write_text(error, encoding="utf-8")
+        raise
 
 
 def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
@@ -879,13 +913,13 @@ def process_once(
 
     @contextlib.contextmanager
     def waits(album: Path) -> Iterator[None]:
-        """Let an album wait where it is if a link in it is stuck. The others go on."""
+        """Let an album wait where it is if it cannot go on. The others go on."""
         nonlocal failures
         try:
             yield
-        except LinkStuck as stuck:
+        except AlbumWaits as why:
             failures += 1
-            print(f"[WAIT] {album} waits. {stuck}")
+            print(f"[WAIT] {album} waits. {why}")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
