@@ -231,7 +231,7 @@ class WatcherTests(unittest.TestCase):
 
     def run_pass(self, settle_seconds=5, validator=validator):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            watch.process_once(
+            self.status = watch.process_once(
                 self.inbox,
                 self.ready,
                 self.review,
@@ -1518,11 +1518,12 @@ class WatcherTests(unittest.TestCase):
         return sorted(str(p.relative_to(self.data))[:-8] for p in found)
 
     def check_waits(self, album, number, files, modes, said):
-        """The album is as it was dropped, and the log says which folder to change."""
+        """The album is as it was dropped, and the log says where it is and what to change."""
         now = self.folder_with(number)
         self.assertEqual(self.files(now), files)
         self.assertEqual(modes.items() - self.modes().items(), set())
         (line,) = (text for text in said.splitlines() if "[WAIT]" in text)
+        self.assertTrue(line.startswith(f"[WAIT] {now} waits. "), line)
         self.assertIn(f"cannot move {album} to review", line)
         return now, line
 
@@ -1587,6 +1588,44 @@ class WatcherTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.run_pass()
         self.unlock()
+
+    @not_as_root
+    def test_a_wait_is_one_line_and_review_gets_the_whole_reason(self):
+        for self.separate_mounts in (True, False):
+            self.unlock()
+            self.empty()
+            self.library.write_text("not a library" * 99)
+            album, files = self.inbox / "Album", {"1.flac": b"one"}
+            self.put({album / "1.flac": b"one"})
+            album.chmod(0o555)
+            number, modes, said = album.stat().st_ino, self.modes(), []
+            with self.subTest(separate_mounts=self.separate_mounts):
+                for later in ("Later", "", ""):
+                    if later:
+                        self.put({self.inbox / later / "1.flac": b"x"})
+                    said.append(self.run_pass())
+                    self.assertEqual(self.status, 1)
+                    now, line = self.check_waits(
+                        "Album", number, files, modes, said[-1]
+                    )
+                    self.assertIn(f"{now} is read-only", line)
+                    self.assertTrue(
+                        line.endswith("Error: file is not a database)"), line
+                    )
+                    self.assertEqual(
+                        self.files(self.review / "Later"), {"1.flac": b"x"}
+                    )
+                self.assertEqual(said[1:], [f"{line}\n"] * 2)
+                now.chmod(0o755)
+                said.append(self.run_pass())
+                self.assertEqual(self.status, 0)
+                self.assertEqual("".join(said).count("Processing Album"), 1)
+                self.assertEqual(self.files(self.review / "Album"), files)
+                reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
+                self.assertIn("did not open its library: Traceback", reason)
+                self.assertIn("file is not a database", reason)
+                self.assertEqual((self.run_pass(), self.status), ("", 0))
+                self.assertEqual(len(self.listed(self.review)), 2)
 
     # Look at every nth step, because each one takes several passes.
     every = 17
