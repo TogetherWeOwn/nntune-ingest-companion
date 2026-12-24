@@ -45,6 +45,55 @@ Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
 
+During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
+
+The watcher never changes or deletes the files that you drop in `music/inbox/`. When it is done with an album, it sets the original aside there, with its logs and scans. If you drop a link to a folder, only the link is set aside. See [Originals](#originals) for how to delete or restore one.
+
+If the watcher stops, the first pass after the next start finishes the import or the move, also with `--once`. Only an album with a file that changed in the last five seconds waits for a later pass. If it stopped just when beets finished, the complete album goes to `music/needs-review/`. Anything that you drop in the meantime is a separate album, also when it has the same name. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
+
+#### Originals
+
+Each original has a hidden folder of its own, beside the place where you dropped the album. The folder has a name such as `music/inbox/.nntune-original-k3v9x2ab-Album`, with eight characters that are different for each drop. The file `.nntune-original-k3v9x2ab.json` beside it tells the watcher that this folder is an original.
+
+- If a program was still writing to a file, the original has all of it.
+- A link in an original leads to the same file as before. A link to another album in `music/inbox/` stops working when the watcher takes that album.
+- Sometimes the watcher has to change the text of a link for that. If it could not give the folder of the link its exact permissions back, the album waits where you put it, and the other albums go on. The log then has a line that starts with `[WAIT]`. It names the folder and says what to do. This can only happen when the watcher does not run as root.
+- An album that has to go to `music/needs-review/` waits too if its own folder is read-only for the watcher. An album from `music/inbox/` then waits under the hidden name that the `[WAIT]` line gives. Make that folder writable, for example with `chmod u+w`, and the next pass moves the album. beets does not look it up again.
+- An original needs as much space as its album. While the watcher works on an album, it can need up to three times that space.
+- After a stop, a `.json` file can remain without its folder. You can delete it.
+
+The watcher never deletes an original. Delete them yourself, one album at a time:
+
+1. Check the album in `music/ready/` or `music/needs-review/`.
+2. Wait until no program writes to the original, such as a download or a copy.
+3. Stop the watcher, and list the originals:
+   ```bash
+   docker compose stop
+   docker compose run --rm --entrypoint find nntune-ingest-companion /data -name '.nntune-original-*' -prune
+   ```
+4. Delete the original of the album that you checked. Use its own eight characters:
+   ```bash
+   docker compose run --rm --entrypoint sh nntune-ingest-companion -c 'rm -r /data/inbox/.nntune-original-k3v9x2ab[-.]*'
+   ```
+5. Start the watcher again:
+   ```bash
+   docker compose start
+   ```
+
+To import an original again, replace step 4 with this command. It moves nothing if `music/inbox/Album` exists.
+```bash
+docker compose run --rm --entrypoint sh nntune-ingest-companion -c 'cd /data/inbox && [ ! -e Album ] && [ ! -L Album ] && mv .nntune-original-k3v9x2ab-Album Album && rm .nntune-original-k3v9x2ab.json'
+```
+If beets imported the album before, it now goes to `music/needs-review/`. For an original in a folder in `music/ready/`, use that folder in the commands.
+
+#### Albums that you put straight into `music/ready/`
+
+The watcher checks each folder in `music/ready/`, whatever its name is. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
+
+An album that fails goes to `music/needs-review/`. With Docker, that is a copy, and the original is set aside beside its old place. Without Docker, an album without links is moved itself, and no original is left. The same is true for an album from `music/inbox/` that goes to review as a whole.
+
+Before you go back to an older version, let the watcher finish a pass. Then move the originals out of `music/ready/`, because an older version takes them for new albums.
+
 ### 3. Run directly without Docker (Linux/macOS with `flac`, `metaflac`, `fpcalc`, and `beets` installed)
 One-off validation + duplicate-tag repair on an already tagged album folder:
 ```bash
@@ -58,5 +107,7 @@ python3 nntune-watch-and-upload.py \
   --beets-config ./beets-config.yaml \
   --once
 ```
+
+The watcher does not support the beets settings `duplicate_action: remove`, `merge` and `upgrade`. With those, every album goes to `music/needs-review/`.
 
 Validated albums stay in `music/ready/` with their manifest. Publishing to NNTune waits for its ingest API.

@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -274,6 +276,14 @@ def deduplicate_tags(
         if len(values) > 1 and values != normalized.get(key, [])
     }
     if updated:
+        if path.is_symlink() or path.stat().st_nlink > 1:
+            # metaflac can write in place, also in a file that is linked from elsewhere.
+            own = path.with_name(f".{uuid.uuid4().hex}")
+            try:
+                shutil.copy2(path, own)
+                own.replace(path)
+            finally:
+                own.unlink(missing_ok=True)
         lines = "".join(
             f"{key}={value}\n" for key, values in updated.items() for value in values
         )
@@ -322,7 +332,7 @@ def validate_track(
                 report.warnings.append(f"Deduplicated tag(s): {', '.join(repaired)}")
                 report.content_sha256, report.file_bytes = compute_sha256_and_size(path)
                 duration_ms, raw_fields = read_flac_metadata(path)
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
             report.errors.append(f"Could not deduplicate tags: {exc}")
             return report
 
@@ -490,6 +500,18 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
     }
 
 
+def write_manifest(path: Path, text: str) -> None:
+    """Write path in one step, so that a stop never leaves part of a manifest there."""
+    partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    try:
+        with partial.open("x", encoding="utf-8") as file:
+            file.write(text)
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate FLAC album tags and numbering for NNTune."
@@ -539,8 +561,11 @@ def main() -> int:
         return 1
 
     manifest_path = args.manifest or (album_dir / "nntune-manifest.json")
-    manifest = build_manifest(album_dir, reports)
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest = json.dumps(build_manifest(album_dir, reports), indent=2) + "\n"
+    if args.manifest:
+        manifest_path.write_text(manifest, encoding="utf-8")
+    else:
+        write_manifest(manifest_path, manifest)
     print(f"[OK] {len(reports)} FLAC tracks validated for NNTune -> {manifest_path}")
     return 0
 
