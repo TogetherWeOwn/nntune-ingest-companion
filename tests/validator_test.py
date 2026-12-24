@@ -170,6 +170,9 @@ class DropboxProtocolTests(unittest.TestCase):
         self.assertEqual(batches_at_frame, [[]])
 
 
+not_as_root = unittest.skipIf(not os.geteuid(), "root can move a read-only folder")
+
+
 class WatcherTests(unittest.TestCase):
     """Runs the drop-folder pass with a stand-in for beets that never finds a match."""
 
@@ -1499,6 +1502,208 @@ class WatcherTests(unittest.TestCase):
                         self.assertTrue(link.samefile(original / "2.flac"))
                 self.own_everything()
                 step += 1
+
+    def folder_with(self, number):
+        """Where the folder with this number is now."""
+        (folder,) = (p for p in self.data.rglob("*/") if p.stat().st_ino == number)
+        return folder
+
+    def unlock(self):
+        for path in self.data.rglob("*/"):
+            path.chmod(0o755)
+
+    def own_work(self):
+        """What the watcher made for its own work, by kind and place."""
+        found = self.data.glob("*/.nntune-*")
+        return sorted(str(p.relative_to(self.data))[:-8] for p in found)
+
+    def check_waits(self, album, number, files, modes, said):
+        """The album is as it was dropped, and the log says which folder to change."""
+        now = self.folder_with(number)
+        self.assertEqual(self.files(now), files)
+        self.assertEqual(modes.items() - self.modes().items(), set())
+        (line,) = (text for text in said.splitlines() if "[WAIT]" in text)
+        self.assertIn(f"cannot move {album} to review", line)
+        return now, line
+
+    @not_as_root
+    def test_a_read_only_album_waits_and_later_albums_go_on(self):
+        """Without root, Linux does not move a read-only folder to another parent."""
+        no_match = {"MATCH": ""}
+        fails = {"MATCH": "1", "STOP": "fail", "STOP_AFTER": "0"}
+        for (album, locked, beets), self.separate_mounts in itertools.product(
+            (
+                (self.inbox / "Album", ".", no_match),
+                (self.inbox / "Album", ".", fails),
+                (self.ready / "Alice" / "Album", ".", no_match),
+                (self.ready / "Alice" / "Album", "..", no_match),
+            ),
+            (True, False),
+        ):
+            self.unlock()
+            self.empty()
+            os.environ.update(beets)
+            # Discs that are writable make no difference. In ready/, each is an album.
+            discs = ("1/", "2/") if album.parent == self.inbox else ("1", "2")
+            files = {f"{disc}Echo.flac": disc.encode() for disc in discs}
+            self.put({album / name: files[name] for name in files})
+            (album / locked).chmod(0o555)
+            modes, number = self.modes(), album.stat().st_ino
+            lock = (album / locked).stat().st_ino
+            said, work = [], []
+            with self.subTest(
+                album=album.parent.name,
+                locked=locked,
+                beets=beets,
+                separate_mounts=self.separate_mounts,
+            ):
+                for later in ("B", "C", ""):
+                    if later:  # It sorts after the album that waits.
+                        self.put(
+                            {album.parents[locked == ".."] / later / "1.flac": b"x"}
+                        )
+                    said.append(self.run_pass())
+                    work.append(self.own_work())
+                    _, line = self.check_waits("Album", number, files, modes, said[-1])
+                    self.assertIn(f"{self.folder_with(lock)} is read-only", line)
+                    for name in filter(None, ("B", later)):
+                        self.assertEqual(
+                            self.files(self.review / name), {"1.flac": b"x"}
+                        )
+                self.folder_with(lock).chmod(0o755)
+                said.append(self.run_pass())
+                self.assertNotIn("[WAIT]", said[-1])
+                self.assertEqual(self.files(self.review / "Album"), files)
+                self.assertEqual(self.run_pass(), "")
+                self.assertEqual(len(self.found()), 4)
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assertEqual(len(self.listed(self.review)), 3)
+                imports = 1 if album.parent == self.inbox else 0
+                self.assertEqual("".join(said).count("Processing Album"), imports)
+        # Any other folder that is read-only still stops the pass with an error.
+        self.empty()
+        self.put({self.inbox / "Album" / "1.flac": b"one"})
+        self.review.chmod(0o555)
+        with self.assertRaises(PermissionError):
+            self.run_pass()
+        self.unlock()
+
+    # Look at every nth step, because each one takes several passes.
+    every = 17
+
+    @not_as_root
+    def test_a_stop_never_loses_or_repeats_a_read_only_album(self):
+        history = self.data.parent / "history"
+        source, later = self.two_tracks(), self.two_tracks("Next", 3)
+        files, alice = self.files(source), self.ready / "Alice" / "Album"
+        # With the history, beets skips an album if the stop comes just after its import.
+        match = {"MATCH": "1", "STOP": "", "HISTORY": str(history)}
+        fails = {**match, "STOP": "fail", "STOP_AFTER": "0", "HISTORY": ""}
+        no_match = {**fails, "MATCH": ""}
+        for (album, beets, before), at, self.separate_mounts in itertools.product(
+            (
+                (self.inbox / "Album", no_match, 0o555),
+                (self.inbox / "Album", no_match, 0o755),  # Read-only after the stop.
+                (self.inbox / "Album", fails, 0o555),
+                (self.inbox / "Album", match, 0o555),
+                (alice, no_match, 0o555),
+            ),
+            ("first pass", "while it waits", "once it is writable"),
+            (True, False),
+        ):
+            os.environ.update({"STOP_AFTER": "", **beets})
+            if at != "first pass" and (before == 0o755 or beets == match):
+                continue  # It does not wait there.
+            step, more = 1, True
+            while more:
+                more = False  # Only a step that passes leads to the next one.
+                self.unlock()
+                self.empty()
+                history.unlink(missing_ok=True)
+                shutil.copytree(source, album)
+                if album == alice:  # Without its first track, it is not valid.
+                    (album / "1.flac").unlink()
+                    files = self.files(album)
+                number = album.stat().st_ino
+                album.chmod(before)
+                modes = self.modes()
+                with self.subTest(
+                    album=album.parent.name,
+                    beets=beets,
+                    before=oct(before),
+                    at=at,
+                    separate_mounts=self.separate_mounts,
+                    step=step,
+                ):
+                    if at != "first pass":
+                        self.assertIn("[WAIT]", self.run_pass())
+                        shutil.copytree(later, album.with_name("Next"))
+                    if at == "once it is writable":
+                        self.assertIn("[WAIT]", self.run_pass())
+                        self.folder_with(number).chmod(0o755)
+                        modes[number] = oct(0o755)
+                    killed = self.killed_before_change(step)
+                    moves = any(self.data.rglob(".nntune-move-*"))
+                    # In this case, look at each step of the move, but of nothing else.
+                    if before == 0o755 and killed and not moves:
+                        step, more = step + 1, True
+                        continue
+                    if at == "first pass":
+                        shutil.copytree(later, album.with_name("Next"))
+                        self.folder_with(number).chmod(0o555)
+                        modes[number] = oct(0o555)
+                    work, said = [], ""
+                    for _ in range(2):
+                        said = self.run_pass()
+                        work.append(self.own_work())
+                        if "[WAIT]" in said:
+                            self.check_waits("Album", number, files, modes, said)
+                        if at != "first pass":
+                            self.assertNotIn("Processing Album", said)
+                        self.assertEqual(modes.items() - self.modes().items(), set())
+                    self.assertEqual(*work)
+                    if "[WAIT]" in said:
+                        self.assertNotEqual(at, "once it is writable")
+                        self.folder_with(number).chmod(0o755)
+                        self.assertNotIn("Processing", self.run_pass())
+                    self.assertEqual(self.run_pass(), "")
+                    self.assertEqual(self.listed(self.inbox), [])
+                    found = [self.files(p) for p in self.listed(self.review)]
+                    if beets == match:
+                        self.check_published()
+                    done = self.published()
+                    want = [files] * (["Echo 1", "Echo 2"] not in done)
+                    want += [self.files(later)] * (["Next 1", "Next 2"] not in done)
+                    self.assertCountEqual(found, want)
+                    self.assertEqual(self.files(self.folder_with(number)), files)
+                    self.assertEqual(len(self.found()), len(files) + 2)
+                    more = killed
+                step += 1 if before == 0o755 else self.every
+
+    @not_as_root
+    def test_a_stopped_repair_is_undone_before_a_read_only_album_waits(self):
+        self.changes = self.changes | {"os.chmod"}
+        self.two_tracks()
+        os.environ["MATCH"] = ""
+        album = self.ready / "Alice" / "Album"
+        for step in itertools.count(1):
+            self.unlock()
+            self.empty()
+            extras = self.drop_with_link(album).stat().st_ino
+            number, files, modes = album.stat().st_ino, self.files(album), self.modes()
+            self.assertTrue(self.killed_before_change(step))
+            moved = self.folder_with(number).match(".nntune-move-*/album")
+            if moved and self.modes()[extras] != modes[extras]:
+                break
+        self.folder_with(number).chmod(0o555)
+        modes[number] = oct(0o555)
+        for _ in range(2):
+            self.check_waits("Album", number, files, modes, self.run_pass())
+        self.folder_with(number).chmod(0o755)
+        self.assertNotIn("[WAIT]", self.run_pass())
+        self.assertEqual(self.modes()[extras], modes[extras])
+        self.assertEqual(self.originals(), [files])
+        self.assertEqual([self.files(p) for p in self.listed(self.review)], [files])
 
     def test_a_repair_of_tags_never_reaches_a_linked_file(self):
         outside = self.data / "outside" / "1.flac"
