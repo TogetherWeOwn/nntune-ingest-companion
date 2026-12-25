@@ -501,6 +501,91 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(len(records), 1)
             step += 1
 
+    def disk_with(self, room, known=True):
+        """Give the disk room for this many bytes. Python copies files with sendfile."""
+
+        def used():
+            files = (path for path in self.data.rglob("*") if path.is_file())
+            return sum(path.stat().st_size for path in files)
+
+        def copy(target, source, offset, count, send=os.sendfile):
+            if used() + os.fstat(source).st_size - offset > end:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return send(target, source, offset, count)
+
+        def usage(_):
+            return mock.Mock(free=end - used() if known else 2**40)
+
+        end, disk = used() + room, contextlib.ExitStack()
+        disk.enter_context(mock.patch.object(os, "sendfile", copy))
+        disk.enter_context(mock.patch.object(shutil, "disk_usage", usage))
+        return disk
+
+    def big_and_small_album(self):
+        """Make an album of more than 100 kB, and one of less than 25 kB."""
+        albums = [self.two_tracks("Big"), self.two_tracks("Small", sample=2)]
+        for track in albums[0].iterdir():
+            subprocess.run(["metaflac", "--add-padding=50000", track], check=True)
+            os.utime(track, (1, 1))
+        return albums
+
+    def drop(self, *albums):
+        self.empty()
+        for album in albums:
+            shutil.copytree(album, self.inbox / album.name)
+        return [self.files(album) for album in albums]
+
+    def test_an_album_waits_for_room_for_its_copy_and_the_others_go_on(self):
+        # The disk can be full from the start, or something else can fill it meanwhile.
+        albums, both = self.big_and_small_album(), (True, False)
+        for known, self.separate_mounts in itertools.product(both, both):
+            big, small = self.drop(*albums)
+            with self.subTest(known=known, separate_mounts=self.separate_mounts):
+                with self.disk_with(80_000, known):
+                    for _ in range(2):
+                        said = self.run_pass()
+                        (line,) = [s for s in said.splitlines() if "[WAIT]" in s]
+                        self.assertIn("no room for a copy of it", line)
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual([*self.ready.rglob("source/**/*.flac")], [])
+                self.run_pass()
+                titles = [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                self.assertEqual(self.published(), titles)
+                self.assertEqual(self.originals(), [big, small])
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.run_pass(), "")
+
+    def test_an_album_waits_for_room_on_its_way_to_review(self):
+        albums = self.big_and_small_album()
+        del os.environ["MATCH"]
+        for known in (True, False):
+            big, small = self.drop(*albums)
+            with self.subTest(known=known), self.disk_with(220_000, known):
+                # The copy for beets fits, but not a second one for review beside it.
+                self.assertIn("no room for a copy", self.run_pass())
+                self.assertEqual(self.files(self.review / "Small"), small)
+                self.assertEqual([*self.review.rglob("copy/*")], [])
+                for _ in range(2):
+                    self.run_pass()
+                self.assertEqual(self.files(self.review / "Big"), big)
+                self.assertEqual(self.originals(), [big, small])
+                self.assertEqual(self.run_pass(), "")
+
+    def test_a_disk_without_room_for_a_record_does_not_stop_the_watcher(self):
+        file = OSError(errno.ENOSPC, "No space left on device")
+        library = sqlite3.OperationalError("database or disk is full")
+        library.sqlite_errorcode = sqlite3.SQLITE_FULL
+        steps = ((tempfile, "mkdtemp", file), (watch, "import_copy", library))
+        for place, step, full in steps:
+            self.empty()
+            self.put({self.inbox / "Album" / "01.flac": b"one"})
+            with self.subTest(step=step):
+                with mock.patch.object(place, step, side_effect=full):
+                    self.assertIn("[WAIT] A disk is full", self.run_pass())
+                self.assertEqual(self.audio(), [b"one"])
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
+
     def test_an_import_that_outlives_the_watcher_is_waited_for(self):
         source = self.two_tracks()
         for after in ("0", "0.5", "1", "1.5"):

@@ -400,12 +400,59 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
         change_link(album, link, text, spare)
 
 
-def copy_album(source: Path, copy: Path) -> bool:
+def is_full(error: Exception) -> bool:
+    """Whether the disk is full, or the part of it that this user can have."""
+    if isinstance(error, OSError):
+        return error.errno in (errno.ENOSPC, errno.EDQUOT)
+    return getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+
+
+def copy_folder(
+    album: Path,
+    source: Path,
+    copy: Path,
+    disk: Path,
+    symlinks: bool = False,
+    ignore: Optional[Callable[[str, List[str]], List[str]]] = None,
+) -> None:
+    """Copy a folder of an album. Raise AlbumWaits if the disk has no room for the copy.
+
+    A part of a copy would keep the disk full, and then the other albums could not go on.
+    So look first, and delete the part if something else fills the disk meanwhile.
+    """
+    files = (p for p in source.rglob("*") if p.is_file())
+    size = sum(p.stat().st_size for p in files if not (symlinks and p.is_symlink()))
+    full = AlbumWaits(
+        album,
+        f"The disk with {disk} has no room for a copy of it, which needs "
+        f"{size // 2**20 + 1} MiB. Make room there.",
+    )
+
+    def copy_file(file: str, target: str) -> None:
+        try:
+            shutil.copy2(file, target)
+        except OSError as error:
+            if is_full(error):
+                raise full from error
+            raise
+
+    if size > shutil.disk_usage(disk).free:
+        raise full
+    try:
+        shutil.copytree(
+            source, copy, symlinks=symlinks, ignore=ignore, copy_function=copy_file
+        )
+    except (OSError, AlbumWaits):
+        delete_copy(copy)
+        raise
+
+
+def copy_album(album: Path, source: Path, copy: Path, disk: Path) -> bool:
     """Copy an album. Return whether the copy is complete and nothing changed meanwhile."""
     delete_copy(copy)
     if not source.is_dir():
         return False
-    shutil.copytree(source, copy, symlinks=True)
+    copy_folder(album, source, copy, disk, symlinks=True)
     make_writable(copy)
     listed = entries(source)
     return all(same_entry(path, copy / path.relative_to(source)) for path in listed)
@@ -429,7 +476,8 @@ def finish_move(work: Work) -> bool:
             except OSError as error:  # Docker mounts each folder separately.
                 if error.errno != errno.EXDEV:
                     raise
-        if os.path.lexists(taken) and copy_album(original, copy):
+        disk = work.folder.parent
+        if os.path.lexists(taken) and copy_album(taken, original, copy, disk):
             keep_links(copy, old, work.folder, work.folder / "link")
             copy.rename(album)
     for folder in (taken, album):
@@ -753,7 +801,8 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         return [n for n, r in zip(names, real) if r in above or not os.path.exists(r)]
 
     try:
-        shutil.copytree(taken_album(work), source, ignore=useless_links)
+        taken, disk = taken_album(work), work.away.parent
+        copy_folder(taken, taken, source, disk, ignore=useless_links)
         make_writable(source)
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
@@ -926,6 +975,11 @@ def process_once(
         except AlbumWaits as why:
             failures += 1
             print(f"[WAIT] {why}")
+        except (OSError, sqlite3.Error) as error:
+            if not is_full(error):
+                raise
+            failures += 1
+            print(f"[WAIT] A disk is full, so an album waits. Make room. ({error})")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
