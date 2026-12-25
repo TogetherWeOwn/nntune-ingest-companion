@@ -1972,5 +1972,369 @@ class ValidatorTests(unittest.TestCase):
             self.assertIsNone(flac.parse_position(value))
 
 
+class SyntheticMetadataValidatorTests(unittest.TestCase):
+    mb_album_one = "11111111-aaaa-4444-8888-555555555555"
+    mb_album_two = "22222222-aaaa-4444-8888-555555555555"
+    mb_track_one = "33333333-aaaa-4444-8888-555555555555"
+    mb_track_two = "44444444-aaaa-4444-8888-555555555555"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def flac_bytes(self, comments, *, vendor=b"synthetic"):
+        rate, channels, bps, samples = 44100, 1, 16, 44100
+        packed = (rate << 44) | ((channels - 1) << 41) | ((bps - 1) << 36) | samples
+        streaminfo = struct.pack(
+            ">HH3s3sQ16s",
+            4096,
+            4096,
+            b"\x00\x00\x00",
+            b"\x00\x00\x00",
+            packed,
+            b"\x00" * 16,
+        )
+        block = bytearray()
+        block += struct.pack("<I", len(vendor)) + vendor
+        block += struct.pack("<I", len(comments))
+        for item in comments:
+            raw = item.encode("utf-8") if isinstance(item, str) else item
+            block += struct.pack("<I", len(raw)) + raw
+        stream_header = bytes([0x00, 0, 0, len(streaminfo)])
+        size = len(block)
+        comment_header = bytes(
+            [0x84, (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF]
+        )
+        return b"fLaC" + stream_header + streaminfo + comment_header + bytes(block)
+
+    def write_track(
+        self,
+        folder,
+        name,
+        extra=(),
+        *,
+        track="1",
+        disc=None,
+        include_defaults=True,
+        vendor=b"synthetic",
+    ):
+        comments = []
+        if include_defaults:
+            comments.extend(["ALBUM=Test", "TITLE=Track", "ARTIST=Alice"])
+            if track is not None:
+                comments.append(f"TRACKNUMBER={track}")
+            if disc is not None:
+                comments.append(f"DISCNUMBER={disc}")
+        comments.extend(extra)
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.flac_bytes(comments, vendor=vendor))
+        return path
+
+    def album(self, name):
+        folder = self.root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_invalid_utf8_track_fails_alone_without_false_album_numbering_errors(self):
+        mixed = self.album("mixed-comment-utf8")
+        self.write_track(mixed, "01.flac", track="1/2", disc="1/2")
+        self.write_track(mixed, "02.flac", track="2/2", disc="1/2")
+        bad = self.write_track(
+            mixed,
+            "03.flac",
+            extra=[b"TITLE=Bad\xff", "ALBUM=Test", "ARTIST=Alice", "TRACKNUMBER=1"],
+            include_defaults=False,
+        )
+        reports, album_errors = flac.validate_album_directory(mixed, False, True)
+        self.assertEqual(album_errors, [])
+        by_path = {report.path: report for report in reports}
+        self.assertEqual(by_path[mixed / "01.flac"].errors, [])
+        self.assertEqual(by_path[mixed / "02.flac"].errors, [])
+        self.assertEqual(
+            by_path[bad].errors, ["Tags are not valid UTF-8, so they can't be read"]
+        )
+
+        cli = subprocess.run(
+            [sys.executable, str(validator), "--skip-audio-test", str(mixed)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli.returncode, 1)
+        self.assertIn("[FAIL] 03.flac: Tags are not valid UTF-8", cli.stderr)
+        self.assertNotIn("[FAIL] Album:", cli.stderr)
+        self.assertFalse((mixed / "nntune-manifest.json").exists())
+
+        vendor_bad = self.album("mixed-vendor-utf8")
+        self.write_track(vendor_bad, "01.flac", track="1", disc="1")
+        bad_vendor = self.write_track(
+            vendor_bad, "02.flac", track="2", disc="1", vendor=b"bad\xffvendor"
+        )
+        reports, album_errors = flac.validate_album_directory(vendor_bad, False, True)
+        self.assertEqual(album_errors, [])
+        self.assertEqual(
+            next(r for r in reports if r.path == bad_vendor).errors,
+            ["Tags are not valid UTF-8, so they can't be read"],
+        )
+
+        mixed_inconsistent = self.album("mixed-with-real-inconsistent-disc")
+        self.write_track(mixed_inconsistent, "01.flac", track="1", disc="1")
+        self.write_track(mixed_inconsistent, "02.flac", track="2", disc=None)
+        bad_third = self.write_track(
+            mixed_inconsistent, "03.flac", extra=[b"\xff\xfe"], include_defaults=False
+        )
+        reports, album_errors = flac.validate_album_directory(
+            mixed_inconsistent, False, True
+        )
+        self.assertTrue(any("Inconsistent DISCNUMBER" in err for err in album_errors))
+        self.assertEqual(
+            next(r for r in reports if r.path == bad_third).errors,
+            ["Tags are not valid UTF-8, so they can't be read"],
+        )
+
+        track_gap = self.album("real-track-gap")
+        self.write_track(track_gap, "01.flac", track="1", disc="1")
+        self.write_track(track_gap, "02.flac", track="3", disc="1")
+        _, album_errors = flac.validate_album_directory(track_gap, False, True)
+        self.assertTrue(
+            any(
+                "Disc 1 track numbers must be contiguous" in err for err in album_errors
+            )
+        )
+
+        disc_gap = self.album("real-disc-gap")
+        self.write_track(disc_gap, "01.flac", track="1", disc="1")
+        self.write_track(disc_gap, "02.flac", track="1", disc="3")
+        _, album_errors = flac.validate_album_directory(disc_gap, False, True)
+        self.assertTrue(
+            any("Disc numbers must be contiguous" in err for err in album_errors)
+        )
+
+        valid = self.album("valid-multidisc")
+        self.write_track(valid, "01.flac", track="1/2", disc="1/2")
+        self.write_track(valid, "02.flac", track="2/2", disc="1/2")
+        self.write_track(valid, "03.flac", track="1/1", disc="2/2")
+        ok = subprocess.run(
+            [sys.executable, str(validator), "--skip-audio-test", str(valid)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        manifest = json.loads((valid / "nntune-manifest.json").read_text())
+        self.assertEqual(
+            [(t["disc_number"], t["track_number"]) for t in manifest["tracks"]],
+            [(1, 1), (1, 2), (2, 1)],
+        )
+
+        single_disc = self.album("valid-single-disc")
+        self.write_track(single_disc, "01.flac", track="1", disc=None)
+        self.write_track(single_disc, "02.flac", track="2", disc=None)
+        reports, album_errors = flac.validate_album_directory(single_disc, False, True)
+        self.assertEqual(album_errors, [])
+        self.assertEqual([r.errors for r in reports], [[], []])
+        single_manifest = flac.build_manifest(single_disc, reports)
+        self.assertEqual(
+            [(t["disc_number"], t["track_number"]) for t in single_manifest["tracks"]],
+            [(1, 1), (1, 2)],
+        )
+
+    def test_conflicting_or_invalid_singular_tags_are_not_reported_as_missing(self):
+        folder = self.album("singular-tags")
+        conflicting = self.write_track(
+            folder,
+            "conflict.flac",
+            extra=[
+                "ARTIST=Alice",
+                "TITLE=One",
+                "TITLE=Two",
+                "ALBUM=Album A",
+                "ALBUM=Album B",
+                "TRACKNUMBER=1",
+                "TRACKNUMBER=2",
+                f"MUSICBRAINZ_ALBUMID={self.mb_album_one}",
+                f"MUSICBRAINZ_ALBUMID={self.mb_album_two}",
+                f"MUSICBRAINZ_TRACKID={self.mb_track_one}",
+                f"MUSICBRAINZ_TRACKID={self.mb_track_two}",
+            ],
+            include_defaults=False,
+        )
+        report = flac.validate_track(conflicting, False, True)
+        for key in (
+            "TITLE",
+            "ALBUM",
+            "TRACKNUMBER",
+            "MUSICBRAINZ_ALBUMID",
+            "MUSICBRAINZ_TRACKID",
+        ):
+            self.assertIn(f"Conflicting values for singular tag '{key}'", report.errors)
+        self.assertFalse(any(err.startswith("Missing ") for err in report.errors))
+        self.assertFalse(any(warn.startswith("Missing ") for warn in report.warnings))
+
+        invalid = self.write_track(
+            folder,
+            "invalid.flac",
+            extra=[
+                "ARTIST=Alice",
+                "TITLE=   ",
+                "ALBUM=Bad\x00Album",
+                "TRACKNUMBER=",
+                "MUSICBRAINZ_ALBUMID=not-a-uuid",
+                "MUSICBRAINZ_TRACKID=not-a-uuid",
+            ],
+            include_defaults=False,
+        )
+        report = flac.validate_track(invalid, False, True)
+        for key in (
+            "TITLE",
+            "ALBUM",
+            "TRACKNUMBER",
+            "MUSICBRAINZ_ALBUMID",
+            "MUSICBRAINZ_TRACKID",
+        ):
+            self.assertIn(f"Invalid value for singular tag '{key}'", report.errors)
+        self.assertFalse(any(err.startswith("Missing ") for err in report.errors))
+        self.assertFalse(any(warn.startswith("Missing ") for warn in report.warnings))
+
+        absent = self.write_track(
+            folder, "absent.flac", extra=["ARTIST=Alice"], include_defaults=False
+        )
+        report = flac.validate_track(absent, False, True)
+        self.assertIn("Missing required tag 'TITLE'", report.errors)
+        self.assertIn("Missing required tag 'ALBUM'", report.errors)
+        self.assertIn("Missing TRACKNUMBER", report.errors)
+        self.assertTrue(
+            any("Missing MUSICBRAINZ_ALBUMID" in warn for warn in report.warnings)
+        )
+        self.assertTrue(
+            any("Missing MUSICBRAINZ_TRACKID" in warn for warn in report.warnings)
+        )
+
+    def test_conflicting_or_invalid_discnumber_causes_no_false_album_numbering_errors(
+        self,
+    ):
+        cases = (
+            (
+                "conflict",
+                ["DISCNUMBER=1", "DISCNUMBER=2"],
+                "Conflicting values for singular tag 'DISCNUMBER'",
+            ),
+            ("unparseable", ["DISCNUMBER=abc"], "Invalid DISCNUMBER: 'abc'"),
+            ("empty", ["DISCNUMBER="], "Invalid value for singular tag 'DISCNUMBER'"),
+        )
+        for name, extra, expected_error in cases:
+            with self.subTest(case=name):
+                folder = self.album(f"disc-{name}")
+                self.write_track(folder, "01.flac", track="1", disc="1")
+                bad = self.write_track(
+                    folder, "02.flac", extra=extra, track="2", disc=None
+                )
+                reports, album_errors = flac.validate_album_directory(
+                    folder, False, True
+                )
+                self.assertEqual(album_errors, [])
+                self.assertEqual(
+                    next(r for r in reports if r.path == bad).errors, [expected_error]
+                )
+
+        all_conflicting = self.album("all-conflicting-disc")
+        self.write_track(
+            all_conflicting,
+            "01.flac",
+            extra=["DISCNUMBER=1", "DISCNUMBER=2"],
+            track="1",
+            disc=None,
+        )
+        self.write_track(
+            all_conflicting,
+            "02.flac",
+            extra=["DISCNUMBER=2", "DISCNUMBER=3"],
+            track="1",
+            disc=None,
+        )
+        reports, album_errors = flac.validate_album_directory(
+            all_conflicting, False, True
+        )
+        self.assertEqual(album_errors, [])
+        for report in reports:
+            self.assertEqual(
+                report.errors, ["Conflicting values for singular tag 'DISCNUMBER'"]
+            )
+
+        control = self.album("conflicting-plus-real-inconsistent")
+        self.write_track(control, "01.flac", track="1", disc="1")
+        self.write_track(control, "02.flac", track="2", disc=None)
+        third = self.write_track(
+            control,
+            "03.flac",
+            extra=["DISCNUMBER=2", "DISCNUMBER=3"],
+            track="1",
+            disc=None,
+        )
+        reports, album_errors = flac.validate_album_directory(control, False, True)
+        self.assertTrue(any("Inconsistent DISCNUMBER" in err for err in album_errors))
+        self.assertEqual(
+            next(r for r in reports if r.path == third).errors,
+            ["Conflicting values for singular tag 'DISCNUMBER'"],
+        )
+
+    def test_failed_tag_deduplication_causes_no_false_album_numbering_errors(self):
+        folder = self.album("dedup-failure")
+        self.write_track(folder, "01.flac", track="1", disc="1")
+        failed = self.write_track(
+            folder, "02.flac", extra=["ARTIST=Alice"], track="2", disc="1"
+        )
+
+        def fail_second(path, raw_fields, normalized):
+            if path == failed:
+                raise OSError("disk full")
+            return []
+
+        with mock.patch.object(flac, "deduplicate_tags", side_effect=fail_second):
+            reports, album_errors = flac.validate_album_directory(folder, True, True)
+        self.assertEqual(album_errors, [])
+        by_path = {report.path: report for report in reports}
+        self.assertEqual(by_path[folder / "01.flac"].errors, [])
+        self.assertEqual(
+            by_path[failed].errors, ["Could not deduplicate tags: disk full"]
+        )
+
+    def test_album_disc_rules_hold_across_all_track_state_combinations(self):
+        variants = {
+            "disc_1": {"track": "1", "disc": "1"},
+            "disc_2": {"track": "1", "disc": "2"},
+            "no_disc": {"track": "1", "disc": None},
+            "unreadable": {"extra": [b"\xff\xfe"], "include_defaults": False},
+            "conflict_disc": {
+                "extra": ["DISCNUMBER=1", "DISCNUMBER=2"],
+                "track": "1",
+                "disc": None,
+            },
+            "bad_disc": {"extra": ["DISCNUMBER=0"], "track": "1", "disc": None},
+        }
+        unresolved = {"unreadable", "conflict_disc", "bad_disc"}
+        valid_discs = {"disc_1", "disc_2"}
+
+        for first, second in itertools.product(variants, repeat=2):
+            with self.subTest(first=first, second=second):
+                folder = self.album(f"combo-{first}-{second}")
+                self.write_track(folder, "01.flac", **variants[first])
+                self.write_track(folder, "02.flac", **variants[second])
+                _, album_errors = flac.validate_album_directory(folder, False, True)
+                pair = {first, second}
+                want_inconsistent = bool(pair & valid_discs) and "no_disc" in pair
+                self.assertEqual(
+                    any("Inconsistent DISCNUMBER" in err for err in album_errors),
+                    want_inconsistent,
+                )
+                sequence_errors = [
+                    err for err in album_errors if "must be contiguous" in err
+                ]
+                if pair & unresolved or want_inconsistent or pair == valid_discs:
+                    self.assertEqual(sequence_errors, [])
+                else:
+                    self.assertTrue(sequence_errors)
+
+
 if __name__ == "__main__":
     unittest.main()
