@@ -1,0 +1,686 @@
+import contextlib
+import errno
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+WATCHER = ROOT / "kit" / "nntune-watch-and-upload.py"
+spec = importlib.util.spec_from_file_location("watch_standalone", WATCHER)
+watch = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watch)
+
+not_as_root = unittest.skipIf(not os.geteuid(), "root can move a read-only folder")
+
+SYNTHETIC_VALIDATOR = r"""#!/usr/bin/env python3
+import hashlib
+import json
+import sys
+import uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+manifest_arg = None
+positional = []
+i = 0
+while i < len(args):
+    if args[i] == "--manifest":
+        manifest_arg = Path(args[i + 1])
+        i += 2
+    elif args[i].startswith("--"):
+        i += 1
+    else:
+        positional.append(args[i])
+        i += 1
+
+album_dir = Path(positional[0])
+flacs = sorted(
+    p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+)
+if not flacs:
+    print(f"No .flac files found under {album_dir}", file=sys.stderr)
+    sys.exit(1)
+
+tracks = []
+errors = []
+for track in flacs:
+    data = track.read_bytes()
+    if not data.startswith(b"VALID:"):
+        errors.append(f"{track.name}: invalid synthetic fixture")
+    else:
+        tracks.append(
+            {
+                "filename": str(track.relative_to(album_dir)),
+                "file_bytes": len(data),
+                "content_sha256": hashlib.sha256(data).hexdigest(),
+                "marker": data.decode("utf-8"),
+            }
+        )
+
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+
+payload = {
+    "schema_version": 1,
+    "album_dir": str(album_dir),
+    "track_count": len(tracks),
+    "tracks": tracks,
+}
+text = json.dumps(payload, indent=2) + "\n"
+target = manifest_arg or (album_dir / "nntune-manifest.json")
+if manifest_arg is not None:
+    target.write_text(text, encoding="utf-8")
+else:
+    partial = target.with_name(f".{target.name}.{uuid.uuid4().hex}")
+    try:
+        with partial.open("x", encoding="utf-8") as handle:
+            handle.write(text)
+        partial.replace(target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+"""
+
+SYNTHETIC_BEETS = r"""#!/usr/bin/env python3
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+options = {"-d": os.environ["MUSIC"], "-l": os.environ["LIBRARY"]}
+while args and args[0].startswith("-"):
+    flag = args.pop(0)
+    options[flag] = "" if flag == "-vv" else args.pop(0)
+
+music = Path(options["-d"])
+library = sqlite3.connect(options["-l"])
+for table in (
+    "items (id INTEGER PRIMARY KEY, album_id INTEGER, title TEXT, path BLOB,"
+    " album TEXT, disc TEXT, track TEXT)",
+    "albums (id INTEGER PRIMARY KEY, album TEXT, artpath BLOB)",
+    "item_attributes (id INTEGER PRIMARY KEY, entity_id, key, value)",
+    "album_attributes (id INTEGER PRIMARY KEY, entity_id, key, value)",
+):
+    library.execute(f"CREATE TABLE IF NOT EXISTS {table}")
+
+if args[0] == "config":
+    print(f"library database: {options['-l']}", file=sys.stderr)
+    print(f"library directory: {music}", file=sys.stderr)
+    sys.exit(0)
+
+if args[0] == "import":
+    if os.environ.get("BEET_MODE", "skip") != "match":
+        sys.exit(0)
+    extra = [a.split("=", 1) for flag, a in zip(args, args[1:]) if flag == "--set"]
+    drop = Path(args[-1])
+    tracks = sorted(
+        p for p in drop.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+    )
+    if not tracks:
+        sys.exit(0)
+    album_root = music / "Artist" / drop.name
+    album_id = library.execute(
+        "INSERT INTO albums (album, artpath) VALUES (?, ?)", (drop.name, b"")
+    ).lastrowid
+    library.executemany(
+        "INSERT INTO album_attributes (entity_id, key, value) VALUES (?, ?, ?)",
+        [(album_id, k, v) for k, v in extra],
+    )
+    for idx, track in enumerate(tracks, 1):
+        rel = track.relative_to(drop)
+        dest = album_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(track), str(dest))
+        rel_music = dest.relative_to(music) if music in dest.parents else dest
+        item_id = library.execute(
+            "INSERT INTO items (album_id, title, path, album, disc, track)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (album_id, f"Track {idx}", os.fsencode(rel_music), drop.name, "1", str(idx)),
+        ).lastrowid
+        library.executemany(
+            "INSERT INTO item_attributes (entity_id, key, value) VALUES (?, ?, ?)",
+            [(item_id, k, v) for k, v in extra],
+        )
+        if os.environ.get("BEET_HOOK_MANIFEST_CD1") and rel.parts[0] == "CD1":
+            (dest.parent / "nntune-manifest.json").write_text(
+                '{"album_dir": "staging", "track_count": 1, "tracks": []}\n',
+                encoding="utf-8",
+            )
+    library.commit()
+"""
+
+
+class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
+    changes = {
+        "os.mkdir",
+        "os.rename",
+        "os.remove",
+        "os.rmdir",
+        "os.symlink",
+        "sqlite3.connect",
+    }
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="nntune-watcher-test-")
+        self.addCleanup(self.unlock_all)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.beet = self.bin_dir / "beet"
+        self.beet.write_text(SYNTHETIC_BEETS, encoding="utf-8")
+        self.beet.chmod(0o755)
+        self.validator = self.root / "synthetic-validator.py"
+        self.validator.write_text(SYNTHETIC_VALIDATOR, encoding="utf-8")
+        self.validator.chmod(0o755)
+        self.beets_config = self.root / "beets-config.yaml"
+        self.beets_config.write_text("directory: /unused\n", encoding="utf-8")
+        self.data = self.root / "data"
+        self.inbox = self.data / "inbox"
+        self.ready = self.data / "ready"
+        self.review = self.data / "needs-review"
+        self.library = self.data / "beets-library.db"
+        self.separate_mounts = True
+        self.empty()
+        self.enterContext(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PATH": f"{self.bin_dir}{os.pathsep}{os.environ['PATH']}",
+                    "LIBRARY": str(self.library),
+                    "MUSIC": str(self.ready),
+                    "BEET_MODE": "skip",
+                },
+            )
+        )
+        self.enterContext(mock.patch.object(os, "rename", self.rename))
+
+    def unlock_all(self):
+        if not self.data.exists():
+            return
+        for path in sorted(self.data.rglob("*"), reverse=True):
+            if path.is_dir() and not path.is_symlink():
+                with contextlib.suppress(OSError):
+                    path.chmod(0o755)
+        with contextlib.suppress(OSError):
+            self.data.chmod(0o755)
+
+    def empty(self):
+        self.unlock_all()
+        shutil.rmtree(self.data, ignore_errors=True)
+        for folder in (self.inbox, self.ready, self.review):
+            folder.mkdir(parents=True)
+
+    def rename(self, src, dst, *, real_rename=os.rename, **kwargs):
+        src_rel = Path(src).relative_to(self.data).parts[0]
+        dst_rel = Path(dst).relative_to(self.data).parts[0]
+        if self.separate_mounts and src_rel != dst_rel:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst, **kwargs)
+
+    def put(self, files):
+        for path, content in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            os.utime(path, (1, 1))
+
+    def run_pass(self, *, beet_mode=None, skip_beets=False, settle_seconds=0):
+        env = {"BEET_MODE": beet_mode} if beet_mode is not None else {}
+        with (
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            rc = watch.process_once(
+                self.inbox,
+                self.ready,
+                self.review,
+                self.beets_config,
+                self.validator,
+                skip_beets=skip_beets,
+                settle_seconds=settle_seconds,
+            )
+        return rc, out.getvalue()
+
+    def kill_before_change(self, step, *, beet_mode=None, skip_beets=False):
+        seen = 0
+
+        def on_audit(event, args):
+            nonlocal seen
+            writes = event == "open" and bool(args[2] & (os.O_WRONLY | os.O_RDWR))
+            if writes or event in self.changes:
+                seen += 1
+                if seen == step:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                sys.addaudithook(on_audit)
+                self.run_pass(beet_mode=beet_mode, skip_beets=skip_beets)
+                os._exit(2 if seen >= step else 0)
+            finally:
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        self.assertIn(code, (0, 2, -signal.SIGKILL))
+        return code == -signal.SIGKILL
+
+    def files_in(self, folder):
+        return {
+            str(path.relative_to(folder)): path.read_bytes()
+            for path in folder.rglob("*")
+            if path.is_file()
+            and path.name not in ("nntune-manifest.json", ".nntune-reason.txt")
+        }
+
+    def review_albums(self):
+        return [
+            (
+                path.name,
+                self.files_in(path),
+                (path / ".nntune-reason.txt").is_file(),
+            )
+            for path in sorted(self.review.iterdir())
+            if path.is_dir() and not path.name.startswith(".nntune-")
+        ]
+
+    def ready_manifests(self):
+        return [
+            (
+                str(path.relative_to(self.ready)),
+                json.loads(path.read_text(encoding="utf-8")),
+            )
+            for path in sorted(self.ready.rglob("nntune-manifest.json"))
+        ]
+
+    def sorted_albums(self, albums):
+        return sorted(albums, key=lambda album: sorted(album.items()))
+
+    def test_interrupted_ready_move_with_same_name_drop_never_mixes_or_exposes_partial_manifest(
+        self,
+    ):
+        album1 = {"01.flac": b"BAD:album1:1", "02.flac": b"VALID:album1:2"}
+        album2_valid = {"01.flac": b"VALID:album2:1", "03.flac": b"VALID:album2:3"}
+        album2_invalid = {"01.flac": b"BAD:album2:1", "03.flac": b"BAD:album2:3"}
+
+        for self.separate_mounts in (True, False):
+            for kind, album2 in (
+                ("none", None),
+                ("valid", album2_valid),
+                ("invalid", album2_invalid),
+            ):
+                step, more = 1, True
+                while more:
+                    more = False
+                    self.empty()
+                    self.put({self.ready / "Album" / k: v for k, v in album1.items()})
+                    killed = self.kill_before_change(step, skip_beets=True)
+                    redropped = False
+                    if album2 is not None and not (self.ready / "Album").exists():
+                        self.put(
+                            {self.ready / "Album" / k: v for k, v in album2.items()}
+                        )
+                        redropped = True
+                    with self.subTest(
+                        separate_mounts=self.separate_mounts, kind=kind, step=step
+                    ):
+                        self.assertEqual(self.ready_manifests(), [])
+                        self.run_pass(skip_beets=True)
+                        manifests = self.ready_manifests()
+                        reviews = self.review_albums()
+                        self.assertTrue(all(has_reason for _, _, has_reason in reviews))
+                        review_files = [files for _, files, _ in reviews]
+                        if kind == "valid" and redropped:
+                            self.assertEqual(
+                                [rel for rel, _ in manifests],
+                                ["Album/nntune-manifest.json"],
+                            )
+                            markers = [t["marker"] for t in manifests[0][1]["tracks"]]
+                            self.assertEqual(
+                                markers, ["VALID:album2:1", "VALID:album2:3"]
+                            )
+                            self.assertEqual(
+                                manifests[0][1]["album_dir"], str(self.ready / "Album")
+                            )
+                            self.assertEqual(review_files, [album1])
+                        elif kind == "invalid" and redropped:
+                            self.assertEqual(manifests, [])
+                            self.assertEqual(
+                                self.sorted_albums(review_files),
+                                self.sorted_albums([album1, album2_invalid]),
+                            )
+                        else:
+                            self.assertEqual(manifests, [])
+                            self.assertEqual(review_files, [album1])
+                        self.assertEqual(self.run_pass(skip_beets=True), (0, ""))
+                        more = killed
+                    step += 1
+                self.assertGreater(step, 5)
+
+    def test_interrupted_inbox_move_and_recovery_with_same_name_drop_never_mixes(self):
+        album1 = {"01.flac": b"BAD:album1:1", "02.flac": b"BAD:album1:2"}
+        album2 = {"01.flac": b"VALID:album2:1", "03.flac": b"VALID:album2:3"}
+
+        for self.separate_mounts in (True, False):
+            step, more = 1, True
+            while more:
+                more = False
+                self.empty()
+                self.put({self.inbox / "Album" / k: v for k, v in album1.items()})
+                killed = self.kill_before_change(step, beet_mode="skip")
+                redropped = False
+                if not (self.inbox / "Album").exists():
+                    self.put({self.inbox / "Album" / k: v for k, v in album2.items()})
+                    redropped = True
+                if killed and redropped and step % 4 == 0:
+                    self.kill_before_change(3, beet_mode="skip")
+                with self.subTest(separate_mounts=self.separate_mounts, step=step):
+                    self.run_pass(beet_mode="skip")
+                    self.assertEqual(self.ready_manifests(), [])
+                    reviews = self.review_albums()
+                    self.assertTrue(all(has_reason for _, _, has_reason in reviews))
+                    want = [album1, album2] if redropped else [album1]
+                    self.assertEqual(
+                        self.sorted_albums([files for _, files, _ in reviews]),
+                        self.sorted_albums(want),
+                    )
+                    self.assertEqual(self.run_pass(beet_mode="skip"), (0, ""))
+                    more = killed
+                step += 1
+            self.assertGreater(step, 5)
+
+    @not_as_root
+    def test_readonly_album_waiting_for_review_allows_same_name_drop_without_mixing(
+        self,
+    ):
+        album1 = {"01.flac": b"BAD:ro1:1", "02.flac": b"VALID:ro1:2"}
+        album2_valid = {"01.flac": b"VALID:rw2:1", "02.flac": b"VALID:rw2:2"}
+        album2_bad = {"01.flac": b"BAD:rw2:1", "03.flac": b"BAD:rw2:3"}
+
+        for self.separate_mounts in (True, False):
+            for beet2, album2 in (("skip", album2_bad), ("match", album2_valid)):
+                with self.subTest(
+                    place="inbox", separate_mounts=self.separate_mounts, beet2=beet2
+                ):
+                    self.empty()
+                    self.put({self.inbox / "Album" / k: v for k, v in album1.items()})
+                    (self.inbox / "Album").chmod(0o555)
+                    rc1, out1 = self.run_pass(beet_mode="skip")
+                    self.assertEqual(rc1, 1)
+                    self.assertIn("[WAIT]", out1)
+                    self.assertFalse((self.inbox / "Album").exists())
+                    waiting_dirs = list(self.inbox.glob(".nntune-import-*-album"))
+                    self.assertEqual(len(waiting_dirs), 1)
+                    self.assertEqual(waiting_dirs[0].stat().st_mode & 0o777, 0o555)
+
+                    self.put({self.inbox / "Album" / k: v for k, v in album2.items()})
+                    rc2, out2 = self.run_pass(beet_mode=beet2)
+                    self.assertEqual(rc2, 1)
+                    self.assertIn("[WAIT]", out2)
+                    self.assertEqual(waiting_dirs[0].stat().st_mode & 0o777, 0o555)
+                    if beet2 == "match":
+                        manifests = self.ready_manifests()
+                        self.assertEqual(len(manifests), 1)
+                        self.assertEqual(
+                            [t["marker"] for t in manifests[0][1]["tracks"]],
+                            ["VALID:rw2:1", "VALID:rw2:2"],
+                        )
+                        self.assertEqual(self.review_albums(), [])
+                    else:
+                        self.assertEqual(self.ready_manifests(), [])
+                        self.assertEqual(
+                            [f for _, f, _ in self.review_albums()], [album2_bad]
+                        )
+
+                    waiting_dirs[0].chmod(0o755)
+                    rc3, out3 = self.run_pass(beet_mode="skip")
+                    self.assertEqual(rc3, 0)
+                    self.assertNotIn("[WAIT]", out3)
+                    want_reviews = (
+                        [album1] if beet2 == "match" else [album1, album2_bad]
+                    )
+                    self.assertEqual(
+                        self.sorted_albums([f for _, f, _ in self.review_albums()]),
+                        self.sorted_albums(want_reviews),
+                    )
+                    self.assertEqual(self.run_pass(beet_mode="skip"), (0, ""))
+
+            step, more, tested_wait = 1, True, False
+            while more:
+                more = False
+                self.empty()
+                self.put({self.ready / "Album" / k: v for k, v in album1.items()})
+                killed = self.kill_before_change(step, skip_beets=True)
+                moved = list(self.ready.glob(".nntune-move-*/album"))
+                with self.subTest(
+                    place="ready", separate_mounts=self.separate_mounts, step=step
+                ):
+                    if moved and not (self.ready / "Album").exists():
+                        tested_wait = True
+                        moved[0].chmod(0o555)
+                        self.put(
+                            {
+                                self.ready / "Album" / k: v
+                                for k, v in album2_valid.items()
+                            }
+                        )
+                        rc2, out2 = self.run_pass(skip_beets=True)
+                        self.assertEqual(rc2, 1)
+                        self.assertIn("[WAIT]", out2)
+                        manifests = self.ready_manifests()
+                        self.assertEqual(
+                            [rel for rel, _ in manifests],
+                            ["Album/nntune-manifest.json"],
+                        )
+                        self.assertEqual(
+                            [t["marker"] for t in manifests[0][1]["tracks"]],
+                            ["VALID:rw2:1", "VALID:rw2:2"],
+                        )
+                        moved[0].chmod(0o755)
+                        rc3, out3 = self.run_pass(skip_beets=True)
+                        self.assertEqual(rc3, 0)
+                        self.assertNotIn("[WAIT]", out3)
+                        self.assertEqual(
+                            [f for _, f, _ in self.review_albums()], [album1]
+                        )
+                        self.assertEqual(self.run_pass(skip_beets=True), (0, ""))
+                    more = killed
+                step += 1
+            self.assertTrue(tested_wait)
+
+    def test_imported_multidisc_validation_failure_never_exposes_partial_manifest(self):
+        album1 = {"CD1/01.flac": b"VALID:album1:cd1", "CD2/01.flac": b"BAD:album1:cd2"}
+        album2 = {
+            "CD1/01.flac": b"VALID:album2:cd1",
+            "CD2/01.flac": b"VALID:album2:cd2",
+        }
+
+        for self.separate_mounts in (True, False):
+            step, more = 1, True
+            while more:
+                more = False
+                self.empty()
+                self.put({self.inbox / "Album" / k: v for k, v in album1.items()})
+                killed = self.kill_before_change(step, beet_mode="match")
+                with self.subTest(separate_mounts=self.separate_mounts, step=step):
+                    self.assertEqual(self.ready_manifests(), [])
+                    redropped = False
+                    if not (self.inbox / "Album").exists():
+                        self.put(
+                            {self.inbox / "Album" / k: v for k, v in album2.items()}
+                        )
+                        redropped = True
+                    self.run_pass(beet_mode="match")
+                    review_manifests = list(self.review.rglob("nntune-manifest.json"))
+                    self.assertEqual(review_manifests, [])
+                    reviews = self.review_albums()
+                    self.assertEqual([f for _, f, _ in reviews], [album1])
+                    self.assertTrue(reviews[0][2])
+                    manifests = self.ready_manifests()
+                    if redropped:
+                        self.assertEqual(len(manifests), 2)
+                        markers = sorted(
+                            t["marker"] for _, m in manifests for t in m["tracks"]
+                        )
+                        self.assertEqual(
+                            markers, ["VALID:album2:cd1", "VALID:album2:cd2"]
+                        )
+                        for rel, m in manifests:
+                            self.assertFalse(rel.startswith(".nntune-"))
+                            self.assertEqual(
+                                m["album_dir"], str((self.ready / rel).parent)
+                            )
+                    else:
+                        self.assertEqual(manifests, [])
+                    self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
+                    more = killed
+                step += 1
+            self.assertGreater(step, 10)
+
+        self.separate_mounts = True
+        self.empty()
+        self.put({self.inbox / "Album" / k: v for k, v in album1.items()})
+        with mock.patch.dict(os.environ, {"BEET_HOOK_MANIFEST_CD1": "1"}):
+            self.run_pass(beet_mode="match")
+        self.assertEqual(self.ready_manifests(), [])
+        self.assertEqual(list(self.review.rglob("nntune-manifest.json")), [])
+        self.assertEqual([f for _, f, _ in self.review_albums()], [album1])
+
+    @not_as_root
+    def test_waiting_move_under_import_staging_is_not_deleted_by_finish_import(self):
+        album1 = {"01.flac": b"BAD:album1:1"}
+        album2 = {"01.flac": b"VALID:album2:1"}
+        self.separate_mounts = True
+        step, more, exercised = 1, True, False
+        while more:
+            more = False
+            self.empty()
+            self.put({self.inbox / "Album" / k: v for k, v in album1.items()})
+            killed = self.kill_before_change(step, beet_mode="match")
+            moved = list(self.ready.rglob(".nntune-move-*/album"))
+            with self.subTest(step=step):
+                if moved:
+                    exercised = True
+                    moved[0].chmod(0o555)
+                    self.put({self.inbox / "Album" / k: v for k, v in album2.items()})
+                    rc1, out1 = self.run_pass(beet_mode="match")
+                    self.assertEqual(rc1, 1)
+                    self.assertIn("[WAIT]", out1)
+                    self.assertTrue(moved[0].is_dir())
+                    self.assertEqual(self.files_in(moved[0]), album1)
+                    manifests = self.ready_manifests()
+                    self.assertEqual(len(manifests), 1)
+                    self.assertEqual(
+                        [t["marker"] for t in manifests[0][1]["tracks"]],
+                        ["VALID:album2:1"],
+                    )
+                    moved[0].chmod(0o755)
+                    rc2, out2 = self.run_pass(beet_mode="match")
+                    self.assertEqual(rc2, 0)
+                    self.assertNotIn("[WAIT]", out2)
+                    self.assertEqual([f for _, f, _ in self.review_albums()], [album1])
+                    self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
+                more = killed
+            step += 1
+        self.assertTrue(exercised)
+
+    @not_as_root
+    def test_readonly_source_parent_after_interrupted_move_waits_without_blocking_later_albums(
+        self,
+    ):
+        album1 = {"01.flac": b"BAD:album1:1"}
+        later = {"01.flac": b"BAD:later:1"}
+        self.separate_mounts = True
+        step, more, exercised = 1, True, False
+        while more:
+            more = False
+            self.empty()
+            self.put(
+                {self.ready / "Artist" / "Album" / k: v for k, v in album1.items()}
+            )
+            killed = self.kill_before_change(step, skip_beets=True)
+            moved = list((self.ready / "Artist").glob(".nntune-move-*/album"))
+            with self.subTest(step=step):
+                if moved:
+                    exercised = True
+                    self.put(
+                        {
+                            self.ready / "Other" / "Album" / k: v
+                            for k, v in later.items()
+                        }
+                    )
+                    (self.ready / "Artist").chmod(0o555)
+                    rc1, out1 = self.run_pass(skip_beets=True)
+                    self.assertEqual(rc1, 1)
+                    self.assertIn("[WAIT]", out1)
+                    self.assertIn(str(self.ready / "Artist"), out1)
+                    self.assertEqual([f for _, f, _ in self.review_albums()], [later])
+                    (self.ready / "Artist").chmod(0o755)
+                    rc2, out2 = self.run_pass(skip_beets=True)
+                    self.assertEqual(rc2, 0)
+                    self.assertNotIn("[WAIT]", out2)
+                    self.assertEqual(
+                        self.sorted_albums([f for _, f, _ in self.review_albums()]),
+                        self.sorted_albums([album1, later]),
+                    )
+                    self.assertEqual(self.run_pass(skip_beets=True), (0, ""))
+                more = killed
+            step += 1
+        self.assertTrue(exercised)
+
+    def test_cli_once_recovers_interrupted_move_and_same_name_drop_offline(self):
+        album1 = {"01.flac": b"BAD:album1:1", "02.flac": b"VALID:album1:2"}
+        album2 = {"01.flac": b"VALID:album2:1", "02.flac": b"VALID:album2:2"}
+        claimed = False
+        for step in range(1, 30):
+            self.empty()
+            self.put({self.ready / "Album" / k: v for k, v in album1.items()})
+            if not self.kill_before_change(step, skip_beets=True):
+                break
+            if not (self.ready / "Album").exists():
+                claimed = True
+                break
+        self.assertTrue(claimed)
+        self.put({self.ready / "Album" / k: v for k, v in album2.items()})
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(WATCHER),
+                "--once",
+                "--skip-beets",
+                "--data-dir",
+                str(self.data),
+                "--beets-config",
+                str(self.beets_config),
+                "--validator",
+                str(self.validator),
+                "--settle-seconds",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual([f for _, f, _ in self.review_albums()], [album1])
+        manifests = self.ready_manifests()
+        self.assertEqual([rel for rel, _ in manifests], ["Album/nntune-manifest.json"])
+        self.assertEqual(
+            [t["marker"] for t in manifests[0][1]["tracks"]],
+            ["VALID:album2:1", "VALID:album2:2"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
