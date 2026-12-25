@@ -1033,4 +1033,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # A name that is not UTF-8 must not stop the program when it is printed.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

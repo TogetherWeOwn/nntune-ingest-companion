@@ -1789,6 +1789,27 @@ class WatcherTests(unittest.TestCase):
         links = {os.readlink(path) for path in self.review.glob("*/cover.jpg")}
         self.assertEqual(links, {"missing-0", "missing-1", "missing-2"})
 
+    def test_a_name_that_is_not_utf8_never_stops_the_other_albums(self):
+        name = os.fsdecode(b"Bj\xf6rk")
+        command = [sys.executable, watcher, "--once", "--data-dir", self.data]
+        # How Python prints such a name: not at all in most locales, as raw bytes in C.UTF-8.
+        for errors in ("strict", "surrogateescape"):
+            self.empty()
+            dropped = {self.inbox / f"A {name}" / "1.flac": b"one"}
+            self.put({**dropped, self.inbox / "B" / "1.flac": b"two"})
+            self.flac(self.ready / "A" / f"{name}.flac", 0)  # Without a title.
+            album = self.valid_album()
+            env = {**os.environ, "PYTHONIOENCODING": f"utf-8:{errors}"}
+            with self.subTest(errors=errors):
+                for code in (1, 0):  # Only the first pass finds an album that fails.
+                    done = subprocess.run(command, capture_output=True, env=env)
+                    self.assertEqual((done.returncode, done.stderr), (code, b""))
+                review = {path.name for path in self.listed(self.review)}
+                self.assertEqual(review, {f"A {name}", "B", "A"})
+                self.assertTrue((album / "nntune-manifest.json").is_file())
+                reason = (self.review / "A" / ".nntune-reason.txt").read_text()
+                self.assertIn("[FAIL] Bj\\udcf6rk.flac: Missing required tag", reason)
+
     def test_the_longest_folder_name_can_be_moved_to_review(self):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
         for content in (b"one", b"two"):
