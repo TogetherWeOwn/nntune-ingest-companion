@@ -741,6 +741,28 @@ class WatcherTests(unittest.TestCase):
                     watch.main()
             self.assertEqual((self.review / "Album" / "01.flac").exists(), moved)
 
+    def test_files_with_a_date_ahead_of_the_clock_are_imported(self):
+        os.environ["MATCH"] = "1"
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        self.flac(self.inbox / "Loose.flac", 3, "TITLE=Loose", "TRACKNUMBER=1")
+        for track in (self.inbox / "Album" / "2.flac", self.inbox / "Loose.flac"):
+            os.utime(track, (2**32, 2**32))
+        self.run_pass(settle_seconds=0.1)
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"], ["Loose"]])
+        self.assertEqual(self.listed(self.inbox), [])
+
+    def test_a_file_that_is_written_with_a_date_ahead_of_the_clock_waits(self):
+        track = self.inbox / "Album" / "01.flac"
+        self.put({track: b"one"})
+        os.utime(track, (2**32, 2**32))
+
+        def write_on(_):
+            os.utime(track, (2**32 + 1, 2**32 + 1))
+
+        with mock.patch.object(watch.time, "sleep", write_on):
+            self.run_pass()
+        self.assertEqual(self.files(self.inbox), {"Album/01.flac": b"one"})
+
     def flac(self, path, sample, *tags):
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
