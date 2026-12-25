@@ -774,18 +774,32 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
 
     beets then has little to tell them apart, and any order of them passes validation. So
     the tags of the dropped file must fit the place that it got, and no other place that a
-    track with that title got. Tracks with the same audio can trade places.
+    track with that title got. Tracks with the same audio can trade places, but each of
+    their dropped files confirms only one place.
     """
-    sources: Dict[str, List[Placed]] = {}
-    for track in dropped:
-        sources.setdefault(track.audio, []).append(track)
+    sources: Dict[str, List[int]] = {}
+    for index, track in enumerate(dropped):
+        sources.setdefault(track.audio, []).append(index)
 
     def titles(track: Placed) -> Set[str]:
-        same = [track, *sources.get(track.audio, [])]
+        same = [track, *(dropped[index] for index in sources.get(track.audio, []))]
         return {one.title.casefold() for one in same if one.title}
 
+    candidates: Dict[int, List[int]] = {}  # The dropped files that fit each place.
+    confirmed: Dict[int, int] = {}  # The place that each dropped file confirms.
+
+    def confirm(place: int, tried: Set[int]) -> bool:
+        """Give the place a dropped file, if need be by moving another place to a new one."""
+        for source in candidates[place]:
+            if source not in tried:
+                tried.add(source)
+                if source not in confirmed or confirm(confirmed[source], tried):
+                    confirmed[source] = place
+                    return True
+        return False
+
     unsure = []
-    for track in imported:
+    for place, track in enumerate(imported):
         others = [
             other
             for other in imported
@@ -793,11 +807,13 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
             and other.edition == track.edition
             and titles(other) & titles(track)
         ]
-        sure = any(
-            source.fits(track) and not any(source.fits(other) for other in others)
+        candidates[place] = [
+            source
             for source in sources.get(track.audio, [])
-        )
-        if others and not sure:
+            if dropped[source].fits(track)
+            and not any(dropped[source].fits(other) for other in others)
+        ]
+        if others and not confirm(place, set()):
             disc, number, _ = track.place
             unsure.append(f'"{track.title}" as disc {disc} track {number}')
     if not unsure:

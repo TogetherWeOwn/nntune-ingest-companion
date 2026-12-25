@@ -982,12 +982,16 @@ class WatcherTests(unittest.TestCase):
         self.assertIn("NNTune validation failed", reason)
         self.assertEqual((self.files(self.ready), self.entries()), ({}, {}))
 
-    def drop_repeated(self, dropped, placed):
-        """Drop tracks with other audio each, and say which tags beets gives them."""
+    def drop_repeated(self, dropped, placed, samples=()):
+        """Drop tracks and say which tags beets gives them.
+
+        Each has other audio, unless `samples` says which audio each has.
+        """
         self.empty()
         for number, tags in enumerate(dropped, 1):
+            sample = samples[number - 1] if samples else number
             tags = [f"{name}={value}" for name, value in tags.items()]
-            self.flac(self.inbox / "Album" / f"{number}.flac", number, *tags)
+            self.flac(self.inbox / "Album" / f"{number}.flac", sample, *tags)
         os.environ.update(MATCH="1", PLACES=json.dumps(placed))
         return self.files(self.inbox / "Album")
 
@@ -1078,6 +1082,50 @@ class WatcherTests(unittest.TestCase):
         os.environ["PLACES"] = json.dumps([self.place(1, 1), self.place(2, 1)])
         self.run_pass(settle_seconds=0)
         self.assertEqual(self.published(), [["Echo", "Echo"]])
+
+    def test_a_copy_of_the_same_audio_confirms_only_one_place(self):
+        place = self.place
+        a1, a2, b1, b2 = place(1, 1), place(1, 2), place(2, 1), place(2, 2)
+        for name, dropped, placed, published in (
+            ("whole positions", [a1, a2, b1, b2], [a2, a1, b1, b2], True),
+            # The first copy of each audio fits both its places, and the second only one.
+            (
+                "one way to match the copies",
+                [place(track=1), a1, place(track=2), b2],
+                [a1, b1, b2, a2],
+                True,
+            ),
+            (
+                "exchanged, with two discs missing",
+                [place(track=1), a2, b1, place(track=2)],
+                [a1, b1, a2, b2],
+                False,
+            ),
+            (
+                "exchanged, with two track numbers missing",
+                [place(1), b1, a2, place(2)],
+                [a1, a2, b1, b2],
+                False,
+            ),
+            (
+                "two copies without a position",
+                [place(track=1), place(), place(track=2), place()],
+                [a1, b1, a2, b2],
+                False,
+            ),
+        ):
+            files = self.drop_repeated(dropped, placed, samples=(1, 1, 2, 2))
+            with self.subTest(name):
+                self.run_pass(settle_seconds=0)
+                if published:
+                    self.assertEqual(self.published(), [["Echo"] * 4])
+                    self.assertEqual(self.originals(), [files])
+                    continue
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                (album,) = self.listed(self.review)
+                self.assertEqual(self.files(album), files)
+                reason = (album / ".nntune-reason.txt").read_text()
+                self.assertIn("repeated titles", reason)
 
     def test_a_kill_at_any_step_never_publishes_swapped_titles(self):
         right = [self.place(1, 1), self.place(2, 1)]
