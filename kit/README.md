@@ -44,6 +44,7 @@ docker compose up -d
 Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
+- **Repeated titles** need tags that show where each track belongs, because beets can swap two tracks with one title. If `DISCNUMBER`, `TRACKNUMBER` or `MUSICBRAINZ_TRACKID` in your files disagree with beets, or fit more than one of those tracks, the album goes to `music/needs-review/` as you dropped it. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 

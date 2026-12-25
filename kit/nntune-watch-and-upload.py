@@ -735,6 +735,81 @@ def update_library(work: Work, ready_dir: Path) -> None:
         real.commit()
 
 
+@dataclass
+class Placed:
+    """The place that the tags of a track give it on its album."""
+
+    audio: str
+    title: str
+    edition: Tuple[Optional[str], ...]
+    place: Tuple[object, ...]  # Disc, track and recording. None is unknown.
+
+    def fits(self, other: "Placed") -> bool:
+        """Whether nothing that is known here is different there."""
+        return all(a in (None, b) for a, b in zip(self.place, other.place))
+
+
+def placed_tracks(root: Path) -> List[Placed]:
+    placed = []
+    for path in find_tracks(root):
+        try:
+            _, raw = validate_flac.read_flac_metadata(path, require_comments=False)
+            audio = validate_flac.audio_sha256(path)
+        except ValueError:  # The validator reports it.
+            continue
+        fields, _ = validate_flac.normalize_fields(raw)
+        tags = {key: values[0] for key, values in fields.items()}
+        disc, track = (
+            validate_flac.parse_position(tags.get(key, ""))
+            for key in ("DISCNUMBER", "TRACKNUMBER")
+        )
+        edition = tags.get("MUSICBRAINZ_ALBUMID"), tags.get("ALBUM")
+        place = disc, track, tags.get("MUSICBRAINZ_TRACKID")
+        placed.append(Placed(audio, tags.get("TITLE", ""), edition, place))
+    return placed
+
+
+def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
+    """Say which tracks share a title and can be in each other's place, if any.
+
+    beets then has little to tell them apart, and any order of them passes validation. So
+    the tags of the dropped file must fit the place that it got, and no other place that a
+    track with that title got. Tracks with the same audio can trade places.
+    """
+    sources: Dict[str, List[Placed]] = {}
+    for track in dropped:
+        sources.setdefault(track.audio, []).append(track)
+
+    def titles(track: Placed) -> Set[str]:
+        same = [track, *sources.get(track.audio, [])]
+        return {one.title.casefold() for one in same if one.title}
+
+    unsure = []
+    for track in imported:
+        others = [
+            other
+            for other in imported
+            if other.audio != track.audio
+            and other.edition == track.edition
+            and titles(other) & titles(track)
+        ]
+        sure = any(
+            source.fits(track) and not any(source.fits(other) for other in others)
+            for source in sources.get(track.audio, [])
+        )
+        if others and not sure:
+            disc, number, _ = track.place
+            unsure.append(f'"{track.title}" as disc {disc} track {number}')
+    if not unsure:
+        return ""
+    return (
+        "This album has repeated titles, and the tags of the dropped files do not confirm "
+        f"where beets put them: {', '.join(sorted(unsure))}. Nothing was changed. Check "
+        "DISCNUMBER, TRACKNUMBER and any MUSICBRAINZ_TRACKID of these files. Then rename "
+        "the folder and drop it again."
+    )
+
+
 def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
     source, importing = copied_album(work), work.away / "importing"
@@ -752,6 +827,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
         (work.folder / "files.json").write_text(json.dumps(files))
+        dropped = placed_tracks(source)
     except OSError as error:
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
@@ -770,6 +846,10 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     )
     if proc.returncode != 0:
         return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+    # Check this before the library is saved, so that a saved one is always of a sure import.
+    unsure = unsure_titles(dropped, placed_tracks(importing))
+    if unsure:
+        return unsure
     shutil.copy(library, work.folder / "library.db")
     if not library_matches_files(work):
         return "The files that beets moved do not match its library."
