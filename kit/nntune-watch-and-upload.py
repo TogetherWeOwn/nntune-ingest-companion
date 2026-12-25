@@ -251,6 +251,9 @@ def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Pat
 class AlbumWaits(Exception):
     """An album stays where it is until someone changes a folder. The others go on."""
 
+    def __init__(self, album: Path, why: str) -> None:
+        super().__init__(f"{album} waits. {why}")
+
 
 class LinkStuck(AlbumWaits):
     """A link needs another text, but its folder would not stay as it is.
@@ -258,11 +261,12 @@ class LinkStuck(AlbumWaits):
     Without that text, the link could lead to a file of another album. So its album waits.
     """
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, album: Path, folder: Path) -> None:
         super().__init__(
+            album,
             f"The watcher cannot change the links in {folder} and keep the permissions "
             "of that folder. As root, give the folder to the user and group of the "
-            "watcher, or make it writable for the watcher."
+            "watcher, or make it writable for the watcher.",
         )
 
 
@@ -276,9 +280,11 @@ def check_writable(album: Path, name: str, reason: str) -> None:
         if folder == album and album.is_symlink():  # Only the link moves.
             continue
         if folder.is_dir() and not os.access(folder, os.W_OK):
+            error = reason.strip().splitlines()[-1]  # Review gets the whole reason.
             raise AlbumWaits(
+                album,
                 f"The watcher cannot move {name} to review, because {folder} is "
-                f"read-only for it. Make that folder writable. ({reason.strip()})"
+                f"read-only for it. Make that folder writable. ({error})",
             )
 
 
@@ -303,7 +309,7 @@ def can_restore(folder: Path, near: Path) -> bool:
         return False
 
 
-def check_link(link: Path, near: Path) -> None:
+def check_link(album: Path, link: Path, near: Path) -> None:
     """Raise LinkStuck if a link cannot get another text with its folder left as it is."""
     folder = link.parent.stat()
     if not os.access(link.parent, os.W_OK):
@@ -313,17 +319,17 @@ def check_link(link: Path, near: Path) -> None:
     else:
         free = True
     if not free:
-        raise LinkStuck(link.parent)
+        raise LinkStuck(album, link.parent)
 
 
-def change_link(link: Path, text: str, spare: Path) -> None:
+def change_link(album: Path, link: Path, text: str, spare: Path) -> None:
     """Give a link another text in one step, also in a read-only folder.
 
     The watcher can stop before it makes the folder read-only again. The record then tells
     the next start which permissions the folder had.
     """
     folder, record = link.parent, spare.with_name(MODE)
-    check_link(link, spare.parent)
+    check_link(album, link, spare.parent)
     spare.unlink(missing_ok=True)
     spare.symlink_to(text)
     try:
@@ -335,12 +341,12 @@ def change_link(link: Path, text: str, spare: Path) -> None:
         spare.replace(link)
     except PermissionError as error:
         spare.unlink()
-        raise LinkStuck(folder) from error
+        raise LinkStuck(album, folder) from error
     finally:
-        restore_mode(record, checked=True)
+        restore_mode(album, record, checked=True)
 
 
-def restore_mode(record: Path, checked: bool = False) -> None:
+def restore_mode(album: Path, record: Path, checked: bool = False) -> None:
     """Give the folder in the record its own permissions again.
 
     After a stop, the watcher can start again without the group that it had before.
@@ -351,7 +357,7 @@ def restore_mode(record: Path, checked: bool = False) -> None:
         folder = record.parent / kept["folder"]
         if stat.S_IMODE(folder.stat().st_mode) != kept["mode"]:
             if not checked and not can_restore(folder, record.parent):
-                raise LinkStuck(folder)
+                raise LinkStuck(album, folder)
             folder.chmod(kept["mode"])
     record.unlink(missing_ok=True)
 
@@ -381,7 +387,7 @@ def links_to_change(album: Path, old: Path, new: Path) -> Dict[Path, str]:
 def check_links(album: Path, old: Path, kind: str) -> None:
     """Raise LinkStuck before an album moves if a link in it cannot be kept right."""
     for link in links_to_change(album, old, old.with_name(kind)):
-        check_link(link, album.parent)
+        check_link(album, link, album.parent)
 
 
 def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
@@ -389,9 +395,9 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
 
     Otherwise it could lead to a file of another album.
     """
-    restore_mode(spare.with_name(MODE))
+    restore_mode(album, spare.with_name(MODE))
     for link, text in links_to_change(album, old, new).items():
-        change_link(link, text, spare)
+        change_link(album, link, text, spare)
 
 
 def copy_album(source: Path, copy: Path) -> bool:
@@ -500,7 +506,7 @@ def keep_taken_links(work: Work) -> None:
     taken, loose = taken_album(work), work.folder / "loose"
     if os.path.lexists(loose):
         for link in taken.glob("*"):  # It is gone once it is set aside.
-            change_link(link, os.readlink(loose), work.folder / "link")
+            change_link(taken, link, os.readlink(loose), work.folder / "link")
     else:
         old = work.folder.parent / work.record["name"]
         keep_links(taken, old, taken, work.folder / "link")
@@ -544,7 +550,7 @@ def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
     if setting and setting[1] not in ("ask", "skip", "keep"):
         return f"The watcher does not support duplicate_action: {setting[1]}."
     library, music = map(os.path.realpath, found.groups())
-    place = {"library": library, "music": music}
+    place = {"library": library, "music": music, "attempt": os.urandom(8).hex()}
     (folder / "library.json").write_text(json.dumps(place))
     try:
         with contextlib.closing(sqlite3.connect(library, timeout=60)) as real:
@@ -735,9 +741,87 @@ def update_library(work: Work, ready_dir: Path) -> None:
         real.commit()
 
 
+@dataclass
+class Placed:
+    """The place that the tags of a track give it on its album."""
+
+    audio: str
+    title: str
+    edition: Tuple[Optional[str], ...]
+    place: Tuple[object, ...]  # Disc, track and recording. None is unknown.
+
+    def fits(self, other: "Placed") -> bool:
+        """Whether nothing that is known here is different there."""
+        return all(a in (None, b) for a, b in zip(self.place, other.place))
+
+
+def placed_tracks(root: Path) -> List[Placed]:
+    placed = []
+    for path in find_tracks(root):
+        try:
+            _, raw = validate_flac.read_flac_metadata(path, require_comments=False)
+            audio = validate_flac.audio_sha256(path)
+        except ValueError:  # The validator reports it.
+            continue
+        fields, _ = validate_flac.normalize_fields(raw)
+        tags = {key: values[0] for key, values in fields.items()}
+        disc, track = (
+            validate_flac.parse_position(tags.get(key, ""))
+            for key in ("DISCNUMBER", "TRACKNUMBER")
+        )
+        edition = tags.get("MUSICBRAINZ_ALBUMID"), tags.get("ALBUM")
+        place = disc, track, tags.get("MUSICBRAINZ_TRACKID")
+        placed.append(Placed(audio, tags.get("TITLE", ""), edition, place))
+    return placed
+
+
+def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
+    """Say which tracks share a title and can be in each other's place, if any.
+
+    beets then has little to tell them apart, and any order of them passes validation. So
+    the tags of the dropped file must fit the place that it got, and no other place that a
+    track with that title got. Tracks with the same audio can trade places.
+    """
+    sources: Dict[str, List[Placed]] = {}
+    for track in dropped:
+        sources.setdefault(track.audio, []).append(track)
+
+    def titles(track: Placed) -> Set[str]:
+        same = [track, *sources.get(track.audio, [])]
+        return {one.title.casefold() for one in same if one.title}
+
+    unsure = []
+    for track in imported:
+        others = [
+            other
+            for other in imported
+            if other.audio != track.audio
+            and other.edition == track.edition
+            and titles(other) & titles(track)
+        ]
+        sure = any(
+            source.fits(track) and not any(source.fits(other) for other in others)
+            for source in sources.get(track.audio, [])
+        )
+        if others and not sure:
+            disc, number, _ = track.place
+            unsure.append(f'"{track.title}" as disc {disc} track {number}')
+    if not unsure:
+        return ""
+    return (
+        "This album has repeated titles, and the tags of the dropped files do not confirm "
+        f"where beets put them: {', '.join(sorted(unsure))}. Nothing was changed. Check "
+        "DISCNUMBER, TRACKNUMBER and any MUSICBRAINZ_TRACKID of these files. Then rename "
+        "the folder and drop it again."
+    )
+
+
 def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
     source, importing = copied_album(work), work.away / "importing"
+    # An earlier attempt left these. The id of this attempt is saved, so they prove nothing.
+    delete_copy(work.away / "source")
+    delete_copy(importing)
 
     def useless_links(folder: str, names: List[str]) -> List[str]:
         """List the links that lead nowhere, or back to a folder above them."""
@@ -752,6 +836,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
         (work.folder / "files.json").write_text(json.dumps(files))
+        dropped = placed_tracks(source)
     except OSError as error:
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
@@ -761,20 +846,72 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
             own.execute("UPDATE items SET path = ? WHERE id = ?", (path, item))
         own.commit()
     importing.mkdir()
+    attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
     beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
     proc = subprocess.run(
-        [*beet, "import", "-q", "--set", f"{NEW}=1", str(source)],
+        [*beet, "import", "-q", "--set", f"{NEW}={attempt}", str(source)],
         capture_output=True,
         text=True,
         pass_fds=[work.lock.fileno()],
     )
     if proc.returncode != 0:
         return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+    # Check this before the library is saved, so that a saved one is always of a sure import.
+    unsure = unsure_titles(dropped, placed_tracks(importing))
+    if unsure:
+        return unsure
     shutil.copy(library, work.folder / "library.db")
     if not library_matches_files(work):
         return "The files that beets moved do not match its library."
     importing.rename(work.away / "imported")
     return ""
+
+
+def library_is_saved(work: Work) -> bool:
+    """Whether the whole library of the last import is saved.
+
+    That is the last step before the rename to imported. A stop can leave a part of the
+    library, or an older one.
+    """
+    attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
+    with contextlib.closing(sqlite3.connect(library_copy(work), uri=True)) as copy:
+        query = "SELECT * FROM pragma_page_count, pragma_page_size"
+        pages, size = copy.execute(query).fetchone()
+        faults = copy.execute("PRAGMA integrity_check").fetchall()
+        query = "SELECT DISTINCT value FROM item_attributes WHERE key = ?"
+        attempts = copy.execute(query, (NEW,)).fetchall()
+    # SQLite reads zeros where the last page ends too early, and can find no fault in it.
+    whole = pages * size == (work.folder / "library.db").stat().st_size
+    return whole and faults == [("ok",)] and attempts == [(attempt,)]
+
+
+def has_each_recording(work: Work) -> bool:
+    """Whether the album did not change, and its copies have each recording as often."""
+    taken = taken_album(work)
+    files = json.loads((work.folder / "files.json").read_text())
+    if changed_tracks(work, taken):
+        return False
+    if any(digest_of(taken / name) != files[name] for name in files):
+        return False
+    dropped = [taken / name for name in files if name.lower().endswith(".flac")]
+    copies = find_tracks(work.away / "importing") + find_tracks(copied_album(work))
+    before, now = (
+        sorted(map(validate_flac.audio_sha256, tracks)) for tracks in (dropped, copies)
+    )
+    return before == now
+
+
+def beets_was_done(work: Work) -> bool:
+    """Whether a stop came after the import, but before is_imported could tell.
+
+    beets would skip the album now, because its history has it. Without proof, the import
+    still starts again.
+    """
+    try:
+        saved = library_is_saved(work) and library_matches_files(work)
+        return saved and has_each_recording(work)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return False
 
 
 def changed_tracks(work: Work, root: Path) -> List[Path]:
@@ -858,8 +995,6 @@ def import_album(
         if not folder_is_settled(taken_album(work), settle_seconds):
             return 0  # Someone is still writing it. The next pass looks again.
         print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
-        delete_copy(work.away / "source")
-        delete_copy(work.away / "importing")
         with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
             library = Path(temp) / "library.db"
             error = copy_library(beets_config, work.folder, library)
@@ -912,23 +1047,25 @@ def process_once(
     failures = 0
 
     @contextlib.contextmanager
-    def waits(album: Path) -> Iterator[None]:
+    def waits() -> Iterator[None]:
         """Let an album wait where it is if it cannot go on. The others go on."""
         nonlocal failures
         try:
             yield
         except AlbumWaits as why:
             failures += 1
-            print(f"[WAIT] {album} waits. {why}")
+            print(f"[WAIT] {why}")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
     for work in unfinished_work(needs_review_dir, MOVE):
-        with waits(work.away / "album"):
+        with waits():
             finish_move(work)
     for work in unfinished_work(inbox_dir, IMPORT):
-        with waits(taken_album(work)):
+        with waits():
             keep_taken_links(work)
+            if not is_imported(work) and beets_was_done(work):
+                (work.away / "importing").rename(work.away / "imported")
             if skip_beets:
                 failures += finish_import(work, needs_review_dir, validator_path)
             else:
@@ -951,7 +1088,7 @@ def process_once(
             if not loose and not folder_is_settled(item, settle_seconds):
                 continue
             record = {"name": item.stem if loose else item.name}
-            with waits(item):
+            with waits():
                 check_links(item, item, IMPORT)
                 with start_work(IMPORT, inbox_dir, ready_dir, record) as work:
                     # From here on, whatever has the old name is a new album.
@@ -980,7 +1117,7 @@ def process_once(
             # This folder holds the other albums, and under Docker it is a mount.
             print(f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})")
         else:
-            with waits(album_dir):
+            with waits():
                 move_to_needs_review(album_dir, needs_review_dir, err)
 
     return 1 if failures else 0
