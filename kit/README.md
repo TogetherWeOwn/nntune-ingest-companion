@@ -32,8 +32,10 @@ The validator preserves individual artist credits and MusicBrainz artist IDs, de
 
 ## Option B: Automated Drop-Folder Pipeline (`beets` + AcoustID + Validator)
 
-### 1. Get your free AcoustID API key
-Sign in at https://acoustid.org/new-application, copy your application key, and paste it into `beets-config.yaml` under `acoustid: apikey:`.
+With beets 2.15.0 and the shipped `beets-config.yaml`, this pipeline validates albums but does not match them to MusicBrainz yet. Tag each album in Picard first, then put it in `music/ready/`.
+
+### 1. Tag the album in Picard
+Follow Option A in a folder outside `music/`. Put all FLAC files of the album directly in one folder. You do not need an AcoustID key in `beets-config.yaml`.
 
 ### 2. Run via Docker (recommended — bundles `beets`, `fpcalc`, `flac`, `metaflac`)
 ```bash
@@ -41,9 +43,33 @@ mkdir -p music/inbox music/ready music/needs-review music/logs
 touch music/beets-library.db
 docker compose up -d
 ```
-Drop any raw or untagged FLAC album folder into `music/inbox/`:
-- **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
-- **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
+Then, for each album:
+
+1. If you want to keep an untouched album, make a copy of the folder outside `music/` and use the copy in the next steps. The watcher can rewrite repeated tags in the files, even when the album then fails.
+2. Check that the folder is complete and saved in Picard. Give it a name that no folder in `music/ready/` or `music/needs-review/` has. Delete any `nntune-manifest.json` or `.nntune-reason.txt` from an earlier check. The watcher skips a folder that already has a manifest.
+3. Stop the watcher, move the folder, and start the watcher again. If the move fails, the watcher stays stopped:
+   ```bash
+   docker compose stop &&
+     mv "/path/to/Artist - Album" music/ready/ &&
+     docker compose start
+   ```
+4. Check the result:
+   ```bash
+   cat "music/ready/Artist - Album/nntune-manifest.json"
+   ```
+   The watcher writes this file only when the album passes every check. Compare its `track_count` with the album, because the watcher does not notice when the last tracks are missing.
+
+An album that fails goes to `music/needs-review/`, and `.nntune-reason.txt` in its folder says why. If you find neither file, the watcher may still be checking the album.
+
+To fix the album, use the untouched one from step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. Fix the album in Picard and repeat the steps with a new folder name. With Docker, the folder that you moved also stays in `music/ready/` as a hidden [original](#originals). Its repeated tags can be repaired already.
+
+#### Albums in `music/inbox/`
+
+Do not rely on this folder for matching yet. In tests with beets 2.15.0 and the shipped config, albums from `music/inbox/` went to `music/needs-review/`, even one with MusicBrainz IDs. The files that you dropped stay unchanged. The Docker image does not pin beets, so it can contain another version. [#23](https://github.com/TogetherWeOwn/nntune-ingest-companion/issues/23) lists what is still open.
+
+- **An AcoustID key does not fix it.** AcoustID can identify the audio, but beets needs its `musicbrainz` plugin to find the album, and the shipped `plugins:` list does not have it. `.nntune-reason.txt` still names a missing key as a possible cause.
+- **Adding the plugin is not enough.** `chroma` then counts as a second metadata source. In the tests, beets added a penalty for that, and some albums whose tags all matched scored over the limit of 0.10 and went to review.
+- **beets adds no artwork.** It reads the `sources:` line of `fetchart` as one unknown name and does not load `fetchart`. Picard can embed the cover instead (Option A, step 4).
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 
@@ -100,7 +126,7 @@ One-off validation + duplicate-tag repair on an already tagged album folder:
 python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
 ```
 
-One-pass drop-folder run:
+One pass of the watcher. First put the tagged folder in `music/ready/`, with an unused name and without an old manifest. Use a copy if you want to keep an untouched album:
 ```bash
 python3 nntune-watch-and-upload.py \
   --data-dir ./music \
