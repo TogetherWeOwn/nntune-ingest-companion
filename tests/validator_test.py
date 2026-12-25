@@ -229,7 +229,7 @@ class WatcherTests(unittest.TestCase):
             path.write_bytes(content)
             os.utime(path, (1, 1))
 
-    def run_pass(self, settle_seconds=5, validator=validator):
+    def run_pass(self, settle_seconds=5, validator=validator, skip_beets=False):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.status = watch.process_once(
                 self.inbox,
@@ -237,7 +237,7 @@ class WatcherTests(unittest.TestCase):
                 self.review,
                 watch.DEFAULT_BEETS_CONFIG,
                 validator,
-                skip_beets=False,
+                skip_beets=skip_beets,
                 settle_seconds=settle_seconds,
             )
         return out.getvalue()
@@ -763,6 +763,15 @@ class WatcherTests(unittest.TestCase):
             self.flac(source / f"{number}.flac", sample + number, *tags)
         return source
 
+    def repeated_track(self):
+        """Tracks 1 and 3 have the same audio, so only their tags tell them apart."""
+        os.environ["MATCH"] = "1"
+        source = self.data.parent / "source"
+        for number, sample in ((1, 1), (2, 2), (3, 1)):
+            path = source / f"{number}.flac"
+            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
+        return source
+
     def track(self, path):
         """What tells a track apart: edition, disc, position, title and audio."""
         content = path.read_bytes()
@@ -807,12 +816,7 @@ class WatcherTests(unittest.TestCase):
         return os.waitpid(child, 0)[1]
 
     def test_an_interrupted_import_is_never_published_in_part(self):
-        # Tracks 1 and 3 have the same audio, so only their tags tell them apart.
-        source = self.data.parent / "source"
-        for number, sample in ((1, 1), (2, 2), (3, 1)):
-            path = source / f"{number}.flac"
-            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
-        os.environ["MATCH"] = "1"
+        source = self.repeated_track()
 
         def stop_import(after):
             self.empty()
@@ -837,6 +841,221 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(self.listed(self.inbox), [])
                     self.assertEqual(self.listed(self.review), [])
                 step += 1 if after == "2" else 1000  # What moved does not matter.
+
+    def stopped_at(self, event, name, size=None):
+        """Run one pass in a child process that is killed just before an event.
+
+        With a size, it is killed later, once it wrote that many bytes to one file.
+        """
+
+        def stop(now, args):
+            if now != event or not any(str(arg).endswith(name) for arg in args):
+                return
+            if size is None:
+                os.kill(os.getpid(), signal.SIGKILL)
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it.
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        child = os.fork()
+        if not child:
+            try:
+                sys.addaudithook(stop)
+                self.run_pass()
+            finally:
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        self.assertEqual(code, -(signal.SIGKILL if size is None else signal.SIGXFSZ))
+
+    # Where the watcher can stop once beets is done.
+    before_copy = ("shutil.copyfile", "library.db")
+    before_mode = ("shutil.copymode", "library.db")
+    before_check = ("sqlite3.connect", "library.db?immutable=1")
+    before_rename = ("os.rename", "importing")
+
+    def test_a_completed_import_is_published_after_a_stop_without_another_one(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)  # With it, beets skips a second import.
+        source = self.repeated_track()
+        want = ["Echo 1", "Echo 2", "Echo 3"]
+        for stop, lost, skip_beets, self.separate_mounts in itertools.product(
+            (self.before_mode, self.before_check, self.before_rename),
+            (False, True),
+            (False, True),
+            (True, False),
+        ):
+            # Also stop the second pass at each step. Once is enough for that.
+            twice = stop == self.before_mode and not lost and not skip_beets
+            for again in itertools.count():
+                self.empty()
+                history.unlink(missing_ok=True)
+                shutil.copytree(source, self.inbox / "Album")
+                self.stopped_at(*stop)
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                if lost:
+                    history.unlink()
+                killed = again and self.killed_before_change(again)
+                with self.subTest(
+                    stop=stop,
+                    lost=lost,
+                    skip_beets=skip_beets,
+                    separate_mounts=self.separate_mounts,
+                    again=again,
+                ):
+                    said = self.run_pass(skip_beets=skip_beets)
+                    self.assertNotIn("Processing", said)
+                    self.assertEqual(self.published(), [want])
+                    self.assertEqual(self.entries(), {title: [title] for title in want})
+                    self.assertEqual(self.albums(self.ready), self.albums(source))
+                    self.assertEqual(self.originals(), [self.files(source)])
+                    self.assertEqual(len(self.found("*.flac*")), 3)
+                    self.assertEqual(self.listed(self.inbox), [])
+                    self.assertEqual(self.listed(self.review), [])
+                    self.assertEqual(self.run_pass(), "")
+                    self.assertEqual(history.exists(), not lost)  # No second import.
+                if not twice or again and not killed:
+                    break
+
+    def test_an_import_that_is_not_proven_complete_goes_to_review_whole(self):
+        os.environ["HISTORY"] = str(self.data.parent / "history")
+        source = self.repeated_track()
+        other = self.data.parent / "other.flac"
+        self.flac(other, 9, "TRACKNUMBER=2", "TITLE=Echo 2")
+        run = subprocess.run
+
+        def one(pattern):
+            (path,) = self.data.rglob(pattern)
+            return path
+
+        def cut(size):
+            """Stop the copy of the library itself, after a part of it."""
+            return lambda: self.stopped_at(*self.before_copy, size=size)
+
+        def then(change):
+            def stop_and_change():
+                self.stopped_at(*self.before_rename)
+                change()
+
+            return stop_and_change
+
+        def other_audio():
+            """Let beets itself leave another recording than it got."""
+
+            def run_and_change(command, **options):
+                result = run(command, **options)
+                if "import" in command:
+                    shutil.copy(other, one("importing/**/2.flac"))
+                return result
+
+            with mock.patch.object(subprocess, "run", run_and_change):
+                self.stopped_at(*self.before_rename)
+
+        def older_library():
+            """Stop the second import inside beets. The library is of the first one."""
+            self.stopped_at(*self.before_rename)
+            track = one(".nntune-import-*-album/2.flac")
+            run(["metaflac", "--set-tag=TITLE=New", track], check=True)
+            os.utime(track, (1, 1))
+            Path(os.environ["HISTORY"]).unlink()
+            self.assertEqual(self.pass_that_stops("3"), signal.SIGKILL)
+            self.assertEqual(len(list(self.data.rglob("importing/**/*.flac"))), 3)
+
+        def restart():
+            """Stop the next pass too, while it deletes the copies to start again."""
+            self.put({one("importing/Alice/Album") / "cover.jpg": b"old"})
+            track = one(".nntune-import-*-album/2.flac")
+            before = track.read_bytes()
+            self.put({track: other.read_bytes()})
+            self.stopped_at("os.remove", "3.flac")
+            self.assertEqual(self.found("importing/**/cover.jpg"), [])
+            self.put({track: before})
+
+        def spoil_library():
+            """Cause a fault that SQLite reports only when it is asked to look for one."""
+            with one(".nntune-import-*/library.db").open("r+b") as library:
+                library.seek(36)  # How many pages are free.
+                library.write(bytes([0, 0, 0, 5]))
+
+        self.empty()
+        shutil.copytree(source, self.inbox / "Album")
+        self.stopped_at(*self.before_rename)
+        whole = one(".nntune-import-*/library.db").stat().st_size
+        taken = ".nntune-import-*-album"
+        sizes = (0, 1, 100, 4096, whole // 2, whole - 4096, whole - 1)
+        cases = {f"the first {size} bytes": cut(size) for size in sizes}
+        cases |= {
+            "no library": lambda: self.stopped_at(*self.before_copy),
+            "a spoiled library": then(spoil_library),
+            "the library of an older import": older_library,
+            "copies that are deleted in part": then(restart),
+            "a track that beets changed": other_audio,
+            "another track": then(
+                lambda: shutil.copy(other, one("importing/**/2.flac"))
+            ),
+            "one recording too often": then(
+                lambda: shutil.copy(source / "1.flac", one("importing/**/2.flac"))
+            ),
+            "a track that is gone": then(lambda: one("importing/**/3.flac").unlink()),
+            "a track with another name": then(
+                lambda: one("importing/**/3.flac").rename(
+                    one("importing/Alice/Album") / "4.flac"
+                )
+            ),
+            "a changed original": then(
+                lambda: shutil.copy2(other, one(f"{taken}/2.flac"))
+            ),
+            "a new file in the original": then(
+                lambda: shutil.copy2(other, one(taken) / "4.flac")
+            ),
+            "a file less in the original": then(
+                lambda: one(f"{taken}/2.flac").unlink()
+            ),
+            "another cover in the original": then(
+                lambda: self.put({one(f"{taken}/cover.jpg"): b"new"})
+            ),
+        }
+        for (case, stop), self.separate_mounts in itertools.product(
+            cases.items(), (True, False)
+        ):
+            self.empty()
+            Path(os.environ["HISTORY"]).unlink(missing_ok=True)
+            shutil.copytree(source, self.inbox / "Album")
+            self.put({self.inbox / "Album" / "cover.jpg": b"old"})
+            with self.subTest(case, separate_mounts=self.separate_mounts):
+                stop()
+                files = self.files(one(taken))
+                self.assertIn("Processing Album", self.run_pass())
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                self.assertEqual(self.files(self.review), self.under("Album", files))
+                # On one mount, the album itself moves.
+                aside = [files] if self.separate_mounts else []
+                self.assertEqual(self.originals(), aside)
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assertEqual(self.run_pass(), "")
+
+    def under(self, folder, files):
+        return {f"{folder}/{name}": files[name] for name in files}
+
+    def test_an_album_dropped_after_a_completed_import_stays_apart(self):
+        os.environ["HISTORY"] = str(self.data.parent / "history")
+        first, second = self.two_tracks(), self.two_tracks("Other", sample=4)
+        for self.separate_mounts in (True, False):
+            self.empty()
+            Path(os.environ["HISTORY"]).unlink(missing_ok=True)
+            shutil.copytree(first, self.inbox / "Album")
+            self.stopped_at(*self.before_rename)
+            shutil.copytree(second, self.inbox / "Album")
+            with self.subTest(separate_mounts=self.separate_mounts):
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(self.albums(self.ready), self.albums(first))
+                # beets remembers the name, so it skips the second album as before.
+                want = self.under("Album", self.files(second))
+                self.assertEqual(self.files(self.review), want)
+                aside = [first, second] if self.separate_mounts else [first]
+                self.assertCountEqual(self.originals(), map(self.files, aside))
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assertEqual(self.run_pass(), "")
 
     def albums(self, root, originals=False):
         """Every folder under root that has tracks, as the tracks that it has.

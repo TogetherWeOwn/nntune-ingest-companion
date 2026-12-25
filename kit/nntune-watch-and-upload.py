@@ -550,7 +550,7 @@ def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
     if setting and setting[1] not in ("ask", "skip", "keep"):
         return f"The watcher does not support duplicate_action: {setting[1]}."
     library, music = map(os.path.realpath, found.groups())
-    place = {"library": library, "music": music}
+    place = {"library": library, "music": music, "attempt": os.urandom(8).hex()}
     (folder / "library.json").write_text(json.dumps(place))
     try:
         with contextlib.closing(sqlite3.connect(library, timeout=60)) as real:
@@ -744,6 +744,9 @@ def update_library(work: Work, ready_dir: Path) -> None:
 def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
     source, importing = copied_album(work), work.away / "importing"
+    # An earlier attempt left these. The id of this attempt is saved, so they prove nothing.
+    delete_copy(work.away / "source")
+    delete_copy(importing)
 
     def useless_links(folder: str, names: List[str]) -> List[str]:
         """List the links that lead nowhere, or back to a folder above them."""
@@ -767,9 +770,10 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
             own.execute("UPDATE items SET path = ? WHERE id = ?", (path, item))
         own.commit()
     importing.mkdir()
+    attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
     beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
     proc = subprocess.run(
-        [*beet, "import", "-q", "--set", f"{NEW}=1", str(source)],
+        [*beet, "import", "-q", "--set", f"{NEW}={attempt}", str(source)],
         capture_output=True,
         text=True,
         pass_fds=[work.lock.fileno()],
@@ -781,6 +785,53 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         return "The files that beets moved do not match its library."
     importing.rename(work.away / "imported")
     return ""
+
+
+def library_is_saved(work: Work) -> bool:
+    """Whether the whole library of the last import is saved.
+
+    That is the last step before the rename to imported. A stop can leave a part of the
+    library, or an older one.
+    """
+    attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
+    with contextlib.closing(sqlite3.connect(library_copy(work), uri=True)) as copy:
+        query = "SELECT * FROM pragma_page_count, pragma_page_size"
+        pages, size = copy.execute(query).fetchone()
+        faults = copy.execute("PRAGMA integrity_check").fetchall()
+        query = "SELECT DISTINCT value FROM item_attributes WHERE key = ?"
+        attempts = copy.execute(query, (NEW,)).fetchall()
+    # SQLite reads zeros where the last page ends too early, and can find no fault in it.
+    whole = pages * size == (work.folder / "library.db").stat().st_size
+    return whole and faults == [("ok",)] and attempts == [(attempt,)]
+
+
+def has_each_recording(work: Work) -> bool:
+    """Whether the album did not change, and its copies have each recording as often."""
+    taken = taken_album(work)
+    files = json.loads((work.folder / "files.json").read_text())
+    if changed_tracks(work, taken):
+        return False
+    if any(digest_of(taken / name) != files[name] for name in files):
+        return False
+    dropped = [taken / name for name in files if name.lower().endswith(".flac")]
+    copies = find_tracks(work.away / "importing") + find_tracks(copied_album(work))
+    before, now = (
+        sorted(map(validate_flac.audio_sha256, tracks)) for tracks in (dropped, copies)
+    )
+    return before == now
+
+
+def beets_was_done(work: Work) -> bool:
+    """Whether a stop came after the import, but before is_imported could tell.
+
+    beets would skip the album now, because its history has it. Without proof, the import
+    still starts again.
+    """
+    try:
+        saved = library_is_saved(work) and library_matches_files(work)
+        return saved and has_each_recording(work)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return False
 
 
 def changed_tracks(work: Work, root: Path) -> List[Path]:
@@ -864,8 +915,6 @@ def import_album(
         if not folder_is_settled(taken_album(work), settle_seconds):
             return 0  # Someone is still writing it. The next pass looks again.
         print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
-        delete_copy(work.away / "source")
-        delete_copy(work.away / "importing")
         with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
             library = Path(temp) / "library.db"
             error = copy_library(beets_config, work.folder, library)
@@ -935,6 +984,8 @@ def process_once(
     for work in unfinished_work(inbox_dir, IMPORT):
         with waits():
             keep_taken_links(work)
+            if not is_imported(work) and beets_was_done(work):
+                (work.away / "importing").rename(work.away / "imported")
             if skip_beets:
                 failures += finish_import(work, needs_review_dir, validator_path)
             else:
