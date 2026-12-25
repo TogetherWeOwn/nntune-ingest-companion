@@ -897,6 +897,7 @@ class WatcherTests(unittest.TestCase):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
 
         def check(second):
+            passed = 0
             for restart in (1, 2):
                 self.run_pass(settle_seconds=0)
                 with self.subTest(restart=restart):
@@ -906,6 +907,8 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(kept, sorted(want))
                     self.check_published()
                     self.assertEqual(self.listed(self.inbox), [])
+                    passed += 1
+            return passed == 2
 
         def stop_and_drop(after, second):
             self.empty()
@@ -919,12 +922,13 @@ class WatcherTests(unittest.TestCase):
                     stop_and_drop(after, second)
                     check(second)
 
-        step, killed = 1, True
-        while killed:
+        step, more = 1, True
+        while more:
+            more = False
             with self.subTest("stopped again", step=step):
                 stop_and_drop("3", drops[0])
                 killed = self.killed_before_change(step)
-                check(drops[0])
+                more = check(drops[0]) and killed
             step += 9  # Other tests stop at every step.
 
     def test_each_library_entry_leads_to_its_own_recording(self):
