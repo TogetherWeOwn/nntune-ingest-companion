@@ -929,7 +929,9 @@ def run_validator(
     if manifest_path is not None:
         command += ["--manifest", str(manifest_path)]
     command.append(str(album_dir))
-    proc = subprocess.run(command, capture_output=True, text=True)
+    proc = subprocess.run(  # The output can have names in it that are not UTF-8.
+        command, capture_output=True, text=True, errors="backslashreplace"
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"

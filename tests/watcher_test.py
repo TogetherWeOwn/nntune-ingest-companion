@@ -640,6 +640,23 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
             step += 1
         self.assertTrue(exercised)
 
+    def test_a_validator_that_prints_raw_bytes_sends_only_its_album_to_review(self):
+        # A validator can print a name as it is on disk, and that is not always UTF-8.
+        raw = "sys.stdout.buffer.write(b'Bj\\xf6rk\\n')\nargs = sys.argv[1:]"
+        text = SYNTHETIC_VALIDATOR.replace("args = sys.argv[1:]", raw)
+        text = text.replace("file=sys.stderr", "file=sys.stdout")
+        self.validator.write_text(text, encoding="utf-8")
+        self.put(
+            {
+                self.ready / "Bad" / "1.flac": b"BAD:one",
+                self.ready / "Good" / "1.flac": b"VALID:two",
+            }
+        )
+        self.run_pass(skip_beets=True)
+        self.assertTrue((self.ready / "Good" / "nntune-manifest.json").is_file())
+        reason = (self.review / "Bad" / ".nntune-reason.txt").read_text()
+        self.assertIn("validation failed:\nBj\\xf6rk\n", reason)
+
     def test_cli_once_recovers_interrupted_move_and_same_name_drop_offline(self):
         album1 = {"01.flac": b"BAD:album1:1", "02.flac": b"VALID:album1:2"}
         album2 = {"01.flac": b"VALID:album2:1", "02.flac": b"VALID:album2:2"}
