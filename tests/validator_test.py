@@ -231,7 +231,7 @@ class WatcherTests(unittest.TestCase):
 
     def run_pass(self, settle_seconds=5, validator=validator):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            watch.process_once(
+            self.status = watch.process_once(
                 self.inbox,
                 self.ready,
                 self.review,
@@ -897,6 +897,7 @@ class WatcherTests(unittest.TestCase):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
 
         def check(second):
+            passed = 0
             for restart in (1, 2):
                 self.run_pass(settle_seconds=0)
                 with self.subTest(restart=restart):
@@ -906,6 +907,8 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(kept, sorted(want))
                     self.check_published()
                     self.assertEqual(self.listed(self.inbox), [])
+                    passed += 1
+            return passed == 2
 
         def stop_and_drop(after, second):
             self.empty()
@@ -919,12 +922,13 @@ class WatcherTests(unittest.TestCase):
                     stop_and_drop(after, second)
                     check(second)
 
-        step, killed = 1, True
-        while killed:
+        step, more = 1, True
+        while more:
+            more = False
             with self.subTest("stopped again", step=step):
                 stop_and_drop("3", drops[0])
                 killed = self.killed_before_change(step)
-                check(drops[0])
+                more = check(drops[0]) and killed
             step += 9  # Other tests stop at every step.
 
     def test_each_library_entry_leads_to_its_own_recording(self):
@@ -981,6 +985,118 @@ class WatcherTests(unittest.TestCase):
         reason = (album / ".nntune-reason.txt").read_text()
         self.assertIn("NNTune validation failed", reason)
         self.assertEqual((self.files(self.ready), self.entries()), ({}, {}))
+
+    def drop_repeated(self, dropped, placed):
+        """Drop tracks with other audio each, and say which tags beets gives them."""
+        self.empty()
+        for number, tags in enumerate(dropped, 1):
+            tags = [f"{name}={value}" for name, value in tags.items()]
+            self.flac(self.inbox / "Album" / f"{number}.flac", number, *tags)
+        os.environ.update(MATCH="1", PLACES=json.dumps(placed))
+        return self.files(self.inbox / "Album")
+
+    def place(self, disc=None, track=None, title="Echo", recording=None):
+        names = ("DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_TRACKID")
+        ids = {n: f"12345678-cccc-4444-8888-12345678901{n}" for n in (1, 2)}
+        values = (disc, track, title, ids.get(recording))
+        return {name: str(value) for name, value in zip(names, values) if value}
+
+    def test_repeated_titles_that_can_have_swapped_places_go_to_review(self):
+        place = self.place
+        right = [place(1, 1), place(2, 1)]
+        ids = [place(1, 1, recording=1), place(2, 1, recording=2)]
+        untitled = [place(title="Untitled"), place(title="Untitled")]
+        for name, dropped, placed in (
+            ("both discs swapped", right, right[::-1]),
+            ("no disc", [place(track=1)] * 2, right),
+            ("no position", [place()] * 2, right),
+            ("a position that is no number", [place(track="A1")] * 2, right),
+            ("no title or position", [{}, {}], right),
+            (
+                "only the dropped titles repeat",
+                untitled,
+                [place(1, 1, "A"), place(1, 2, "B")],
+            ),
+            ("tracks swapped", [place(1, 1), place(1, 2)], [place(1, 2), place(1, 1)]),
+            (
+                "recordings swapped",
+                ids,
+                [place(1, 1, recording=2), place(2, 1, recording=1)],
+            ),
+            ("one of three", [*right, place(track=1)], [*right, place(3, 1)]),
+            ("other case", right, [place(2, 1, "ECHO"), place(1, 1)]),
+        ):
+            files = self.drop_repeated(dropped, placed)
+            with self.subTest(name):
+                for _ in range(2):
+                    self.run_pass(settle_seconds=0)
+                    (album,) = self.listed(self.review)
+                    self.assertEqual(self.files(album), files)
+                    reason = (album / ".nntune-reason.txt").read_text()
+                    self.assertIn("repeated titles", reason)
+                    self.assertIn(f'"{placed[0]["TITLE"]}" as disc', reason)
+                    self.assertEqual((self.published(), self.entries()), ([], {}))
+                    self.assertEqual(self.listed(self.inbox), [])
+
+    def test_repeated_titles_with_a_sure_place_are_published(self):
+        place = self.place
+        right = [place(1, 1), place(2, 1)]
+        ids = [place(1, 1, recording=1), place(2, 1, recording=2)]
+        for name, dropped, placed in (
+            ("whole positions", right, right),
+            (
+                "one disc without its number",
+                [place(track=1), place(track=2)],
+                [place(1, 1), place(1, 2)],
+            ),
+            (
+                "another track number on each disc",
+                [place(track=1), place(track=1, title="B"), place(track=2)],
+                [place(1, 1), place(2, 1, "B"), place(2, 2)],
+            ),
+            ("only recordings", [place(recording=1), place(recording=2)], ids),
+            (
+                "titles that do not repeat",
+                [{}, {}],
+                [place(1, 1, "A"), place(1, 2, "B")],
+            ),
+        ):
+            files = self.drop_repeated(dropped, placed)
+            with self.subTest(name):
+                self.run_pass(settle_seconds=0)
+                self.assertEqual(self.listed(self.review), [])
+                self.assertEqual(len(self.published()), 1)
+                self.assertEqual(self.originals(), [files])
+
+    def test_a_title_can_be_at_the_same_place_on_two_albums(self):
+        ids = [f"12345678-aaaa-4444-8888-12345678901{n}" for n in (1, 2)]
+        tags = [{**self.place(1, 1), "MUSICBRAINZ_ALBUMID": id} for id in ids]
+        self.drop_repeated(tags, [])
+        albums = watch.placed_tracks(self.inbox / "Album")
+        self.assertEqual(len(albums), 2)
+        self.assertEqual(watch.unsure_titles(albums, albums), "")
+
+    def test_tracks_with_the_same_audio_can_trade_places(self):
+        self.drop_repeated([self.place()], [])
+        shutil.copy2(self.inbox / "Album" / "1.flac", self.inbox / "Album" / "2.flac")
+        os.environ["PLACES"] = json.dumps([self.place(1, 1), self.place(2, 1)])
+        self.run_pass(settle_seconds=0)
+        self.assertEqual(self.published(), [["Echo", "Echo"]])
+
+    def test_a_kill_at_any_step_never_publishes_swapped_titles(self):
+        right = [self.place(1, 1), self.place(2, 1)]
+        step, killed = 1, True
+        while killed:
+            files = self.drop_repeated(right, right[::-1])
+            killed = self.killed_before_change(step)
+            with self.subTest(step=step):
+                self.assertEqual(self.published(), [])
+                self.run_pass(settle_seconds=0)
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                (album,) = self.listed(self.review)
+                self.assertEqual(self.files(album), files)
+                self.assertEqual(self.listed(self.inbox), [])
+            step += 1
 
     def test_entries_that_a_stop_left_for_files_in_the_inbox_are_replaced(self):
         shutil.copytree(self.two_tracks(), self.inbox / "Album")
@@ -1518,11 +1634,12 @@ class WatcherTests(unittest.TestCase):
         return sorted(str(p.relative_to(self.data))[:-8] for p in found)
 
     def check_waits(self, album, number, files, modes, said):
-        """The album is as it was dropped, and the log says which folder to change."""
+        """The album is as it was dropped, and the log says where it is and what to change."""
         now = self.folder_with(number)
         self.assertEqual(self.files(now), files)
         self.assertEqual(modes.items() - self.modes().items(), set())
         (line,) = (text for text in said.splitlines() if "[WAIT]" in text)
+        self.assertTrue(line.startswith(f"[WAIT] {now} waits. "), line)
         self.assertIn(f"cannot move {album} to review", line)
         return now, line
 
@@ -1587,6 +1704,44 @@ class WatcherTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.run_pass()
         self.unlock()
+
+    @not_as_root
+    def test_a_wait_is_one_line_and_review_gets_the_whole_reason(self):
+        for self.separate_mounts in (True, False):
+            self.unlock()
+            self.empty()
+            self.library.write_text("not a library" * 99)
+            album, files = self.inbox / "Album", {"1.flac": b"one"}
+            self.put({album / "1.flac": b"one"})
+            album.chmod(0o555)
+            number, modes, said = album.stat().st_ino, self.modes(), []
+            with self.subTest(separate_mounts=self.separate_mounts):
+                for later in ("Later", "", ""):
+                    if later:
+                        self.put({self.inbox / later / "1.flac": b"x"})
+                    said.append(self.run_pass())
+                    self.assertEqual(self.status, 1)
+                    now, line = self.check_waits(
+                        "Album", number, files, modes, said[-1]
+                    )
+                    self.assertIn(f"{now} is read-only", line)
+                    self.assertTrue(
+                        line.endswith("Error: file is not a database)"), line
+                    )
+                    self.assertEqual(
+                        self.files(self.review / "Later"), {"1.flac": b"x"}
+                    )
+                self.assertEqual(said[1:], [f"{line}\n"] * 2)
+                now.chmod(0o755)
+                said.append(self.run_pass())
+                self.assertEqual(self.status, 0)
+                self.assertEqual("".join(said).count("Processing Album"), 1)
+                self.assertEqual(self.files(self.review / "Album"), files)
+                reason = (self.review / "Album" / ".nntune-reason.txt").read_text()
+                self.assertIn("did not open its library: Traceback", reason)
+                self.assertIn("file is not a database", reason)
+                self.assertEqual((self.run_pass(), self.status), ("", 0))
+                self.assertEqual(len(self.listed(self.review)), 2)
 
     # Look at every nth step, because each one takes several passes.
     every = 17

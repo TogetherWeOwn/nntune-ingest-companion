@@ -44,6 +44,7 @@ docker compose up -d
 Drop any raw or untagged FLAC album folder into `music/inbox/`:
 - **Confident matches** are fingerprinted, tagged with MusicBrainz IDs, FLAC-integrity checked (`flac -t`), multi-value normalized, validated, given an `nntune-manifest.json`, and moved to `music/ready/`.
 - **Ambiguous or unmatched albums** are never guessed — they move to `music/needs-review/` with `.nntune-reason.txt` explaining why so you can inspect them in Picard.
+- **Repeated titles** need tags that show where each track belongs, because beets can swap two tracks with one title. If `DISCNUMBER`, `TRACKNUMBER` or `MUSICBRAINZ_TRACKID` in your files disagree with beets, or fit more than one of those tracks, the album goes to `music/needs-review/` as you dropped it. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 
@@ -58,7 +59,7 @@ Each original has a hidden folder of its own, beside the place where you dropped
 - If a program was still writing to a file, the original has all of it.
 - A link in an original leads to the same file as before. A link to another album in `music/inbox/` stops working when the watcher takes that album.
 - Sometimes the watcher has to change the text of a link for that. If it could not give the folder of the link its exact permissions back, the album waits where you put it, and the other albums go on. The log then has a line that starts with `[WAIT]`. It names the folder and says what to do. This can only happen when the watcher does not run as root.
-- An album that has to go to `music/needs-review/` waits too if its own folder is read-only for the watcher. An album from `music/inbox/` then waits under the hidden name that the `[WAIT]` line gives. Make that folder writable, for example with `chmod u+w`, and the next pass moves the album. beets does not look it up again.
+- An album that has to go to `music/needs-review/` waits too if its own folder is read-only for the watcher. An album from `music/inbox/` then waits under the hidden name that the `[WAIT]` line gives. The line starts with the place where the album is now, and ends with the last line of the error. Make that folder writable, for example with `chmod u+w`, and the next pass moves the album. The whole error is then in its `.nntune-reason.txt`. beets does not look it up again.
 - An original needs as much space as its album. While the watcher works on an album, it can need up to three times that space.
 - After a stop, a `.json` file can remain without its folder. You can delete it.
 
