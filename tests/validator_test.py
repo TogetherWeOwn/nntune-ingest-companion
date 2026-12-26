@@ -571,6 +571,67 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(self.originals(), [big, small])
                 self.assertEqual(self.run_pass(), "")
 
+    def test_an_album_waits_when_making_a_copy_folder_hits_a_full_disk(self):
+        albums = self.big_and_small_album()
+        self.put({albums[0] / "extras" / "art": b"cover"})
+        full = OSError(errno.ENOSPC, "No space left on device")
+        real_mkdir = os.mkdir
+
+        del os.environ["MATCH"]
+        self.separate_mounts = True
+        big, small = self.drop(*albums)
+
+        def fail_copy_extras(path, *args, **kwargs):
+            if Path(path).parts[-2:] == ("copy", "extras"):
+                raise full
+            return real_mkdir(path, *args, **kwargs)
+
+        with self.subTest(case="review-nested-mkdir"):
+            with mock.patch.object(os, "mkdir", side_effect=fail_copy_extras):
+                for _ in range(2):
+                    said = self.run_pass()
+                    self.assertIn("no room for a copy", said)
+                    self.assertEqual(self.files(self.review / "Small"), small)
+                    self.assertEqual([*self.review.rglob("copy")], [])
+            for _ in range(2):
+                self.run_pass()
+            self.assertEqual(self.files(self.review / "Big"), big)
+            self.assertEqual(self.originals(), [big, small])
+            self.assertEqual(self.run_pass(), "")
+
+        os.environ["MATCH"] = "1"
+        self.separate_mounts = False
+        for case, parts, once in (
+            ("import-source-mkdir", ("source",), True),
+            ("import-nested-mkdir", ("source", "extras"), False),
+        ):
+            big, small = self.drop(*albums)
+            remaining = [1]
+
+            def fail_import_mkdir(path, *args, parts=parts, once=once, **kwargs):
+                if Path(path).parts[-len(parts) :] == parts and (
+                    not once or remaining[0] > 0
+                ):
+                    remaining[0] -= 1
+                    raise full
+                return real_mkdir(path, *args, **kwargs)
+
+            with self.subTest(case=case):
+                with mock.patch.object(os, "mkdir", side_effect=fail_import_mkdir):
+                    for _ in range(1 if once else 2):
+                        said = self.run_pass()
+                        self.assertIn("no room for a copy", said)
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual(list(self.review.iterdir()), [])
+                        self.assertEqual([*self.ready.rglob("source")], [])
+                for _ in range(2):
+                    self.run_pass()
+                titles = [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                self.assertEqual(self.published(), titles)
+                self.assertEqual(self.originals(), [big, small])
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.run_pass(), "")
+
     def test_a_disk_without_room_for_a_record_does_not_stop_the_watcher(self):
         file = OSError(errno.ENOSPC, "No space left on device")
         library = sqlite3.OperationalError("database or disk is full")

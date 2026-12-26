@@ -428,21 +428,37 @@ def copy_folder(
         f"{size // 2**20 + 1} MiB. Make room there.",
     )
 
-    def copy_file(file: str, target: str) -> None:
-        try:
-            shutil.copy2(file, target)
-        except OSError as error:
-            if is_full(error):
-                raise full from error
-            raise
+    def copy_dir(src: Path, dst: Path) -> None:
+        children = list(src.iterdir())
+        skipped = (
+            set(ignore(str(src), [child.name for child in children]))
+            if ignore
+            else set()
+        )
+        os.mkdir(dst)
+        for child in children:
+            if child.name in skipped:
+                continue
+            target = dst / child.name
+            if symlinks and child.is_symlink():
+                os.symlink(os.readlink(child), target)
+                shutil.copystat(child, target, follow_symlinks=False)
+            elif child.is_dir():
+                copy_dir(child, target)
+            else:
+                shutil.copy2(child, target)
+        shutil.copystat(src, dst)
 
     if size > shutil.disk_usage(disk).free:
         raise full
     try:
-        shutil.copytree(
-            source, copy, symlinks=symlinks, ignore=ignore, copy_function=copy_file
-        )
-    except (OSError, AlbumWaits):
+        copy_dir(source, copy)
+    except OSError as error:
+        delete_copy(copy)
+        if is_full(error):
+            raise full from error
+        raise
+    except BaseException:
         delete_copy(copy)
         raise
 
@@ -808,6 +824,9 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
         (work.folder / "files.json").write_text(json.dumps(files))
     except OSError as error:
+        if is_full(error):
+            delete_copy(source)
+            raise
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
         # beets replaces an entry when it imports a file with the same path.
