@@ -1771,6 +1771,7 @@ class WatcherTests(unittest.TestCase):
                 self.flac(outside, 1, *tags)
                 command = ["metaflac", "--dont-use-padding", f"--add-padding={padding}"]
                 subprocess.run([*command, outside], check=True)
+                os.utime(outside, (1, 1))
                 track = self.ready / "Album" / "1.flac"
                 track.parent.mkdir()
                 if link == "hard":
@@ -1866,6 +1867,38 @@ class WatcherTests(unittest.TestCase):
         self.assertTrue((album / "nntune-manifest.json").is_file())
         self.assertTrue((self.ready / "loose.flac").is_file())
         self.assertEqual(list(self.review.iterdir()), [])
+
+    def test_an_album_that_is_still_copied_into_ready_waits_for_all_tracks(self):
+        source, album = self.two_tracks(), self.ready / "Album"
+        album.mkdir()
+        shutil.copy(source / "1.flac", album)  # This one has the time of the copy.
+        self.run_pass()
+        self.assertEqual(self.published(), [])
+        self.assertEqual(list(self.review.iterdir()), [])
+        shutil.copy2(source / "2.flac", album)
+        os.utime(album / "1.flac", (1, 1))
+        self.run_pass()
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+
+    def test_tracks_with_a_manifest_prefix_still_wait_before_import_or_validation(self):
+        source = self.two_tracks()
+        for place in (self.inbox, self.ready):
+            self.empty()
+            album = place / "Album"
+            album.mkdir()
+            first = album / ".nntune-manifest.json.1.flac"
+            shutil.copy(source / "1.flac", first)  # Fresh mtime.
+            with self.subTest(place=place.name):
+                self.run_pass()
+                self.assertEqual(self.published(), [])
+                self.assertEqual(list(self.review.iterdir()), [])
+                if place == self.inbox:
+                    self.assertTrue(first.is_file())
+                shutil.copy2(source / "2.flac", album / "2.flac")
+                os.utime(first, (1, 1))
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(list(self.review.iterdir()), [])
 
     def test_an_interrupted_validation_never_leaves_a_partial_manifest(self):
         # Runs the real validator, but stops it and the watcher halfway through a write.
