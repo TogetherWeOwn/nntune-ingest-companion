@@ -251,6 +251,9 @@ def target_of(text: str, inside: Path, place: Path, album: Path) -> Optional[Pat
 class AlbumWaits(Exception):
     """An album stays where it is until someone changes a folder. The others go on."""
 
+    def __init__(self, album: Path, why: str) -> None:
+        super().__init__(f"{album} waits. {why}")
+
 
 class LinkStuck(AlbumWaits):
     """A link needs another text, but its folder would not stay as it is.
@@ -258,11 +261,12 @@ class LinkStuck(AlbumWaits):
     Without that text, the link could lead to a file of another album. So its album waits.
     """
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, album: Path, folder: Path) -> None:
         super().__init__(
+            album,
             f"The watcher cannot change the links in {folder} and keep the permissions "
             "of that folder. As root, give the folder to the user and group of the "
-            "watcher, or make it writable for the watcher."
+            "watcher, or make it writable for the watcher.",
         )
 
 
@@ -276,9 +280,11 @@ def check_writable(album: Path, name: str, reason: str) -> None:
         if folder == album and album.is_symlink():  # Only the link moves.
             continue
         if folder.is_dir() and not os.access(folder, os.W_OK):
+            error = reason.strip().splitlines()[-1]  # Review gets the whole reason.
             raise AlbumWaits(
+                album,
                 f"The watcher cannot move {name} to review, because {folder} is "
-                f"read-only for it. Make that folder writable. ({reason.strip()})"
+                f"read-only for it. Make that folder writable. ({error})",
             )
 
 
@@ -303,7 +309,7 @@ def can_restore(folder: Path, near: Path) -> bool:
         return False
 
 
-def check_link(link: Path, near: Path) -> None:
+def check_link(album: Path, link: Path, near: Path) -> None:
     """Raise LinkStuck if a link cannot get another text with its folder left as it is."""
     folder = link.parent.stat()
     if not os.access(link.parent, os.W_OK):
@@ -313,17 +319,17 @@ def check_link(link: Path, near: Path) -> None:
     else:
         free = True
     if not free:
-        raise LinkStuck(link.parent)
+        raise LinkStuck(album, link.parent)
 
 
-def change_link(link: Path, text: str, spare: Path) -> None:
+def change_link(album: Path, link: Path, text: str, spare: Path) -> None:
     """Give a link another text in one step, also in a read-only folder.
 
     The watcher can stop before it makes the folder read-only again. The record then tells
     the next start which permissions the folder had.
     """
     folder, record = link.parent, spare.with_name(MODE)
-    check_link(link, spare.parent)
+    check_link(album, link, spare.parent)
     spare.unlink(missing_ok=True)
     spare.symlink_to(text)
     try:
@@ -335,12 +341,12 @@ def change_link(link: Path, text: str, spare: Path) -> None:
         spare.replace(link)
     except PermissionError as error:
         spare.unlink()
-        raise LinkStuck(folder) from error
+        raise LinkStuck(album, folder) from error
     finally:
-        restore_mode(record, checked=True)
+        restore_mode(album, record, checked=True)
 
 
-def restore_mode(record: Path, checked: bool = False) -> None:
+def restore_mode(album: Path, record: Path, checked: bool = False) -> None:
     """Give the folder in the record its own permissions again.
 
     After a stop, the watcher can start again without the group that it had before.
@@ -351,7 +357,7 @@ def restore_mode(record: Path, checked: bool = False) -> None:
         folder = record.parent / kept["folder"]
         if stat.S_IMODE(folder.stat().st_mode) != kept["mode"]:
             if not checked and not can_restore(folder, record.parent):
-                raise LinkStuck(folder)
+                raise LinkStuck(album, folder)
             folder.chmod(kept["mode"])
     record.unlink(missing_ok=True)
 
@@ -381,7 +387,7 @@ def links_to_change(album: Path, old: Path, new: Path) -> Dict[Path, str]:
 def check_links(album: Path, old: Path, kind: str) -> None:
     """Raise LinkStuck before an album moves if a link in it cannot be kept right."""
     for link in links_to_change(album, old, old.with_name(kind)):
-        check_link(link, album.parent)
+        check_link(album, link, album.parent)
 
 
 def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
@@ -389,9 +395,9 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
 
     Otherwise it could lead to a file of another album.
     """
-    restore_mode(spare.with_name(MODE))
+    restore_mode(album, spare.with_name(MODE))
     for link, text in links_to_change(album, old, new).items():
-        change_link(link, text, spare)
+        change_link(album, link, text, spare)
 
 
 def copy_album(source: Path, copy: Path) -> bool:
@@ -500,7 +506,7 @@ def keep_taken_links(work: Work) -> None:
     taken, loose = taken_album(work), work.folder / "loose"
     if os.path.lexists(loose):
         for link in taken.glob("*"):  # It is gone once it is set aside.
-            change_link(link, os.readlink(loose), work.folder / "link")
+            change_link(taken, link, os.readlink(loose), work.folder / "link")
     else:
         old = work.folder.parent / work.record["name"]
         keep_links(taken, old, taken, work.folder / "link")
@@ -992,22 +998,22 @@ def process_once(
     failures = 0
 
     @contextlib.contextmanager
-    def waits(album: Path) -> Iterator[None]:
+    def waits() -> Iterator[None]:
         """Let an album wait where it is if it cannot go on. The others go on."""
         nonlocal failures
         try:
             yield
         except AlbumWaits as why:
             failures += 1
-            print(f"[WAIT] {album} waits. {why}")
+            print(f"[WAIT] {why}")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
     for work in unfinished_work(needs_review_dir, MOVE):
-        with waits(work.away / "album"):
+        with waits():
             finish_move(work)
     for work in unfinished_work(inbox_dir, IMPORT):
-        with waits(taken_album(work)):
+        with waits():
             keep_taken_links(work)
             if skip_beets:
                 failures += finish_import(work, needs_review_dir, validator_path)
@@ -1031,7 +1037,7 @@ def process_once(
             if not loose and not folder_is_settled(item, settle_seconds):
                 continue
             record = {"name": item.stem if loose else item.name}
-            with waits(item):
+            with waits():
                 check_links(item, item, IMPORT)
                 with start_work(IMPORT, inbox_dir, ready_dir, record) as work:
                     # From here on, whatever has the old name is a new album.
@@ -1060,7 +1066,7 @@ def process_once(
             # This folder holds the other albums, and under Docker it is a mount.
             print(f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})")
         else:
-            with waits(album_dir):
+            with waits():
                 move_to_needs_review(album_dir, needs_review_dir, err)
 
     return 1 if failures else 0
