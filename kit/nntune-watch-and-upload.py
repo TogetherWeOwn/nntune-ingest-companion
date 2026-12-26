@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
+PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MODE = "mode.json"
@@ -52,14 +53,16 @@ validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(validate_flac)
 
 
-def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
+def folder_is_settled(
+    folder: Path, settle_seconds: float, ignore_partial_manifest: bool = False
+) -> bool:
     def snapshot() -> Dict[Path, Tuple[float, int]]:
         # A stopped validator can leave a part of a manifest. That is no change by someone.
-        own = f".{MANIFEST}."
         files = (
             (p, p.stat())
             for p in folder.rglob("*")
-            if p.is_file() and not p.name.startswith(own)
+            if p.is_file()
+            and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
         )
         return {p: (info.st_mtime, info.st_size) for p, info in files}
 
@@ -916,7 +919,9 @@ def invalid_albums(
         if not set(folder.parents).isdisjoint(waiting):
             continue
         # It can have gone to review with the folder above it.
-        if folder.is_dir() and folder_is_settled(folder, settle_seconds):
+        if folder.is_dir() and folder_is_settled(
+            folder, settle_seconds, ignore_partial_manifest=True
+        ):
             error = run_validator(folder, validator_path)
             if error:
                 yield folder, error

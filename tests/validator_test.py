@@ -1880,6 +1880,26 @@ class WatcherTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
 
+    def test_tracks_with_a_manifest_prefix_still_wait_before_import_or_validation(self):
+        source = self.two_tracks()
+        for place in (self.inbox, self.ready):
+            self.empty()
+            album = place / "Album"
+            album.mkdir()
+            first = album / ".nntune-manifest.json.1.flac"
+            shutil.copy(source / "1.flac", first)  # Fresh mtime.
+            with self.subTest(place=place.name):
+                self.run_pass()
+                self.assertEqual(self.published(), [])
+                self.assertEqual(list(self.review.iterdir()), [])
+                if place == self.inbox:
+                    self.assertTrue(first.is_file())
+                shutil.copy2(source / "2.flac", album / "2.flac")
+                os.utime(first, (1, 1))
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(list(self.review.iterdir()), [])
+
     def test_an_interrupted_validation_never_leaves_a_partial_manifest(self):
         # Runs the real validator, but stops it and the watcher halfway through a write.
         stopped = self.data.parent / "stopped.py"
