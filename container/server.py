@@ -63,7 +63,7 @@ class Batch:
     path: Path
     tracks: dict[int, Track] = field(default_factory=dict)
     total: int = 0
-    deadline: float = 0
+    deadline: float | None = None
 
 
 class Scratch:
@@ -114,8 +114,7 @@ class Scratch:
             self.timer = None
         if self.batch:
             shutil.rmtree(self.batch.path)
-            # Until a chunk is accepted, the client can still resend the first one.
-            if self.batch.deadline:
+            if self.batch.deadline is not None:
                 self.closed.append(self.batch.key)
             self.batch = None
 
@@ -129,8 +128,9 @@ class Scratch:
             self.closed.append(key)
 
     def wipe_expired(self):
-        # The deadline is 0 until the first chunk is accepted.
-        if self.batch and time.monotonic() >= self.batch.deadline:
+        if self.batch and (
+            self.batch.deadline is None or time.monotonic() >= self.batch.deadline
+        ):
             self.wipe()
 
 
@@ -319,23 +319,23 @@ class Handler(BaseHTTPRequestHandler):
                 409, "chunk_conflict", "The chunk does not match the staged track."
             )
 
-        duplicate = offset < track.received
-        if duplicate and track.chunks.get(offset) != expected:
-            raise ApiError(
-                409,
-                "chunk_conflict",
-                "The retried chunk differs from the staged chunk.",
-            )
-        path = batch.path / f"{index:03}.flac"
-        with path.open("ab") as output:
-            try:
-                self.read_chunk(length, expected, None if duplicate else output)
-                if not duplicate:
+        if offset < track.received:
+            if track.chunks.get(offset) != expected:
+                raise ApiError(
+                    409,
+                    "chunk_conflict",
+                    "The retried chunk differs from the staged chunk.",
+                )
+            self.read_chunk(length, expected, None)
+        else:
+            path = batch.path / f"{index:03}.flac"
+            with path.open("ab") as output:
+                try:
+                    self.read_chunk(length, expected, output)
                     track.chunks[offset] = expected
                     track.received += length
-            finally:
-                # An interrupted chunk leaves no bytes behind, even if nobody retries.
-                output.truncate(track.received)
+                finally:
+                    output.truncate(track.received)
         scratch.refresh()
         self.json_response(200, received=track.received)
 
