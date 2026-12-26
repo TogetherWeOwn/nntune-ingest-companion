@@ -70,6 +70,7 @@ Do not rely on this folder for matching yet. In tests with beets 2.15.0 and the 
 - **An AcoustID key does not fix it.** AcoustID can identify the audio, but beets needs its `musicbrainz` plugin to find the album, and the shipped `plugins:` list does not have it. `.nntune-reason.txt` still names a missing key as a possible cause.
 - **Adding the plugin is not enough.** `chroma` then counts as a second metadata source. In the tests, beets added a penalty for that, and some albums whose tags all matched scored over the limit of 0.10 and went to review.
 - **beets adds no artwork.** It reads the `sources:` line of `fetchart` as one unknown name and does not load `fetchart`. Picard can embed the cover instead (Option A, step 4).
+- **Repeated titles** need tags that show where each track belongs, because beets can swap two tracks with one title. If `DISCNUMBER`, `TRACKNUMBER` or `MUSICBRAINZ_TRACKID` in your files disagree with beets, or fit more than one of those tracks, the album goes to `music/needs-review/` as you dropped it. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 
