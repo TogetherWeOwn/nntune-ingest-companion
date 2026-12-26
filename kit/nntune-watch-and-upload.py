@@ -53,20 +53,27 @@ spec.loader.exec_module(validate_flac)
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
-    def dates() -> Dict[Path, float]:
+    def snapshot() -> Dict[Path, Tuple[float, int]]:
         # A stopped validator can leave a part of a manifest. That is no change by someone.
-        files = (p for p in folder.rglob("*") if p.is_file())
         own = f".{MANIFEST}."
-        return {p: p.stat().st_mtime for p in files if not p.name.startswith(own)}
+        files = (
+            (p, p.stat())
+            for p in folder.rglob("*")
+            if p.is_file() and not p.name.startswith(own)
+        )
+        return {p: (info.st_mtime, info.st_size) for p, info in files}
 
-    now, before = time.time(), dates()
-    if any(0 <= now - date < settle_seconds for date in before.values()):
+    try:
+        now, before = time.time(), snapshot()
+        if any(0 <= now - date < settle_seconds for date, _ in before.values()):
+            return False
+        if all(date <= now for date, _ in before.values()):
+            return True
+        # A date ahead of this clock does not tell when a file changed, so look twice.
+        time.sleep(settle_seconds)
+        return snapshot() == before
+    except FileNotFoundError:
         return False
-    if all(date <= now for date in before.values()):
-        return True
-    # A date ahead of this clock does not tell when a file changed, so look twice.
-    time.sleep(settle_seconds)
-    return dates() == before
 
 
 @dataclass

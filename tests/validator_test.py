@@ -763,6 +763,40 @@ class WatcherTests(unittest.TestCase):
             self.run_pass()
         self.assertEqual(self.files(self.inbox), {"Album/01.flac": b"one"})
 
+    def test_a_growing_file_with_a_fixed_future_date_waits_then_imports(self):
+        os.environ["MATCH"] = "1"
+        source = self.data.parent / "Loose.flac"
+        self.flac(source, 3, "TITLE=Loose", "TRACKNUMBER=1")
+        data = source.read_bytes()
+        mid = len(data) // 2
+        self.assertGreater(mid, 64)
+        track = self.inbox / "Loose.flac"
+        future = (2**32, 2**32)
+
+        with track.open("wb") as writer:
+            writer.write(data[:64])
+            writer.flush()
+            os.utime(writer.fileno(), future)
+
+            def grow(_):
+                writer.write(data[64:mid])
+                writer.flush()
+                os.utime(writer.fileno(), future)
+
+            with mock.patch.object(watch.time, "sleep", grow):
+                self.run_pass()
+            self.assertEqual(self.published(), [])
+            self.assertEqual(list(self.review.iterdir()), [])
+
+            writer.write(data[mid:])
+            writer.flush()
+            os.utime(writer.fileno(), future)
+
+        self.run_pass(settle_seconds=0.1)
+        self.assertEqual(self.published(), [["Loose"]])
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(self.listed(self.inbox), [])
+
     def flac(self, path, sample, *tags):
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
