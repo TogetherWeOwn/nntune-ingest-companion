@@ -1,7 +1,7 @@
 SHELL := bash
 .DEFAULT_GOAL := check
 
-.PHONY: setup deps deps-fmt fmt fmt-check lint typecheck test build check check-changed staged
+.PHONY: setup deps deps-fmt fmt fmt-check lint typecheck test test-watcher build check check-changed staged
 
 setup: deps-fmt
 	npm ci
@@ -45,11 +45,15 @@ test:
 	docker build --target pqc-test --progress=plain .
 	docker build --target cover-test --progress=plain .
 
+# Needs only Python, so CI runs it in its own job without the audio tools.
+test-watcher:
+	python3 -I -S tests/watcher_test.py -v
+
 build:
 	npx --no-install wrangler deploy --dry-run --env staging
 	npx --no-install wrangler deploy --dry-run --env production
 
-check: fmt-check lint typecheck test
+check: fmt-check lint typecheck test test-watcher
 
 check-changed:
 	bash scripts/check-changed.sh
