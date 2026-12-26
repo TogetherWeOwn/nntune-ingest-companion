@@ -435,7 +435,7 @@ def copy_folder(
             if ignore
             else set()
         )
-        os.mkdir(dst)
+        os.makedirs(dst)
         for child in children:
             if child.name in skipped:
                 continue
@@ -451,15 +451,16 @@ def copy_folder(
 
     if size > shutil.disk_usage(disk).free:
         raise full
+    root = copy if copy.parent.exists() else copy.parent
     try:
         copy_dir(source, copy)
     except OSError as error:
-        delete_copy(copy)
+        delete_copy(root)
         if is_full(error):
             raise full from error
         raise
     except BaseException:
-        delete_copy(copy)
+        delete_copy(root)
         raise
 
 
@@ -825,7 +826,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         (work.folder / "files.json").write_text(json.dumps(files))
     except OSError as error:
         if is_full(error):
-            delete_copy(source)
+            delete_copy(work.away / "source")
             raise
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:

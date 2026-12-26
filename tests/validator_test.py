@@ -603,7 +603,8 @@ class WatcherTests(unittest.TestCase):
         self.separate_mounts = False
         for case, parts, once in (
             ("import-source-mkdir", ("source",), True),
-            ("import-nested-mkdir", ("source", "extras"), False),
+            ("import-album-mkdir", ("source", "Big"), True),
+            ("import-nested-mkdir", ("source", "Big", "extras"), False),
         ):
             big, small = self.drop(*albums)
             remaining = [1]
