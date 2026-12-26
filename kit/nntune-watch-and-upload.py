@@ -53,17 +53,21 @@ spec.loader.exec_module(validate_flac)
 
 
 def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
-    def dates() -> Dict[Path, float]:
-        return {p: p.stat().st_mtime for p in folder.rglob("*") if p.is_file()}
+    def snapshot() -> Dict[Path, Tuple[float, int]]:
+        files = ((p, p.stat()) for p in folder.rglob("*") if p.is_file())
+        return {p: (info.st_mtime, info.st_size) for p, info in files}
 
-    now, before = time.time(), dates()
-    if any(0 <= now - date < settle_seconds for date in before.values()):
+    try:
+        now, before = time.time(), snapshot()
+        if any(0 <= now - date < settle_seconds for date, _ in before.values()):
+            return False
+        if all(date <= now for date, _ in before.values()):
+            return True
+        # A date ahead of this clock does not tell when a file changed, so look twice.
+        time.sleep(settle_seconds)
+        return snapshot() == before
+    except FileNotFoundError:
         return False
-    if all(date <= now for date in before.values()):
-        return True
-    # A date ahead of this clock does not tell when a file changed, so look twice.
-    time.sleep(settle_seconds)
-    return dates() == before
 
 
 @dataclass
