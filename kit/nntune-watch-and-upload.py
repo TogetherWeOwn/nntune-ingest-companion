@@ -28,6 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
+PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MODE = "mode.json"
@@ -53,9 +54,23 @@ validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(validate_flac)
 
 
-def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
+def folder_is_settled(
+    folder: Path,
+    settle_seconds: float,
+    ignore_partial_manifest: bool = False,
+    excluded: Iterable[Path] = (),
+) -> bool:
+    skip = set(excluded)
+
     def snapshot() -> Dict[Path, Tuple[float, int]]:
-        files = ((p, p.stat()) for p in folder.rglob("*") if p.is_file())
+        # A stopped validator can leave a part of a manifest. That is no change by someone.
+        files = (
+            (p, p.stat())
+            for p in folder.rglob("*")
+            if p.is_file()
+            and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
+            and (not skip or skip.isdisjoint(p.parents))
+        )
         return {p: (info.st_mtime, info.st_size) for p, info in files}
 
     try:
@@ -1223,19 +1238,37 @@ def run_validator(
 
 
 def invalid_albums(
-    root: Path, validator_path: Path, waiting: Iterable[Path] = ()
+    root: Path,
+    validator_path: Path,
+    waiting: Iterable[Path] = (),
+    settle_seconds: float = 0,
 ) -> Iterator[Tuple[Path, str]]:
     """Validate each folder that has no manifest yet. List the ones that fail, and why.
 
     Skip the folders in waiting. An album or a copy in those belongs to unfinished work.
+    Skip a folder that someone is still writing too. A manifest of the first tracks would
+    stay, because the watcher does not look at an album again once it has one.
     """
+    waiting_set = waiting if isinstance(waiting, set) else set(waiting)
+    deferred: Set[Path] = set()
     for folder in sorted({track.parent for track in unpublished(root)}):
-        if not {folder, *folder.parents}.isdisjoint(waiting):
+        skip = waiting_set | deferred
+        if not {folder, *folder.parents}.isdisjoint(skip):
             continue
-        if folder.is_dir():  # It can have gone to review with the folder above it.
-            error = run_validator(folder, validator_path, waiting=waiting)
-            if error:
-                yield folder, error
+        if not folder.is_dir():  # It can have gone to review with the folder above it.
+            continue
+        if folder == root:
+            # ready/ holds albums; loose tracks here must not be validated as one.
+            yield folder, "loose files are not in an album folder"
+            continue
+        if not folder_is_settled(
+            folder, settle_seconds, ignore_partial_manifest=True, excluded=skip
+        ):
+            deferred.add(folder)  # Nested tracks wait with their album.
+            continue
+        error = run_validator(folder, validator_path, waiting=skip)
+        if error:
+            yield folder, error
 
 
 def process_once(
@@ -1325,7 +1358,9 @@ def process_once(
 
     unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
-    for album_dir, err in invalid_albums(ready_dir, validator_path, waiting):
+    for album_dir, err in invalid_albums(
+        ready_dir, validator_path, waiting, settle_seconds
+    ):
         failures += 1
         if album_dir == ready_dir:
             # This folder holds the other albums, and under Docker it is a mount.
