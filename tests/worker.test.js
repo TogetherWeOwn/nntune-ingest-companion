@@ -412,6 +412,7 @@ test("Only the first chunk of the first track qualifies for a cold start", () =>
       headers: { "X-Chunk-Offset": offset },
     });
   assert.equal(isInitialChunk(makeRequest(chunk, "0")), true);
+  assert.equal(isInitialChunk(makeRequest(chunk, "1")), false);
   assert.equal(isInitialChunk(makeRequest(chunk, "33554432")), false);
   assert.equal(
     isInitialChunk(makeRequest(chunk.replace(/0$/, "1"), "0")),

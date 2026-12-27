@@ -229,7 +229,7 @@ class WatcherTests(unittest.TestCase):
             path.write_bytes(content)
             os.utime(path, (1, 1))
 
-    def run_pass(self, settle_seconds=5, validator=validator):
+    def run_pass(self, settle_seconds=5, validator=validator, skip_beets=False):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.status = watch.process_once(
                 self.inbox,
@@ -237,7 +237,7 @@ class WatcherTests(unittest.TestCase):
                 self.review,
                 watch.DEFAULT_BEETS_CONFIG,
                 validator,
-                skip_beets=False,
+                skip_beets=skip_beets,
                 settle_seconds=settle_seconds,
             )
         return out.getvalue()
@@ -933,6 +933,62 @@ class WatcherTests(unittest.TestCase):
                     watch.main()
             self.assertEqual((self.review / "Album" / "01.flac").exists(), moved)
 
+    def test_files_with_a_date_ahead_of_the_clock_are_imported(self):
+        os.environ["MATCH"] = "1"
+        shutil.copytree(self.two_tracks(), self.inbox / "Album")
+        self.flac(self.inbox / "Loose.flac", 3, "TITLE=Loose", "TRACKNUMBER=1")
+        for track in (self.inbox / "Album" / "2.flac", self.inbox / "Loose.flac"):
+            os.utime(track, (2**32, 2**32))
+        self.run_pass(settle_seconds=0.1)
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"], ["Loose"]])
+        self.assertEqual(self.listed(self.inbox), [])
+
+    def test_a_file_that_is_written_with_a_date_ahead_of_the_clock_waits(self):
+        track = self.inbox / "Album" / "01.flac"
+        self.put({track: b"one"})
+        os.utime(track, (2**32, 2**32))
+
+        def write_on(_):
+            os.utime(track, (2**32 + 1, 2**32 + 1))
+
+        with mock.patch.object(watch.time, "sleep", write_on):
+            self.run_pass()
+        self.assertEqual(self.files(self.inbox), {"Album/01.flac": b"one"})
+
+    def test_a_growing_file_with_a_fixed_future_date_waits_then_imports(self):
+        os.environ["MATCH"] = "1"
+        source = self.data.parent / "Loose.flac"
+        self.flac(source, 3, "TITLE=Loose", "TRACKNUMBER=1")
+        data = source.read_bytes()
+        mid = len(data) // 2
+        self.assertGreater(mid, 64)
+        track = self.inbox / "Loose.flac"
+        future = (2**32, 2**32)
+
+        with track.open("wb") as writer:
+            writer.write(data[:64])
+            writer.flush()
+            os.utime(writer.fileno(), future)
+
+            def grow(_):
+                writer.write(data[64:mid])
+                writer.flush()
+                os.utime(writer.fileno(), future)
+
+            with mock.patch.object(watch.time, "sleep", grow):
+                self.run_pass()
+            self.assertEqual(self.published(), [])
+            self.assertEqual(list(self.review.iterdir()), [])
+
+            writer.write(data[mid:])
+            writer.flush()
+            os.utime(writer.fileno(), future)
+
+        self.run_pass(settle_seconds=0.1)
+        self.assertEqual(self.published(), [["Loose"]])
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(self.listed(self.inbox), [])
+
     def flac(self, path, sample, *tags):
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = "--force-raw-format --endian=little --sign=signed --channels=1 --bps=16"
@@ -953,6 +1009,15 @@ class WatcherTests(unittest.TestCase):
         for number in (1, 2):
             tags = (f"TRACKNUMBER={number}", f"TITLE={title} {number}")
             self.flac(source / f"{number}.flac", sample + number, *tags)
+        return source
+
+    def repeated_track(self):
+        """Tracks 1 and 3 have the same audio, so only their tags tell them apart."""
+        os.environ["MATCH"] = "1"
+        source = self.data.parent / "source"
+        for number, sample in ((1, 1), (2, 2), (3, 1)):
+            path = source / f"{number}.flac"
+            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
         return source
 
     def track(self, path):
@@ -999,12 +1064,7 @@ class WatcherTests(unittest.TestCase):
         return os.waitpid(child, 0)[1]
 
     def test_an_interrupted_import_is_never_published_in_part(self):
-        # Tracks 1 and 3 have the same audio, so only their tags tell them apart.
-        source = self.data.parent / "source"
-        for number, sample in ((1, 1), (2, 2), (3, 1)):
-            path = source / f"{number}.flac"
-            self.flac(path, sample, f"TRACKNUMBER={number}", f"TITLE=Echo {number}")
-        os.environ["MATCH"] = "1"
+        source = self.repeated_track()
 
         def stop_import(after):
             self.empty()
@@ -1029,6 +1089,221 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(self.listed(self.inbox), [])
                     self.assertEqual(self.listed(self.review), [])
                 step += 1 if after == "2" else 1000  # What moved does not matter.
+
+    def stopped_at(self, event, name, size=None):
+        """Run one pass in a child process that is killed just before an event.
+
+        With a size, it is killed later, once it wrote that many bytes to one file.
+        """
+
+        def stop(now, args):
+            if now != event or not any(str(arg).endswith(name) for arg in args):
+                return
+            if size is None:
+                os.kill(os.getpid(), signal.SIGKILL)
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it.
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        child = os.fork()
+        if not child:
+            try:
+                sys.addaudithook(stop)
+                self.run_pass()
+            finally:
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        self.assertEqual(code, -(signal.SIGKILL if size is None else signal.SIGXFSZ))
+
+    # Where the watcher can stop once beets is done.
+    before_copy = ("shutil.copyfile", "library.db")
+    before_mode = ("shutil.copymode", "library.db")
+    before_check = ("sqlite3.connect", "library.db?immutable=1")
+    before_rename = ("os.rename", "importing")
+
+    def test_a_completed_import_is_published_after_a_stop_without_another_one(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)  # With it, beets skips a second import.
+        source = self.repeated_track()
+        want = ["Echo 1", "Echo 2", "Echo 3"]
+        for stop, lost, skip_beets, self.separate_mounts in itertools.product(
+            (self.before_mode, self.before_check, self.before_rename),
+            (False, True),
+            (False, True),
+            (True, False),
+        ):
+            # Also stop the second pass at each step. Once is enough for that.
+            twice = stop == self.before_mode and not lost and not skip_beets
+            for again in itertools.count():
+                self.empty()
+                history.unlink(missing_ok=True)
+                shutil.copytree(source, self.inbox / "Album")
+                self.stopped_at(*stop)
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                if lost:
+                    history.unlink()
+                killed = again and self.killed_before_change(again)
+                with self.subTest(
+                    stop=stop,
+                    lost=lost,
+                    skip_beets=skip_beets,
+                    separate_mounts=self.separate_mounts,
+                    again=again,
+                ):
+                    said = self.run_pass(skip_beets=skip_beets)
+                    self.assertNotIn("Processing", said)
+                    self.assertEqual(self.published(), [want])
+                    self.assertEqual(self.entries(), {title: [title] for title in want})
+                    self.assertEqual(self.albums(self.ready), self.albums(source))
+                    self.assertEqual(self.originals(), [self.files(source)])
+                    self.assertEqual(len(self.found("*.flac*")), 3)
+                    self.assertEqual(self.listed(self.inbox), [])
+                    self.assertEqual(self.listed(self.review), [])
+                    self.assertEqual(self.run_pass(), "")
+                    self.assertEqual(history.exists(), not lost)  # No second import.
+                if not twice or again and not killed:
+                    break
+
+    def test_an_import_that_is_not_proven_complete_goes_to_review_whole(self):
+        os.environ["HISTORY"] = str(self.data.parent / "history")
+        source = self.repeated_track()
+        other = self.data.parent / "other.flac"
+        self.flac(other, 9, "TRACKNUMBER=2", "TITLE=Echo 2")
+        run = subprocess.run
+
+        def one(pattern):
+            (path,) = self.data.rglob(pattern)
+            return path
+
+        def cut(size):
+            """Stop the copy of the library itself, after a part of it."""
+            return lambda: self.stopped_at(*self.before_copy, size=size)
+
+        def then(change):
+            def stop_and_change():
+                self.stopped_at(*self.before_rename)
+                change()
+
+            return stop_and_change
+
+        def other_audio():
+            """Let beets itself leave another recording than it got."""
+
+            def run_and_change(command, **options):
+                result = run(command, **options)
+                if "import" in command:
+                    shutil.copy(other, one("importing/**/2.flac"))
+                return result
+
+            with mock.patch.object(subprocess, "run", run_and_change):
+                self.stopped_at(*self.before_rename)
+
+        def older_library():
+            """Stop the second import inside beets. The library is of the first one."""
+            self.stopped_at(*self.before_rename)
+            track = one(".nntune-import-*-album/2.flac")
+            run(["metaflac", "--set-tag=TITLE=New", track], check=True)
+            os.utime(track, (1, 1))
+            Path(os.environ["HISTORY"]).unlink()
+            self.assertEqual(self.pass_that_stops("3"), signal.SIGKILL)
+            self.assertEqual(len(list(self.data.rglob("importing/**/*.flac"))), 3)
+
+        def restart():
+            """Stop the next pass too, while it deletes the copies to start again."""
+            self.put({one("importing/Alice/Album") / "cover.jpg": b"old"})
+            track = one(".nntune-import-*-album/2.flac")
+            before = track.read_bytes()
+            self.put({track: other.read_bytes()})
+            self.stopped_at("os.remove", "3.flac")
+            self.assertEqual(self.found("importing/**/cover.jpg"), [])
+            self.put({track: before})
+
+        def spoil_library():
+            """Cause a fault that SQLite reports only when it is asked to look for one."""
+            with one(".nntune-import-*/library.db").open("r+b") as library:
+                library.seek(36)  # How many pages are free.
+                library.write(bytes([0, 0, 0, 5]))
+
+        self.empty()
+        shutil.copytree(source, self.inbox / "Album")
+        self.stopped_at(*self.before_rename)
+        whole = one(".nntune-import-*/library.db").stat().st_size
+        taken = ".nntune-import-*-album"
+        sizes = (0, 1, 100, 4096, whole // 2, whole - 4096, whole - 1)
+        cases = {f"the first {size} bytes": cut(size) for size in sizes}
+        cases |= {
+            "no library": lambda: self.stopped_at(*self.before_copy),
+            "a spoiled library": then(spoil_library),
+            "the library of an older import": older_library,
+            "copies that are deleted in part": then(restart),
+            "a track that beets changed": other_audio,
+            "another track": then(
+                lambda: shutil.copy(other, one("importing/**/2.flac"))
+            ),
+            "one recording too often": then(
+                lambda: shutil.copy(source / "1.flac", one("importing/**/2.flac"))
+            ),
+            "a track that is gone": then(lambda: one("importing/**/3.flac").unlink()),
+            "a track with another name": then(
+                lambda: one("importing/**/3.flac").rename(
+                    one("importing/Alice/Album") / "4.flac"
+                )
+            ),
+            "a changed original": then(
+                lambda: shutil.copy2(other, one(f"{taken}/2.flac"))
+            ),
+            "a new file in the original": then(
+                lambda: shutil.copy2(other, one(taken) / "4.flac")
+            ),
+            "a file less in the original": then(
+                lambda: one(f"{taken}/2.flac").unlink()
+            ),
+            "another cover in the original": then(
+                lambda: self.put({one(f"{taken}/cover.jpg"): b"new"})
+            ),
+        }
+        for (case, stop), self.separate_mounts in itertools.product(
+            cases.items(), (True, False)
+        ):
+            self.empty()
+            Path(os.environ["HISTORY"]).unlink(missing_ok=True)
+            shutil.copytree(source, self.inbox / "Album")
+            self.put({self.inbox / "Album" / "cover.jpg": b"old"})
+            with self.subTest(case, separate_mounts=self.separate_mounts):
+                stop()
+                files = self.files(one(taken))
+                self.assertIn("Processing Album", self.run_pass())
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                self.assertEqual(self.files(self.review), self.under("Album", files))
+                # On one mount, the album itself moves.
+                aside = [files] if self.separate_mounts else []
+                self.assertEqual(self.originals(), aside)
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assertEqual(self.run_pass(), "")
+
+    def under(self, folder, files):
+        return {f"{folder}/{name}": files[name] for name in files}
+
+    def test_an_album_dropped_after_a_completed_import_stays_apart(self):
+        os.environ["HISTORY"] = str(self.data.parent / "history")
+        first, second = self.two_tracks(), self.two_tracks("Other", sample=4)
+        for self.separate_mounts in (True, False):
+            self.empty()
+            Path(os.environ["HISTORY"]).unlink(missing_ok=True)
+            shutil.copytree(first, self.inbox / "Album")
+            self.stopped_at(*self.before_rename)
+            shutil.copytree(second, self.inbox / "Album")
+            with self.subTest(separate_mounts=self.separate_mounts):
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(self.albums(self.ready), self.albums(first))
+                # beets remembers the name, so it skips the second album as before.
+                want = self.under("Album", self.files(second))
+                self.assertEqual(self.files(self.review), want)
+                aside = [first, second] if self.separate_mounts else [first]
+                self.assertCountEqual(self.originals(), map(self.files, aside))
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assertEqual(self.run_pass(), "")
 
     def albums(self, root, originals=False):
         """Every folder under root that has tracks, as the tracks that it has.
@@ -1089,6 +1364,7 @@ class WatcherTests(unittest.TestCase):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
 
         def check(second):
+            passed = 0
             for restart in (1, 2):
                 self.run_pass(settle_seconds=0)
                 with self.subTest(restart=restart):
@@ -1098,6 +1374,8 @@ class WatcherTests(unittest.TestCase):
                     self.assertEqual(kept, sorted(want))
                     self.check_published()
                     self.assertEqual(self.listed(self.inbox), [])
+                    passed += 1
+            return passed == 2
 
         def stop_and_drop(after, second):
             self.empty()
@@ -1111,12 +1389,13 @@ class WatcherTests(unittest.TestCase):
                     stop_and_drop(after, second)
                     check(second)
 
-        step, killed = 1, True
-        while killed:
+        step, more = 1, True
+        while more:
+            more = False
             with self.subTest("stopped again", step=step):
                 stop_and_drop("3", drops[0])
                 killed = self.killed_before_change(step)
-                check(drops[0])
+                more = check(drops[0]) and killed
             step += 9  # Other tests stop at every step.
 
     def test_each_library_entry_leads_to_its_own_recording(self):
@@ -1173,6 +1452,118 @@ class WatcherTests(unittest.TestCase):
         reason = (album / ".nntune-reason.txt").read_text()
         self.assertIn("NNTune validation failed", reason)
         self.assertEqual((self.files(self.ready), self.entries()), ({}, {}))
+
+    def drop_repeated(self, dropped, placed):
+        """Drop tracks with other audio each, and say which tags beets gives them."""
+        self.empty()
+        for number, tags in enumerate(dropped, 1):
+            tags = [f"{name}={value}" for name, value in tags.items()]
+            self.flac(self.inbox / "Album" / f"{number}.flac", number, *tags)
+        os.environ.update(MATCH="1", PLACES=json.dumps(placed))
+        return self.files(self.inbox / "Album")
+
+    def place(self, disc=None, track=None, title="Echo", recording=None):
+        names = ("DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_TRACKID")
+        ids = {n: f"12345678-cccc-4444-8888-12345678901{n}" for n in (1, 2)}
+        values = (disc, track, title, ids.get(recording))
+        return {name: str(value) for name, value in zip(names, values) if value}
+
+    def test_repeated_titles_that_can_have_swapped_places_go_to_review(self):
+        place = self.place
+        right = [place(1, 1), place(2, 1)]
+        ids = [place(1, 1, recording=1), place(2, 1, recording=2)]
+        untitled = [place(title="Untitled"), place(title="Untitled")]
+        for name, dropped, placed in (
+            ("both discs swapped", right, right[::-1]),
+            ("no disc", [place(track=1)] * 2, right),
+            ("no position", [place()] * 2, right),
+            ("a position that is no number", [place(track="A1")] * 2, right),
+            ("no title or position", [{}, {}], right),
+            (
+                "only the dropped titles repeat",
+                untitled,
+                [place(1, 1, "A"), place(1, 2, "B")],
+            ),
+            ("tracks swapped", [place(1, 1), place(1, 2)], [place(1, 2), place(1, 1)]),
+            (
+                "recordings swapped",
+                ids,
+                [place(1, 1, recording=2), place(2, 1, recording=1)],
+            ),
+            ("one of three", [*right, place(track=1)], [*right, place(3, 1)]),
+            ("other case", right, [place(2, 1, "ECHO"), place(1, 1)]),
+        ):
+            files = self.drop_repeated(dropped, placed)
+            with self.subTest(name):
+                for _ in range(2):
+                    self.run_pass(settle_seconds=0)
+                    (album,) = self.listed(self.review)
+                    self.assertEqual(self.files(album), files)
+                    reason = (album / ".nntune-reason.txt").read_text()
+                    self.assertIn("repeated titles", reason)
+                    self.assertIn(f'"{placed[0]["TITLE"]}" as disc', reason)
+                    self.assertEqual((self.published(), self.entries()), ([], {}))
+                    self.assertEqual(self.listed(self.inbox), [])
+
+    def test_repeated_titles_with_a_sure_place_are_published(self):
+        place = self.place
+        right = [place(1, 1), place(2, 1)]
+        ids = [place(1, 1, recording=1), place(2, 1, recording=2)]
+        for name, dropped, placed in (
+            ("whole positions", right, right),
+            (
+                "one disc without its number",
+                [place(track=1), place(track=2)],
+                [place(1, 1), place(1, 2)],
+            ),
+            (
+                "another track number on each disc",
+                [place(track=1), place(track=1, title="B"), place(track=2)],
+                [place(1, 1), place(2, 1, "B"), place(2, 2)],
+            ),
+            ("only recordings", [place(recording=1), place(recording=2)], ids),
+            (
+                "titles that do not repeat",
+                [{}, {}],
+                [place(1, 1, "A"), place(1, 2, "B")],
+            ),
+        ):
+            files = self.drop_repeated(dropped, placed)
+            with self.subTest(name):
+                self.run_pass(settle_seconds=0)
+                self.assertEqual(self.listed(self.review), [])
+                self.assertEqual(len(self.published()), 1)
+                self.assertEqual(self.originals(), [files])
+
+    def test_a_title_can_be_at_the_same_place_on_two_albums(self):
+        ids = [f"12345678-aaaa-4444-8888-12345678901{n}" for n in (1, 2)]
+        tags = [{**self.place(1, 1), "MUSICBRAINZ_ALBUMID": id} for id in ids]
+        self.drop_repeated(tags, [])
+        albums = watch.placed_tracks(self.inbox / "Album")
+        self.assertEqual(len(albums), 2)
+        self.assertEqual(watch.unsure_titles(albums, albums), "")
+
+    def test_tracks_with_the_same_audio_can_trade_places(self):
+        self.drop_repeated([self.place()], [])
+        shutil.copy2(self.inbox / "Album" / "1.flac", self.inbox / "Album" / "2.flac")
+        os.environ["PLACES"] = json.dumps([self.place(1, 1), self.place(2, 1)])
+        self.run_pass(settle_seconds=0)
+        self.assertEqual(self.published(), [["Echo", "Echo"]])
+
+    def test_a_kill_at_any_step_never_publishes_swapped_titles(self):
+        right = [self.place(1, 1), self.place(2, 1)]
+        step, killed = 1, True
+        while killed:
+            files = self.drop_repeated(right, right[::-1])
+            killed = self.killed_before_change(step)
+            with self.subTest(step=step):
+                self.assertEqual(self.published(), [])
+                self.run_pass(settle_seconds=0)
+                self.assertEqual((self.published(), self.entries()), ([], {}))
+                (album,) = self.listed(self.review)
+                self.assertEqual(self.files(album), files)
+                self.assertEqual(self.listed(self.inbox), [])
+            step += 1
 
     def test_entries_that_a_stop_left_for_files_in_the_inbox_are_replaced(self):
         shutil.copytree(self.two_tracks(), self.inbox / "Album")
@@ -2020,6 +2411,27 @@ class WatcherTests(unittest.TestCase):
         links = {os.readlink(path) for path in self.review.glob("*/cover.jpg")}
         self.assertEqual(links, {"missing-0", "missing-1", "missing-2"})
 
+    def test_a_name_that_is_not_utf8_never_stops_the_other_albums(self):
+        name = os.fsdecode(b"Bj\xf6rk")
+        command = [sys.executable, watcher, "--once", "--data-dir", self.data]
+        # How Python prints such a name: not at all in most locales, as raw bytes in C.UTF-8.
+        for errors in ("strict", "surrogateescape"):
+            self.empty()
+            dropped = {self.inbox / f"A {name}" / "1.flac": b"one"}
+            self.put({**dropped, self.inbox / "B" / "1.flac": b"two"})
+            self.flac(self.ready / "A" / f"{name}.flac", 0)  # Without a title.
+            album = self.valid_album()
+            env = {**os.environ, "PYTHONIOENCODING": f"utf-8:{errors}"}
+            with self.subTest(errors=errors):
+                for code in (1, 0):  # Only the first pass finds an album that fails.
+                    done = subprocess.run(command, capture_output=True, env=env)
+                    self.assertEqual((done.returncode, done.stderr), (code, b""))
+                review = {path.name for path in self.listed(self.review)}
+                self.assertEqual(review, {f"A {name}", "B", "A"})
+                self.assertTrue((album / "nntune-manifest.json").is_file())
+                reason = (self.review / "A" / ".nntune-reason.txt").read_text()
+                self.assertIn("[FAIL] Bj\\udcf6rk.flac: Missing required tag", reason)
+
     def test_the_longest_folder_name_can_be_moved_to_review(self):
         name = "\u97f3" * 85  # 255 bytes, the limit on Linux
         for content in (b"one", b"two"):
@@ -2201,6 +2613,370 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(flac.parse_position("1/2147483647"), 1)
         for value in ("0", "2147483648", "1/2147483648", "²", "１", "2/1", "1/2/3"):
             self.assertIsNone(flac.parse_position(value))
+
+
+class SyntheticMetadataValidatorTests(unittest.TestCase):
+    mb_album_one = "11111111-aaaa-4444-8888-555555555555"
+    mb_album_two = "22222222-aaaa-4444-8888-555555555555"
+    mb_track_one = "33333333-aaaa-4444-8888-555555555555"
+    mb_track_two = "44444444-aaaa-4444-8888-555555555555"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def flac_bytes(self, comments, *, vendor=b"synthetic"):
+        rate, channels, bps, samples = 44100, 1, 16, 44100
+        packed = (rate << 44) | ((channels - 1) << 41) | ((bps - 1) << 36) | samples
+        streaminfo = struct.pack(
+            ">HH3s3sQ16s",
+            4096,
+            4096,
+            b"\x00\x00\x00",
+            b"\x00\x00\x00",
+            packed,
+            b"\x00" * 16,
+        )
+        block = bytearray()
+        block += struct.pack("<I", len(vendor)) + vendor
+        block += struct.pack("<I", len(comments))
+        for item in comments:
+            raw = item.encode("utf-8") if isinstance(item, str) else item
+            block += struct.pack("<I", len(raw)) + raw
+        stream_header = bytes([0x00, 0, 0, len(streaminfo)])
+        size = len(block)
+        comment_header = bytes(
+            [0x84, (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF]
+        )
+        return b"fLaC" + stream_header + streaminfo + comment_header + bytes(block)
+
+    def write_track(
+        self,
+        folder,
+        name,
+        extra=(),
+        *,
+        track="1",
+        disc=None,
+        include_defaults=True,
+        vendor=b"synthetic",
+    ):
+        comments = []
+        if include_defaults:
+            comments.extend(["ALBUM=Test", "TITLE=Track", "ARTIST=Alice"])
+            if track is not None:
+                comments.append(f"TRACKNUMBER={track}")
+            if disc is not None:
+                comments.append(f"DISCNUMBER={disc}")
+        comments.extend(extra)
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.flac_bytes(comments, vendor=vendor))
+        return path
+
+    def album(self, name):
+        folder = self.root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_invalid_utf8_track_fails_alone_without_false_album_numbering_errors(self):
+        mixed = self.album("mixed-comment-utf8")
+        self.write_track(mixed, "01.flac", track="1/2", disc="1/2")
+        self.write_track(mixed, "02.flac", track="2/2", disc="1/2")
+        bad = self.write_track(
+            mixed,
+            "03.flac",
+            extra=[b"TITLE=Bad\xff", "ALBUM=Test", "ARTIST=Alice", "TRACKNUMBER=1"],
+            include_defaults=False,
+        )
+        reports, album_errors = flac.validate_album_directory(mixed, False, True)
+        self.assertEqual(album_errors, [])
+        by_path = {report.path: report for report in reports}
+        self.assertEqual(by_path[mixed / "01.flac"].errors, [])
+        self.assertEqual(by_path[mixed / "02.flac"].errors, [])
+        self.assertEqual(
+            by_path[bad].errors, ["Tags are not valid UTF-8, so they can't be read"]
+        )
+
+        cli = subprocess.run(
+            [sys.executable, str(validator), "--skip-audio-test", str(mixed)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli.returncode, 1)
+        self.assertIn("[FAIL] 03.flac: Tags are not valid UTF-8", cli.stderr)
+        self.assertNotIn("[FAIL] Album:", cli.stderr)
+        self.assertFalse((mixed / "nntune-manifest.json").exists())
+
+        vendor_bad = self.album("mixed-vendor-utf8")
+        self.write_track(vendor_bad, "01.flac", track="1", disc="1")
+        bad_vendor = self.write_track(
+            vendor_bad, "02.flac", track="2", disc="1", vendor=b"bad\xffvendor"
+        )
+        reports, album_errors = flac.validate_album_directory(vendor_bad, False, True)
+        self.assertEqual(album_errors, [])
+        self.assertEqual(
+            next(r for r in reports if r.path == bad_vendor).errors,
+            ["Tags are not valid UTF-8, so they can't be read"],
+        )
+
+        mixed_inconsistent = self.album("mixed-with-real-inconsistent-disc")
+        self.write_track(mixed_inconsistent, "01.flac", track="1", disc="1")
+        self.write_track(mixed_inconsistent, "02.flac", track="2", disc=None)
+        bad_third = self.write_track(
+            mixed_inconsistent, "03.flac", extra=[b"\xff\xfe"], include_defaults=False
+        )
+        reports, album_errors = flac.validate_album_directory(
+            mixed_inconsistent, False, True
+        )
+        self.assertTrue(any("Inconsistent DISCNUMBER" in err for err in album_errors))
+        self.assertEqual(
+            next(r for r in reports if r.path == bad_third).errors,
+            ["Tags are not valid UTF-8, so they can't be read"],
+        )
+
+        track_gap = self.album("real-track-gap")
+        self.write_track(track_gap, "01.flac", track="1", disc="1")
+        self.write_track(track_gap, "02.flac", track="3", disc="1")
+        _, album_errors = flac.validate_album_directory(track_gap, False, True)
+        self.assertTrue(
+            any(
+                "Disc 1 track numbers must be contiguous" in err for err in album_errors
+            )
+        )
+
+        disc_gap = self.album("real-disc-gap")
+        self.write_track(disc_gap, "01.flac", track="1", disc="1")
+        self.write_track(disc_gap, "02.flac", track="1", disc="3")
+        _, album_errors = flac.validate_album_directory(disc_gap, False, True)
+        self.assertTrue(
+            any("Disc numbers must be contiguous" in err for err in album_errors)
+        )
+
+        valid = self.album("valid-multidisc")
+        self.write_track(valid, "01.flac", track="1/2", disc="1/2")
+        self.write_track(valid, "02.flac", track="2/2", disc="1/2")
+        self.write_track(valid, "03.flac", track="1/1", disc="2/2")
+        ok = subprocess.run(
+            [sys.executable, str(validator), "--skip-audio-test", str(valid)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        manifest = json.loads((valid / "nntune-manifest.json").read_text())
+        self.assertEqual(
+            [(t["disc_number"], t["track_number"]) for t in manifest["tracks"]],
+            [(1, 1), (1, 2), (2, 1)],
+        )
+
+        single_disc = self.album("valid-single-disc")
+        self.write_track(single_disc, "01.flac", track="1", disc=None)
+        self.write_track(single_disc, "02.flac", track="2", disc=None)
+        reports, album_errors = flac.validate_album_directory(single_disc, False, True)
+        self.assertEqual(album_errors, [])
+        self.assertEqual([r.errors for r in reports], [[], []])
+        single_manifest = flac.build_manifest(single_disc, reports)
+        self.assertEqual(
+            [(t["disc_number"], t["track_number"]) for t in single_manifest["tracks"]],
+            [(1, 1), (1, 2)],
+        )
+
+    def test_conflicting_or_invalid_singular_tags_are_not_reported_as_missing(self):
+        folder = self.album("singular-tags")
+        conflicting = self.write_track(
+            folder,
+            "conflict.flac",
+            extra=[
+                "ARTIST=Alice",
+                "TITLE=One",
+                "TITLE=Two",
+                "ALBUM=Album A",
+                "ALBUM=Album B",
+                "TRACKNUMBER=1",
+                "TRACKNUMBER=2",
+                f"MUSICBRAINZ_ALBUMID={self.mb_album_one}",
+                f"MUSICBRAINZ_ALBUMID={self.mb_album_two}",
+                f"MUSICBRAINZ_TRACKID={self.mb_track_one}",
+                f"MUSICBRAINZ_TRACKID={self.mb_track_two}",
+            ],
+            include_defaults=False,
+        )
+        report = flac.validate_track(conflicting, False, True)
+        for key in (
+            "TITLE",
+            "ALBUM",
+            "TRACKNUMBER",
+            "MUSICBRAINZ_ALBUMID",
+            "MUSICBRAINZ_TRACKID",
+        ):
+            self.assertIn(f"Conflicting values for singular tag '{key}'", report.errors)
+        self.assertFalse(any(err.startswith("Missing ") for err in report.errors))
+        self.assertFalse(any(warn.startswith("Missing ") for warn in report.warnings))
+
+        invalid = self.write_track(
+            folder,
+            "invalid.flac",
+            extra=[
+                "ARTIST=Alice",
+                "TITLE=   ",
+                "ALBUM=Bad\x00Album",
+                "TRACKNUMBER=",
+                "MUSICBRAINZ_ALBUMID=not-a-uuid",
+                "MUSICBRAINZ_TRACKID=not-a-uuid",
+            ],
+            include_defaults=False,
+        )
+        report = flac.validate_track(invalid, False, True)
+        for key in (
+            "TITLE",
+            "ALBUM",
+            "TRACKNUMBER",
+            "MUSICBRAINZ_ALBUMID",
+            "MUSICBRAINZ_TRACKID",
+        ):
+            self.assertIn(f"Invalid value for singular tag '{key}'", report.errors)
+        self.assertFalse(any(err.startswith("Missing ") for err in report.errors))
+        self.assertFalse(any(warn.startswith("Missing ") for warn in report.warnings))
+
+        absent = self.write_track(
+            folder, "absent.flac", extra=["ARTIST=Alice"], include_defaults=False
+        )
+        report = flac.validate_track(absent, False, True)
+        self.assertIn("Missing required tag 'TITLE'", report.errors)
+        self.assertIn("Missing required tag 'ALBUM'", report.errors)
+        self.assertIn("Missing TRACKNUMBER", report.errors)
+        self.assertTrue(
+            any("Missing MUSICBRAINZ_ALBUMID" in warn for warn in report.warnings)
+        )
+        self.assertTrue(
+            any("Missing MUSICBRAINZ_TRACKID" in warn for warn in report.warnings)
+        )
+
+    def test_conflicting_or_invalid_discnumber_causes_no_false_album_numbering_errors(
+        self,
+    ):
+        cases = (
+            (
+                "conflict",
+                ["DISCNUMBER=1", "DISCNUMBER=2"],
+                "Conflicting values for singular tag 'DISCNUMBER'",
+            ),
+            ("unparseable", ["DISCNUMBER=abc"], "Invalid DISCNUMBER: 'abc'"),
+            ("empty", ["DISCNUMBER="], "Invalid value for singular tag 'DISCNUMBER'"),
+        )
+        for name, extra, expected_error in cases:
+            with self.subTest(case=name):
+                folder = self.album(f"disc-{name}")
+                self.write_track(folder, "01.flac", track="1", disc="1")
+                bad = self.write_track(
+                    folder, "02.flac", extra=extra, track="2", disc=None
+                )
+                reports, album_errors = flac.validate_album_directory(
+                    folder, False, True
+                )
+                self.assertEqual(album_errors, [])
+                self.assertEqual(
+                    next(r for r in reports if r.path == bad).errors, [expected_error]
+                )
+
+        all_conflicting = self.album("all-conflicting-disc")
+        self.write_track(
+            all_conflicting,
+            "01.flac",
+            extra=["DISCNUMBER=1", "DISCNUMBER=2"],
+            track="1",
+            disc=None,
+        )
+        self.write_track(
+            all_conflicting,
+            "02.flac",
+            extra=["DISCNUMBER=2", "DISCNUMBER=3"],
+            track="1",
+            disc=None,
+        )
+        reports, album_errors = flac.validate_album_directory(
+            all_conflicting, False, True
+        )
+        self.assertEqual(album_errors, [])
+        for report in reports:
+            self.assertEqual(
+                report.errors, ["Conflicting values for singular tag 'DISCNUMBER'"]
+            )
+
+        control = self.album("conflicting-plus-real-inconsistent")
+        self.write_track(control, "01.flac", track="1", disc="1")
+        self.write_track(control, "02.flac", track="2", disc=None)
+        third = self.write_track(
+            control,
+            "03.flac",
+            extra=["DISCNUMBER=2", "DISCNUMBER=3"],
+            track="1",
+            disc=None,
+        )
+        reports, album_errors = flac.validate_album_directory(control, False, True)
+        self.assertTrue(any("Inconsistent DISCNUMBER" in err for err in album_errors))
+        self.assertEqual(
+            next(r for r in reports if r.path == third).errors,
+            ["Conflicting values for singular tag 'DISCNUMBER'"],
+        )
+
+    def test_failed_tag_deduplication_causes_no_false_album_numbering_errors(self):
+        folder = self.album("dedup-failure")
+        self.write_track(folder, "01.flac", track="1", disc="1")
+        failed = self.write_track(
+            folder, "02.flac", extra=["ARTIST=Alice"], track="2", disc="1"
+        )
+
+        def fail_second(path, raw_fields, normalized):
+            if path == failed:
+                raise OSError("disk full")
+            return []
+
+        with mock.patch.object(flac, "deduplicate_tags", side_effect=fail_second):
+            reports, album_errors = flac.validate_album_directory(folder, True, True)
+        self.assertEqual(album_errors, [])
+        by_path = {report.path: report for report in reports}
+        self.assertEqual(by_path[folder / "01.flac"].errors, [])
+        self.assertEqual(
+            by_path[failed].errors, ["Could not deduplicate tags: disk full"]
+        )
+
+    def test_album_disc_rules_hold_across_all_track_state_combinations(self):
+        variants = {
+            "disc_1": {"track": "1", "disc": "1"},
+            "disc_2": {"track": "1", "disc": "2"},
+            "no_disc": {"track": "1", "disc": None},
+            "unreadable": {"extra": [b"\xff\xfe"], "include_defaults": False},
+            "conflict_disc": {
+                "extra": ["DISCNUMBER=1", "DISCNUMBER=2"],
+                "track": "1",
+                "disc": None,
+            },
+            "bad_disc": {"extra": ["DISCNUMBER=0"], "track": "1", "disc": None},
+        }
+        unresolved = {"unreadable", "conflict_disc", "bad_disc"}
+        valid_discs = {"disc_1", "disc_2"}
+
+        for first, second in itertools.product(variants, repeat=2):
+            with self.subTest(first=first, second=second):
+                folder = self.album(f"combo-{first}-{second}")
+                self.write_track(folder, "01.flac", **variants[first])
+                self.write_track(folder, "02.flac", **variants[second])
+                _, album_errors = flac.validate_album_directory(folder, False, True)
+                pair = {first, second}
+                want_inconsistent = bool(pair & valid_discs) and "no_disc" in pair
+                self.assertEqual(
+                    any("Inconsistent DISCNUMBER" in err for err in album_errors),
+                    want_inconsistent,
+                )
+                sequence_errors = [
+                    err for err in album_errors if "must be contiguous" in err
+                ]
+                if pair & unresolved or want_inconsistent or pair == valid_discs:
+                    self.assertEqual(sequence_errors, [])
+                else:
+                    self.assertTrue(sequence_errors)
 
 
 if __name__ == "__main__":
