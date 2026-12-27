@@ -160,7 +160,15 @@ def wait_for_lock(file: IO[str]) -> None:
 
 
 def end_work(work: Work) -> None:
-    names = ("copy", "reason", "link", "loose", "move.json", "library.json")
+    names = (
+        "copy",
+        "reason",
+        "reason.tmp",
+        "link",
+        "loose",
+        "move.json",
+        "library.json",
+    )
     for name in (*names, "library.db", "files.json", "manifests", "manifest.tmp"):
         delete_copy(work.folder / name)
     with contextlib.suppress(OSError):  # Someone else put a file there.
@@ -1200,18 +1208,17 @@ def import_album(
                 raise
             if error:
                 discard_attempt(work)
-    try:
-        return finish_import(work, needs_review_dir, validator_path, error)
-    except (AlbumWaits, OSError, sqlite3.Error) as why:
-        if (isinstance(why, AlbumWaits) or is_full(why)) and error != known:
-            # Otherwise beets would try again at each pass.
-            try:
-                failed.write_text(error, encoding="utf-8")
-            except OSError as write_error:
-                if not is_full(write_error):
-                    raise
-                failed.unlink(missing_ok=True)
-        raise
+    if error and error != known:
+        # Save the reason now so a stop or wait never makes beets try again.
+        tmp = work.folder / "reason.tmp"
+        try:
+            tmp.write_text(error, encoding="utf-8")
+            tmp.replace(failed)
+        except OSError as write_error:
+            if not is_full(write_error):
+                raise
+            tmp.unlink(missing_ok=True)
+    return finish_import(work, needs_review_dir, validator_path, error)
 
 
 def run_validator(
