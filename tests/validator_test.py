@@ -2193,6 +2193,7 @@ class WatcherTests(unittest.TestCase):
                 self.flac(outside, 1, *tags)
                 command = ["metaflac", "--dont-use-padding", f"--add-padding={padding}"]
                 subprocess.run([*command, outside], check=True)
+                os.utime(outside, (1, 1))
                 track = self.ready / "Album" / "1.flac"
                 track.parent.mkdir()
                 if link == "hard":
@@ -2309,6 +2310,98 @@ class WatcherTests(unittest.TestCase):
         self.assertTrue((album / "nntune-manifest.json").is_file())
         self.assertTrue((self.ready / "loose.flac").is_file())
         self.assertEqual(list(self.review.iterdir()), [])
+
+    def test_a_new_album_manifest_does_not_hide_a_loose_file_error_on_retry(self):
+        self.valid_album()
+        self.put({self.ready / "loose.flac": b"broken"})
+        for _ in range(2):
+            output = self.run_pass()
+            self.assertEqual(self.status, 1)
+            self.assertIn("Put the loose files", output)
+            self.assertEqual(self.published(), [["Echo"]])
+
+        # Checking the loose file must not repair tags in a copy still in progress.
+        track = self.ready / "Incoming" / "1.flac"
+        self.flac(track, 1, "TITLE=New", "TRACKNUMBER=1", "ARTIST=Alice")
+        track.touch()
+        before = track.read_bytes()
+        self.assertIn("Put the loose files", self.run_pass())
+        self.assertEqual(track.read_bytes(), before)
+
+    def test_valid_loose_tracks_in_ready_never_get_a_root_manifest(self):
+        source = self.two_tracks()
+        for with_album in (True, False):
+            self.empty()
+            expected = []
+            if with_album:
+                shutil.copytree(source, self.ready / "Old0")
+                self.run_pass()
+                expected = [["Echo 1", "Echo 2"]]
+                self.assertEqual(self.published(), expected)
+            with self.subTest(with_album=with_album):
+                for name in ("1.flac", "2.flac"):
+                    shutil.copy(source / name, self.ready / name)
+                    output = self.run_pass()
+                    self.assertEqual(self.status, 1)
+                    self.assertIn("Put the loose files", output)
+                    self.assertFalse((self.ready / "nntune-manifest.json").exists())
+                for name in ("1.flac", "2.flac"):
+                    os.utime(self.ready / name, (1, 1))
+                output = self.run_pass()
+                self.assertEqual(self.status, 1)
+                self.assertIn("Put the loose files", output)
+                self.assertFalse((self.ready / "nntune-manifest.json").exists())
+                self.assertEqual(self.published(), expected)
+                self.assertEqual(list(self.review.iterdir()), [])
+
+    def test_an_album_that_is_still_copied_into_ready_waits_for_all_tracks(self):
+        source, album = self.two_tracks(), self.ready / "Album"
+        album.mkdir()
+        shutil.copy(source / "1.flac", album)  # This one has the time of the copy.
+        self.run_pass()
+        self.assertEqual(self.published(), [])
+        self.assertEqual(list(self.review.iterdir()), [])
+        shutil.copy2(source / "2.flac", album)
+        os.utime(album / "1.flac", (1, 1))
+        self.run_pass()
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+
+    def test_a_nested_track_waits_for_the_whole_album_before_review(self):
+        album = self.valid_album()
+        self.flac(album / "Extras" / "3.flac", 3, "TITLE=Echo 3", "TRACKNUMBER=3")
+        cover = album / "cover.jpg"
+        cover.write_bytes(b"cover")
+        files = self.files(album)
+
+        self.run_pass()
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(self.published(), [])
+        self.assertEqual(self.files(album), files)
+
+        os.utime(cover, (1, 1))
+        self.run_pass()
+        self.assertEqual(self.files(self.review / "Album"), files)
+        self.assertEqual(self.published(), [])
+
+    def test_tracks_with_a_manifest_prefix_still_wait_before_import_or_validation(self):
+        source = self.two_tracks()
+        for place in (self.inbox, self.ready):
+            self.empty()
+            album = place / "Album"
+            album.mkdir()
+            first = album / ".nntune-manifest.json.1.flac"
+            shutil.copy(source / "1.flac", first)  # Fresh mtime.
+            with self.subTest(place=place.name):
+                self.run_pass()
+                self.assertEqual(self.published(), [])
+                self.assertEqual(list(self.review.iterdir()), [])
+                if place == self.inbox:
+                    self.assertTrue(first.is_file())
+                shutil.copy2(source / "2.flac", album / "2.flac")
+                os.utime(first, (1, 1))
+                self.run_pass()
+                self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+                self.assertEqual(list(self.review.iterdir()), [])
 
     def test_an_interrupted_validation_never_leaves_a_partial_manifest(self):
         # Runs the real validator, but stops it and the watcher halfway through a write.
