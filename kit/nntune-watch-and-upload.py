@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
+PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MODE = "mode.json"
@@ -52,9 +53,17 @@ validate_flac = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(validate_flac)
 
 
-def folder_is_settled(folder: Path, settle_seconds: float) -> bool:
+def folder_is_settled(
+    folder: Path, settle_seconds: float, ignore_partial_manifest: bool = False
+) -> bool:
     def snapshot() -> Dict[Path, Tuple[float, int]]:
-        files = ((p, p.stat()) for p in folder.rglob("*") if p.is_file())
+        # A stopped validator can leave a part of a manifest. That is no change by someone.
+        files = (
+            (p, p.stat())
+            for p in folder.rglob("*")
+            if p.is_file()
+            and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
+        )
         return {p: (info.st_mtime, info.st_size) for p, info in files}
 
     try:
@@ -410,12 +419,76 @@ def keep_links(album: Path, old: Path, new: Path, spare: Path) -> None:
         change_link(album, link, text, spare)
 
 
-def copy_album(source: Path, copy: Path) -> bool:
+def is_full(error: Exception) -> bool:
+    """Whether the disk is full, or the part of it that this user can have."""
+    if isinstance(error, OSError):
+        return error.errno in (errno.ENOSPC, errno.EDQUOT)
+    return getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+
+
+def copy_folder(
+    album: Path,
+    source: Path,
+    copy: Path,
+    disk: Path,
+    symlinks: bool = False,
+    ignore: Optional[Callable[[str, List[str]], List[str]]] = None,
+) -> None:
+    """Copy a folder of an album. Raise AlbumWaits if the disk has no room for the copy.
+
+    A part of a copy would keep the disk full, and then the other albums could not go on.
+    So look first, and delete the part if something else fills the disk meanwhile.
+    """
+    files = (p for p in source.rglob("*") if p.is_file())
+    size = sum(p.stat().st_size for p in files if not (symlinks and p.is_symlink()))
+    full = AlbumWaits(
+        album,
+        f"The disk with {disk} has no room for a copy of it, which needs "
+        f"{size // 2**20 + 1} MiB. Make room there.",
+    )
+
+    def copy_dir(src: Path, dst: Path) -> None:
+        children = list(src.iterdir())
+        skipped = (
+            set(ignore(str(src), [child.name for child in children]))
+            if ignore
+            else set()
+        )
+        os.makedirs(dst)
+        for child in children:
+            if child.name in skipped:
+                continue
+            target = dst / child.name
+            if symlinks and child.is_symlink():
+                os.symlink(os.readlink(child), target)
+                shutil.copystat(child, target, follow_symlinks=False)
+            elif child.is_dir():
+                copy_dir(child, target)
+            else:
+                shutil.copy2(child, target)
+        shutil.copystat(src, dst)
+
+    if size > shutil.disk_usage(disk).free:
+        raise full
+    root = copy if copy.parent.exists() else copy.parent
+    try:
+        copy_dir(source, copy)
+    except OSError as error:
+        delete_copy(root)
+        if is_full(error):
+            raise full from error
+        raise
+    except BaseException:
+        delete_copy(root)
+        raise
+
+
+def copy_album(album: Path, source: Path, copy: Path, disk: Path) -> bool:
     """Copy an album. Return whether the copy is complete and nothing changed meanwhile."""
     delete_copy(copy)
     if not source.is_dir():
         return False
-    shutil.copytree(source, copy, symlinks=True)
+    copy_folder(album, source, copy, disk, symlinks=True)
     make_writable(copy)
     listed = entries(source)
     return all(same_entry(path, copy / path.relative_to(source)) for path in listed)
@@ -439,7 +512,8 @@ def finish_move(work: Work) -> bool:
             except OSError as error:  # Docker mounts each folder separately.
                 if error.errno != errno.EXDEV:
                     raise
-        if os.path.lexists(taken) and copy_album(original, copy):
+        disk = work.folder.parent
+        if os.path.lexists(taken) and copy_album(taken, original, copy, disk):
             keep_links(copy, old, work.folder, work.folder / "link")
             copy.rename(album)
     for folder in (taken, album):
@@ -841,13 +915,17 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         return [n for n, r in zip(names, real) if r in above or not os.path.exists(r)]
 
     try:
-        shutil.copytree(taken_album(work), source, ignore=useless_links)
+        taken, disk = taken_album(work), work.away.parent
+        copy_folder(taken, taken, source, disk, ignore=useless_links)
         make_writable(source)
         copied = [path for path in source.rglob("*") if path.is_file()]
         files = {str(path.relative_to(source)): digest_of(path) for path in copied}
         (work.folder / "files.json").write_text(json.dumps(files))
         dropped = placed_tracks(source)
     except OSError as error:
+        if is_full(error):
+            delete_copy(work.away / "source")
+            raise
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
         # beets replaces an entry when it imports a file with the same path.
@@ -1030,16 +1108,24 @@ def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
 
 
 def invalid_albums(
-    root: Path, validator_path: Path, waiting: Iterable[Path] = ()
+    root: Path,
+    validator_path: Path,
+    waiting: Iterable[Path] = (),
+    settle_seconds: float = 0,
 ) -> Iterator[Tuple[Path, str]]:
     """Validate each folder that has no manifest yet. List the ones that fail, and why.
 
     Skip the folders in waiting. An album or a copy in those belongs to unfinished work.
+    Skip a folder that someone is still writing too. A manifest of the first tracks would
+    stay, because the watcher does not look at an album again once it has one.
     """
     for folder in sorted({track.parent for track in unpublished(root)}):
         if not set(folder.parents).isdisjoint(waiting):
             continue
-        if folder.is_dir():  # It can have gone to review with the folder above it.
+        # It can have gone to review with the folder above it.
+        if folder.is_dir() and folder_is_settled(
+            folder, settle_seconds, ignore_partial_manifest=True
+        ):
             error = run_validator(folder, validator_path)
             if error:
                 yield folder, error
@@ -1065,6 +1151,11 @@ def process_once(
         except AlbumWaits as why:
             failures += 1
             print(f"[WAIT] {why}")
+        except (OSError, sqlite3.Error) as error:
+            if not is_full(error):
+                raise
+            failures += 1
+            print(f"[WAIT] A disk is full, so an album waits. Make room. ({error})")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -1121,7 +1212,9 @@ def process_once(
 
     unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
-    for album_dir, err in invalid_albums(ready_dir, validator_path, waiting):
+    for album_dir, err in invalid_albums(
+        ready_dir, validator_path, waiting, settle_seconds
+    ):
         failures += 1
         if album_dir == ready_dir:
             # This folder holds the other albums, and under Docker it is a mount.
