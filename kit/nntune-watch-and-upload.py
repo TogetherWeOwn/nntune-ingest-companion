@@ -915,8 +915,9 @@ def invalid_albums(
     Skip a folder that someone is still writing too. A manifest of the first tracks would
     stay, because the watcher does not look at an album again once it has one.
     """
+    deferred = set(waiting)
     for folder in sorted({track.parent for track in unpublished(root)}):
-        if not set(folder.parents).isdisjoint(waiting):
+        if not deferred.isdisjoint(folder.parents):
             continue
         # It can have gone to review with the folder above it.
         if folder.is_dir() and folder_is_settled(
@@ -925,6 +926,9 @@ def invalid_albums(
             error = run_validator(folder, validator_path)
             if error:
                 yield folder, error
+        elif folder != root:
+            # Nested tracks wait with their album. Loose files in ready/ are separate.
+            deferred.add(folder)
 
 
 def process_once(

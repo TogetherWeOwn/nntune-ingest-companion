@@ -1880,6 +1880,23 @@ class WatcherTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
 
+    def test_a_nested_track_waits_for_the_whole_album_before_review(self):
+        album = self.valid_album()
+        self.flac(album / "Extras" / "3.flac", 3, "TITLE=Echo 3", "TRACKNUMBER=3")
+        cover = album / "cover.jpg"
+        cover.write_bytes(b"cover")
+        files = self.files(album)
+
+        self.run_pass()
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(self.published(), [])
+        self.assertEqual(self.files(album), files)
+
+        os.utime(cover, (1, 1))
+        self.run_pass()
+        self.assertEqual(self.files(self.review / "Album"), files)
+        self.assertEqual(self.published(), [])
+
     def test_tracks_with_a_manifest_prefix_still_wait_before_import_or_validation(self):
         source = self.two_tracks()
         for place in (self.inbox, self.ready):
