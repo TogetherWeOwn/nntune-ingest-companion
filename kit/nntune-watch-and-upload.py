@@ -1217,6 +1217,9 @@ def process_once(
         else:
             with waits():
                 move_to_needs_review(album_dir, needs_review_dir, err)
+                continue
+            # If the album is still in ready, its subfolders must wait too.
+            waiting.add(album_dir)
 
     return 1 if failures else 0
 

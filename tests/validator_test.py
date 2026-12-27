@@ -600,6 +600,30 @@ class WatcherTests(unittest.TestCase):
                 note = self.review / "Echo" / ".nntune-reason.txt"
                 self.assertIn(reason, note.read_text())
 
+    def test_a_subfolder_of_an_album_waiting_for_review_is_not_published(self):
+        box = self.ready / "Box"
+        for sample, folder in enumerate((box, box / "Bonus", self.ready / "Solo"), 1):
+            self.flac(
+                folder / "1.flac", sample, f"TITLE={folder.name}", "TRACKNUMBER=1"
+            )
+        tracks = self.files(box)
+        mkdir = os.mkdir
+
+        def full_review(path, *args, **kwargs):
+            if Path(path).parent == self.review:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(os, "mkdir", full_review):
+            for _ in range(2):
+                self.assertIn("[WAIT]", self.run_pass(skip_beets=True))
+                self.assertEqual(self.published(), [["Solo"]])
+                self.assertEqual(self.files(box), tracks)
+        self.run_pass(skip_beets=True)
+        self.assertEqual(self.files(self.review / "Box"), tracks)
+        self.assertEqual(list(self.review.rglob("nntune-manifest.json")), [])
+        self.assertEqual(self.published(), [["Solo"]])
+
     def test_an_album_waits_for_room_on_its_way_to_review(self):
         albums = self.big_and_small_album()
         del os.environ["MATCH"]
