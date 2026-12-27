@@ -18,4 +18,4 @@ if ! printf '%s\n' "$changed" | grep -qvE '\.(md|mdx|txt)$|^docs/|^LICENSE'; the
 fi
 
 make fmt-check lint typecheck
-make test
+make test test-watcher

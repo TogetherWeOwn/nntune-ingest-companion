@@ -83,7 +83,7 @@ class Work:
     folder: Path  # Holds the record. Without a complete one, the folder is left alone.
     away: Path
     record: dict
-    lock: IO[str]  # beets holds it too, in case only the watcher stops.
+    lock: IO[str]  # beets and the validator hold it too, if only the watcher stops.
 
 
 @contextlib.contextmanager
@@ -146,7 +146,7 @@ def wait_for_lock(file: IO[str]) -> None:
 
 def end_work(work: Work) -> None:
     names = ("copy", "reason", "link", "loose", "move.json", "library.json")
-    for name in (*names, "library.db", "files.json"):
+    for name in (*names, "library.db", "files.json", "manifests", "manifest.tmp"):
         delete_copy(work.folder / name)
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
@@ -281,15 +281,10 @@ class LinkStuck(AlbumWaits):
         )
 
 
-def check_writable(album: Path, name: str, reason: str) -> None:
-    """Raise AlbumWaits if an album cannot move to another folder.
-
-    A folder that gets another parent changes itself, because it has an entry for "..".
-    So without root, Linux refuses that for a read-only folder, whatever is in it.
-    """
-    for folder in (album.parent, album):
-        if folder == album and album.is_symlink():  # Only the link moves.
-            continue
+def check_writable_folders(
+    album: Path, folders: Iterable[Path], name: str, reason: str
+) -> None:
+    for folder in folders:
         if folder.is_dir() and not os.access(folder, os.W_OK):
             error = reason.strip().splitlines()[-1]  # Review gets the whole reason.
             raise AlbumWaits(
@@ -297,6 +292,16 @@ def check_writable(album: Path, name: str, reason: str) -> None:
                 f"The watcher cannot move {name} to review, because {folder} is "
                 f"read-only for it. Make that folder writable. ({error})",
             )
+
+
+def check_writable(album: Path, name: str, reason: str) -> None:
+    """Raise AlbumWaits if an album cannot move to another folder.
+
+    A folder that gets another parent changes itself, because it has an entry for "..".
+    So without root, Linux refuses that for a read-only folder, whatever is in it.
+    """
+    folders = (album.parent,) if album.is_symlink() else (album.parent, album)
+    check_writable_folders(album, folders, name, reason)
 
 
 def can_restore(folder: Path, near: Path) -> bool:
@@ -517,6 +522,8 @@ def finish_move(work: Work) -> bool:
             copy.rename(album)
     for folder in (taken, album):
         check_writable(folder, *why)
+    if os.path.lexists(taken):
+        check_writable_folders(taken, (source.parent,), *why)
     if os.path.lexists(album) and os.path.lexists(taken):
         set_aside(taken, work.record["name"], source.parent)
     if os.path.lexists(taken):  # Someone was still writing in it.
@@ -733,10 +740,17 @@ def publish(work: Work, folder: Path, ready_dir: Path) -> None:
 
     def move(target: Path) -> None:
         target = free_path(target, used)
-        for path in album.rglob(MANIFEST):
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            manifest["album_dir"] = str(target / path.parent.relative_to(album))
-            validate_flac.write_manifest(path, json.dumps(manifest, indent=2) + "\n")
+        staged_root = work.folder / "manifests" / folder
+        sources: Dict[Path, Path] = {}
+        for root in (album, staged_root):
+            if root.is_dir():
+                for path in sorted(root.rglob(MANIFEST)):
+                    sources[path.parent.relative_to(root)] = path
+        for rel_dir, source in sorted(sources.items()):
+            manifest = json.loads(source.read_text(encoding="utf-8"))
+            manifest["album_dir"] = str(target / rel_dir)
+            dest = album / rel_dir / MANIFEST
+            validate_flac.write_manifest(dest, json.dumps(manifest, indent=2) + "\n")
         step = {"folder": str(folder), "target": str(target.relative_to(ready_dir))}
         (work.folder / "move.json").write_text(json.dumps(step))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -863,18 +877,32 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
 
     beets then has little to tell them apart, and any order of them passes validation. So
     the tags of the dropped file must fit the place that it got, and no other place that a
-    track with that title got. Tracks with the same audio can trade places.
+    track with that title got. Tracks with the same audio can trade places, but each of
+    their dropped files confirms only one place.
     """
-    sources: Dict[str, List[Placed]] = {}
-    for track in dropped:
-        sources.setdefault(track.audio, []).append(track)
+    sources: Dict[str, List[int]] = {}
+    for index, track in enumerate(dropped):
+        sources.setdefault(track.audio, []).append(index)
 
     def titles(track: Placed) -> Set[str]:
-        same = [track, *sources.get(track.audio, [])]
+        same = [track, *(dropped[index] for index in sources.get(track.audio, []))]
         return {one.title.casefold() for one in same if one.title}
 
+    candidates: Dict[int, List[int]] = {}  # The dropped files that fit each place.
+    confirmed: Dict[int, int] = {}  # The place that each dropped file confirms.
+
+    def confirm(place: int, tried: Set[int]) -> bool:
+        """Give the place a dropped file, if need be by moving another place to a new one."""
+        for source in candidates[place]:
+            if source not in tried:
+                tried.add(source)
+                if source not in confirmed or confirm(confirmed[source], tried):
+                    confirmed[source] = place
+                    return True
+        return False
+
     unsure = []
-    for track in imported:
+    for place, track in enumerate(imported):
         others = [
             other
             for other in imported
@@ -882,11 +910,13 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
             and other.edition == track.edition
             and titles(other) & titles(track)
         ]
-        sure = any(
-            source.fits(track) and not any(source.fits(other) for other in others)
+        candidates[place] = [
+            source
             for source in sources.get(track.audio, [])
-        )
-        if others and not sure:
+            if dropped[source].fits(track)
+            and not any(dropped[source].fits(other) for other in others)
+        ]
+        if others and not confirm(place, set()):
             disc, number, _ = track.place
             unsure.append(f'"{track.title}" as disc {disc} track {number}')
     if not unsure:
@@ -1018,6 +1048,42 @@ def keep_original(work: Work) -> None:
     set_aside(taken, work.record["name"], taken.parent)
 
 
+def has_pending_move_under(needs_review_dir: Path, root: Path) -> bool:
+    normalized = Path(os.path.normpath(root))
+    return any(
+        move.away == normalized or normalized in move.away.parents
+        for move in unfinished_work(needs_review_dir, MOVE)
+    )
+
+
+def validate_imported(
+    work: Work, folder: Path, album: Path, validator_path: Path
+) -> str:
+    staged_root = work.folder / "manifests" / folder
+    tmp = work.folder / "manifest.tmp"
+    errors: List[str] = []
+    for sub in sorted({track.parent for track in find_tracks(album)}):
+        if (sub / MANIFEST).exists():
+            continue
+        staged = staged_root / sub.relative_to(album) / MANIFEST
+        if staged.is_file():
+            continue
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        tmp.unlink(missing_ok=True)
+        error = run_validator(sub, validator_path, tmp, work.lock)
+        if error:
+            tmp.unlink(missing_ok=True)
+            errors.append(error)
+        else:
+            tmp.replace(staged)
+    if errors:
+        for manifest in album.rglob(MANIFEST):
+            manifest.unlink()
+        delete_copy(staged_root)
+        return "\n".join(errors)
+    return ""
+
+
 def finish_import(
     work: Work, needs_review_dir: Path, validator_path: Path, error: str = ""
 ) -> int:
@@ -1035,7 +1101,7 @@ def finish_import(
             album = imported / folder
             if not album.is_dir():
                 continue
-            reason = "\n".join(err for _, err in invalid_albums(album, validator_path))
+            reason = validate_imported(work, folder, album, validator_path)
             if reason:
                 failures += 1
                 move_to_needs_review(
@@ -1055,6 +1121,8 @@ def finish_import(
         move_to_needs_review(rest, needs_review_dir, error, name, old)
     elif os.path.lexists(taken):
         taken.rename(free_path(old))
+    if has_pending_move_under(needs_review_dir, work.away):
+        return failures + 1
     for copies in ("source", "importing", "imported"):  # What is left in them.
         delete_copy(work.away / copies)
     end_work(work)
@@ -1094,12 +1162,19 @@ def import_album(
         raise
 
 
-def run_validator(album_dir: Path, validator_path: Path) -> Optional[str]:
-    proc = subprocess.run(
-        [sys.executable, str(validator_path), "--fix-multivalue", str(album_dir)],
-        capture_output=True,
-        text=True,
-    )
+def run_validator(
+    album_dir: Path,
+    validator_path: Path,
+    manifest_path: Optional[Path] = None,
+    lock: Optional[IO[str]] = None,
+) -> Optional[str]:
+    command = [sys.executable, str(validator_path), "--fix-multivalue"]
+    if manifest_path is not None:
+        command += ["--manifest", str(manifest_path)]
+    command.append(str(album_dir))
+    # If only the watcher stops, the next one waits until this validator is done too.
+    held = [lock.fileno()] if lock else []
+    proc = subprocess.run(command, capture_output=True, text=True, pass_fds=held)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
