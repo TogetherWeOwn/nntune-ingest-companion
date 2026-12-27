@@ -1099,12 +1099,8 @@ def run_validator(
     validator_path: Path,
     manifest_path: Optional[Path] = None,
     lock: Optional[IO[str]] = None,
-    *,
-    recursive: bool = True,
 ) -> Optional[str]:
     command = [sys.executable, str(validator_path), "--fix-multivalue"]
-    if not recursive and validator_path == DEFAULT_VALIDATOR:
-        command.append("--no-recurse")
     if manifest_path is not None:
         command += ["--manifest", str(manifest_path)]
     command.append(str(album_dir))
@@ -1135,14 +1131,14 @@ def invalid_albums(
             continue
         if not folder.is_dir():  # It can have gone to review with the folder above it.
             continue
-        # Loose tracks in ready/ must not wait for or repair other albums.
-        recursive = folder != root
-        if recursive and not folder_is_settled(
-            folder, settle_seconds, ignore_partial_manifest=True
-        ):
+        if folder == root:
+            # ready/ holds albums; loose tracks here must not be validated as one.
+            yield folder, "loose files are not in an album folder"
+            continue
+        if not folder_is_settled(folder, settle_seconds, ignore_partial_manifest=True):
             deferred.add(folder)  # Nested tracks wait with their album.
             continue
-        error = run_validator(folder, validator_path, recursive=recursive)
+        error = run_validator(folder, validator_path)
         if error:
             yield folder, error
 

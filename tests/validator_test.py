@@ -2328,6 +2328,32 @@ class WatcherTests(unittest.TestCase):
         self.assertIn("Put the loose files", self.run_pass())
         self.assertEqual(track.read_bytes(), before)
 
+    def test_valid_loose_tracks_in_ready_never_get_a_root_manifest(self):
+        source = self.two_tracks()
+        for with_album in (True, False):
+            self.empty()
+            expected = []
+            if with_album:
+                shutil.copytree(source, self.ready / "Old0")
+                self.run_pass()
+                expected = [["Echo 1", "Echo 2"]]
+                self.assertEqual(self.published(), expected)
+            with self.subTest(with_album=with_album):
+                for name in ("1.flac", "2.flac"):
+                    shutil.copy(source / name, self.ready / name)
+                    output = self.run_pass()
+                    self.assertEqual(self.status, 1)
+                    self.assertIn("Put the loose files", output)
+                    self.assertFalse((self.ready / "nntune-manifest.json").exists())
+                for name in ("1.flac", "2.flac"):
+                    os.utime(self.ready / name, (1, 1))
+                output = self.run_pass()
+                self.assertEqual(self.status, 1)
+                self.assertIn("Put the loose files", output)
+                self.assertFalse((self.ready / "nntune-manifest.json").exists())
+                self.assertEqual(self.published(), expected)
+                self.assertEqual(list(self.review.iterdir()), [])
+
     def test_an_album_that_is_still_copied_into_ready_waits_for_all_tracks(self):
         source, album = self.two_tracks(), self.ready / "Album"
         album.mkdir()
