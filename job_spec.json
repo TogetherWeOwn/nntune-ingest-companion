@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-try-nntune-ingest-companion--a1-2ddb5ddb029b",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-try-nntune-ingest-companion-35-33d250a-r1",
+  "repo": "TogetherWeOwn/nntune-ingest-companion",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "ac770aab7680baaaf136f70e50893ce09c000b03",
+  "setup": "full",
+  "start_by": 1798378467,
+  "task": "job-try-nntune-ingest-companion-35-33d250a-r1",
+  "timeout_seconds": 3600
+}
