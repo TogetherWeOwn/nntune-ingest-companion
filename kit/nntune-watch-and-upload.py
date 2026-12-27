@@ -959,6 +959,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     except OSError as error:
         if is_full(error):
             raise
+        discard_attempt(work)
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
         # beets replaces an entry when it imports a file with the same path.
@@ -976,13 +977,28 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         pass_fds=[work.lock.fileno()],
     )
     if proc.returncode != 0:
+        discard_attempt(work)
         return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
     # Check this before the library is saved, so that a saved one is always of a sure import.
     unsure = unsure_titles(dropped, placed_tracks(importing))
     if unsure:
+        discard_attempt(work)
         return unsure
+    with contextlib.closing(sqlite3.connect(library)) as own:
+        has_added = own.execute(
+            "SELECT 1 FROM items JOIN item_attributes ON entity_id = items.id"
+            " WHERE key = ? LIMIT 1",
+            (NEW,),
+        ).fetchone()
+    if not has_added:
+        left = any(not path.is_dir() for path in importing.rglob("*"))
+        discard_attempt(work)
+        if left:
+            return "The files that beets moved do not match its library."
+        return SKIPPED if find_tracks(taken_album(work)) else ""
     shutil.copy(library, work.folder / "library.db")
     if not library_matches_files(work):
+        discard_attempt(work)
         return "The files that beets moved do not match its library."
     importing.rename(work.away / "imported")
     return ""
@@ -1117,10 +1133,14 @@ def finish_import(
             if os.path.lexists(taken):
                 keep_original(work)
             rest = old = copied_album(work)
+        else:
+            delete_copy(work.away / "source")
         tracks = find_tracks(rest)
         if tracks:
             changed = added and changed_tracks(work, rest) == tracks
             error = CHANGED if changed else SKIPPED
+    else:
+        discard_attempt(work)
     if error:
         move_to_needs_review(rest, needs_review_dir, error, name, old)
     elif os.path.lexists(taken):
@@ -1156,18 +1176,26 @@ def import_album(
         print(f"[INBOX] Processing {work.record['name']} via beets + AcoustID...")
         with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
             library = Path(temp) / "library.db"
-            error = copy_library(beets_config, work.folder, library)
             try:
+                error = copy_library(beets_config, work.folder, library)
                 error = error or import_copy(work, beets_config, library)
             except (OSError, sqlite3.Error) as why:
                 if is_full(why) and not beets_was_done(work):
                     discard_attempt(work)
                 raise
+            if error:
+                discard_attempt(work)
     try:
         return finish_import(work, needs_review_dir, validator_path, error)
-    except AlbumWaits:
-        if error != known:  # Otherwise beets would try again at each pass.
-            failed.write_text(error, encoding="utf-8")
+    except (AlbumWaits, OSError, sqlite3.Error) as why:
+        if (isinstance(why, AlbumWaits) or is_full(why)) and error != known:
+            # Otherwise beets would try again at each pass.
+            try:
+                failed.write_text(error, encoding="utf-8")
+            except OSError as write_error:
+                if not is_full(write_error):
+                    raise
+                failed.unlink(missing_ok=True)
         raise
 
 
