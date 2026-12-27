@@ -2311,6 +2311,23 @@ class WatcherTests(unittest.TestCase):
         self.assertTrue((self.ready / "loose.flac").is_file())
         self.assertEqual(list(self.review.iterdir()), [])
 
+    def test_a_new_album_manifest_does_not_hide_a_loose_file_error_on_retry(self):
+        self.valid_album()
+        self.put({self.ready / "loose.flac": b"broken"})
+        for _ in range(2):
+            output = self.run_pass()
+            self.assertEqual(self.status, 1)
+            self.assertIn("Put the loose files", output)
+            self.assertEqual(self.published(), [["Echo"]])
+
+        # Checking the loose file must not repair tags in a copy still in progress.
+        track = self.ready / "Incoming" / "1.flac"
+        self.flac(track, 1, "TITLE=New", "TRACKNUMBER=1", "ARTIST=Alice")
+        track.touch()
+        before = track.read_bytes()
+        self.assertIn("Put the loose files", self.run_pass())
+        self.assertEqual(track.read_bytes(), before)
+
     def test_an_album_that_is_still_copied_into_ready_waits_for_all_tracks(self):
         source, album = self.two_tracks(), self.ready / "Album"
         album.mkdir()

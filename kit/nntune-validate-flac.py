@@ -422,11 +422,14 @@ def validate_track(
 
 
 def validate_album_directory(
-    album_dir: Path, fix_multivalue: bool, skip_audio_test: bool
+    album_dir: Path,
+    fix_multivalue: bool,
+    skip_audio_test: bool,
+    *,
+    recursive: bool = True,
 ) -> Tuple[List[TrackReport], List[str]]:
-    flacs = sorted(
-        p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
-    )
+    paths = album_dir.rglob("*") if recursive else album_dir.iterdir()
+    flacs = sorted(p for p in paths if p.is_file() and p.suffix.lower() == ".flac")
     if not flacs:
         return [], [f"No .flac files found under {album_dir}"]
 
@@ -563,6 +566,9 @@ def main() -> int:
         help="Deduplicate repeated tag values with metaflac",
     )
     parser.add_argument(
+        "--no-recurse", action="store_true", help="Skip tracks in subfolders"
+    )
+    parser.add_argument(
         "--skip-audio-test",
         action="store_true",
         help="Skip `flac -t` integrity check (metadata-only)",
@@ -581,6 +587,7 @@ def main() -> int:
         album_dir,
         fix_multivalue=args.fix_multivalue,
         skip_audio_test=args.skip_audio_test,
+        recursive=not args.no_recurse,
     )
 
     had_errors = bool(album_errors)
