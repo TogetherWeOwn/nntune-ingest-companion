@@ -9,11 +9,13 @@ LIBRARY, MUSIC   What the settings say, unless -l or -d is given.
 SETTINGS         What `beet config` prints.
 HISTORY          A file with the folders that it imported, which it then skips.
 MATCH            Without it, no album has a match, so nothing is imported.
+PLACES           JSON with the tags that each file gets, in the order of their names.
 WHOLE_PATHS      Store whole paths, as beets did before 2.10.
 STOP_AFTER       How many files to move before stopping. "0.5" stops with half a file.
 STOP             "fail", or "outlive" to go on after the watcher. Otherwise both stop.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -56,6 +58,8 @@ def add_fields(kind: str, row: int, fields: list) -> None:
 
 
 def tag(track: Path, name: str) -> str:
+    if name in places.get(track.name, {}):
+        return places[track.name][name]
     command = ["metaflac", f"--show-tag={name}", track]
     text = subprocess.run(command, check=True, capture_output=True, text=True).stdout
     return text.strip().partition("=")[2]
@@ -90,6 +94,8 @@ elif args[0] == "import" and os.environ.get("MATCH"):
                 sys.exit()
             history.write(f"{drop}\n")
     tracks = sorted(drop.glob("*.flac"))
+    match = json.loads(os.environ.get("PLACES", "[]"))
+    places = {track.name: tags for track, tags in zip(tracks, match)}
     album = music / "Alice" / drop.name
     # beets replaces the entries of files that it imports again.
     old = [(stored(track),) for track in tracks]
@@ -119,7 +125,10 @@ elif args[0] == "import" and os.environ.get("MATCH"):
         query = "UPDATE items SET path = ? WHERE id = ?"
         library.execute(query, (stored(album / track.name), id))
         library.commit()
-        command = ["metaflac", "--set-tag=COMMENT=tagged", album / track.name]
+        tags = {"COMMENT": "tagged", **places.get(track.name, {})}
+        change = [f"--remove-tag={name}" for name in tags]
+        change += [f"--set-tag={name}={value}" for name, value in tags.items()]
+        command = ["metaflac", *change, album / track.name]
         subprocess.run(command, check=True)
     for id in ids:
         add_fields("item", id, [("artpath", os.fsencode(album / "cover.jpg"))])
