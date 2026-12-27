@@ -82,7 +82,7 @@ class Work:
     folder: Path  # Holds the record. Without a complete one, the folder is left alone.
     away: Path
     record: dict
-    lock: IO[str]  # beets holds it too, in case only the watcher stops.
+    lock: IO[str]  # beets and the validator hold it too, if only the watcher stops.
 
 
 @contextlib.contextmanager
@@ -977,7 +977,7 @@ def validate_imported(
             continue
         staged.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
-        error = run_validator(sub, validator_path, manifest_path=tmp)
+        error = run_validator(sub, validator_path, tmp, work.lock)
         if error:
             tmp.unlink(missing_ok=True)
             errors.append(error)
@@ -1070,13 +1070,18 @@ def import_album(
 
 
 def run_validator(
-    album_dir: Path, validator_path: Path, manifest_path: Optional[Path] = None
+    album_dir: Path,
+    validator_path: Path,
+    manifest_path: Optional[Path] = None,
+    lock: Optional[IO[str]] = None,
 ) -> Optional[str]:
     command = [sys.executable, str(validator_path), "--fix-multivalue"]
     if manifest_path is not None:
         command += ["--manifest", str(manifest_path)]
     command.append(str(album_dir))
-    proc = subprocess.run(command, capture_output=True, text=True)
+    # If only the watcher stops, the next one waits until this validator is done too.
+    held = [lock.fileno()] if lock else []
+    proc = subprocess.run(command, capture_output=True, text=True, pass_fds=held)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
