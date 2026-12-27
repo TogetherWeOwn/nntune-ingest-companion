@@ -555,6 +555,51 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(list(self.review.iterdir()), [])
                 self.assertEqual(self.run_pass(), "")
 
+    def test_a_copy_counts_artwork_in_a_linked_folder(self):
+        self.drop(self.two_tracks())
+        art = self.data / "art"
+        self.put({art / "poster": b"x" * 2**20})
+        (art / "loop").symlink_to(art)
+        (self.inbox / "Echo" / "art").symlink_to(art)
+        disk = mock.Mock(free=2**20)
+        with mock.patch.object(shutil, "disk_usage", return_value=disk):
+            for _ in range(2):
+                self.assertIn("needs 2 MiB", self.run_pass())
+                self.assertEqual(self.published(), [])
+        self.run_pass()
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+
+    def test_a_copy_of_exactly_one_mib_reports_one_mib(self):
+        self.put({self.inbox / "Album" / "01.flac": b"x" * 2**20})
+        with self.disk_with(0):
+            self.assertIn("needs 1 MiB", self.run_pass())
+
+    def test_review_keeps_skipped_and_invalid_tracks_after_repeated_waits(self):
+        source = self.two_tracks()
+        usage = shutil.disk_usage
+
+        def space(path):
+            return usage(path)._replace(free=0) if path == self.review else usage(path)
+
+        for reason in ("beets skipped", "NNTune validation failed"):
+            with self.subTest(reason=reason):
+                self.drop(source)
+                album = self.inbox / "Echo"
+                if reason == "beets skipped":
+                    self.put({album / "CD2/3.flac": b"three"})
+                    tracks = {"CD2/3.flac"}
+                else:
+                    self.flac(album / "3.flac", 3, "TITLE=No track number")
+                    tracks = {"1.flac", "2.flac", "3.flac"}
+                with mock.patch.object(shutil, "disk_usage", space):
+                    for _ in range(2):
+                        self.assertIn("no room for a copy", self.run_pass())
+                self.run_pass()
+                self.assertEqual(self.run_pass(), "")
+                self.assertEqual(set(self.files(self.review / "Echo")), tracks)
+                note = self.review / "Echo" / ".nntune-reason.txt"
+                self.assertIn(reason, note.read_text())
+
     def test_an_album_waits_for_room_on_its_way_to_review(self):
         albums = self.big_and_small_album()
         del os.environ["MATCH"]

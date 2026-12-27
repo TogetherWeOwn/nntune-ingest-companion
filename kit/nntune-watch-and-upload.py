@@ -9,6 +9,7 @@ import filecmp
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -420,35 +421,42 @@ def copy_folder(
     A part of a copy would keep the disk full, and then the other albums could not go on.
     So look first, and delete the part if something else fills the disk meanwhile.
     """
-    files = (p for p in source.rglob("*") if p.is_file())
-    size = sum(p.stat().st_size for p in files if not (symlinks and p.is_symlink()))
-    full = AlbumWaits(
-        album,
-        f"The disk with {disk} has no room for a copy of it, which needs "
-        f"{size // 2**20 + 1} MiB. Make room there.",
-    )
 
-    def copy_dir(src: Path, dst: Path) -> None:
+    def copy_dir(src: Path, dst: Path, measure: bool = False) -> int:
+        """Count bytes first, following the same links as the copy."""
+        size = 0
         children = list(src.iterdir())
         skipped = (
             set(ignore(str(src), [child.name for child in children]))
             if ignore
             else set()
         )
-        os.makedirs(dst)
+        if not measure:
+            os.makedirs(dst)
         for child in children:
             if child.name in skipped:
                 continue
             target = dst / child.name
             if symlinks and child.is_symlink():
-                os.symlink(os.readlink(child), target)
-                shutil.copystat(child, target, follow_symlinks=False)
+                if not measure:
+                    os.symlink(os.readlink(child), target)
+                    shutil.copystat(child, target, follow_symlinks=False)
             elif child.is_dir():
-                copy_dir(child, target)
+                size += copy_dir(child, target, measure)
+            elif measure:
+                size += child.stat().st_size
             else:
                 shutil.copy2(child, target)
-        shutil.copystat(src, dst)
+        if not measure:
+            shutil.copystat(src, dst)
+        return size
 
+    size = copy_dir(source, copy, measure=True)
+    full = AlbumWaits(
+        album,
+        f"The disk with {disk} has no room for a copy of it, which needs "
+        f"{math.ceil(size / 2**20)} MiB. Make room there.",
+    )
     if size > shutil.disk_usage(disk).free:
         raise full
     root = copy if copy.parent.exists() else copy.parent
@@ -1003,10 +1011,16 @@ def process_once(
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
         d.mkdir(parents=True, exist_ok=True)
+    waiting_for_review = set()
     for work in unfinished_work(needs_review_dir, MOVE):
         with waits():
             finish_move(work)
+            continue
+        # A waiting move can still hold tracks inside an import's working folder.
+        waiting_for_review.update(work.away.parents)
     for work in unfinished_work(inbox_dir, IMPORT):
+        if work.away in waiting_for_review:
+            continue
         with waits():
             keep_taken_links(work)
             if skip_beets:
