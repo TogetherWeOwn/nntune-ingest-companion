@@ -16,8 +16,9 @@ import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple, Union
 
 MAX_TAG_PREFIX_BYTES = 8 * 1024 * 1024
 MAX_BLOCKS_AND_COMMENTS = 4096
@@ -52,6 +53,19 @@ UUID_RE = re.compile(
 )
 
 
+class DiscState(Enum):
+    UNREADABLE = "unreadable"
+    ABSENT = "absent"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class NormalizedTags:
+    values: Dict[str, List[str]]
+    rejected: FrozenSet[str]
+    errors: List[str]
+
+
 @dataclass
 class TrackReport:
     path: Path
@@ -62,10 +76,17 @@ class TrackReport:
     clean_fields: Dict[str, str] = field(default_factory=dict)
     multi_value_fields: Dict[str, List[str]] = field(default_factory=dict)
     track_no: Optional[int] = None
-    disc_no: Optional[int] = None
-    tags_read: bool = False
+    disc: Union[int, DiscState] = DiscState.UNREADABLE
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+
+    @property
+    def disc_no(self) -> Optional[int]:
+        return (
+            self.disc
+            if isinstance(self.disc, int) and not isinstance(self.disc, bool)
+            else None
+        )
 
 
 def has_control_char(text: str) -> bool:
@@ -237,15 +258,14 @@ def verify_flac_audio(path: Path) -> Optional[str]:
     return None
 
 
-def normalize_fields(
-    raw_fields: Dict[str, List[str]],
-) -> Tuple[Dict[str, List[str]], List[str]]:
-    normalized = {}
+def classify_fields(raw_fields: Dict[str, List[str]]) -> NormalizedTags:
+    values: Dict[str, List[str]] = {}
+    rejected = set()
     errors = []
-    for key, values in raw_fields.items():
+    for key, raw_values in raw_fields.items():
         cleaned = []
         invalid = False
-        for raw in values:
+        for raw in raw_values:
             value = raw.strip()
             if (
                 not value
@@ -259,12 +279,21 @@ def normalize_fields(
 
         unique = list(dict.fromkeys(cleaned))
         if key not in MULTI_VALUE_FIELDS and invalid:
+            rejected.add(key)
             errors.append(f"Invalid value for singular tag '{key}'")
         elif key not in MULTI_VALUE_FIELDS and len(unique) > 1:
+            rejected.add(key)
             errors.append(f"Conflicting values for singular tag '{key}'")
         elif unique:
-            normalized[key] = unique
-    return normalized, errors
+            values[key] = unique
+    return NormalizedTags(values, frozenset(rejected), errors)
+
+
+def normalize_fields(
+    raw_fields: Dict[str, List[str]],
+) -> Tuple[Dict[str, List[str]], List[str]]:
+    parsed = classify_fields(raw_fields)
+    return parsed.values, parsed.errors
 
 
 def deduplicate_tags(
@@ -322,38 +351,38 @@ def validate_track(
         report.errors.append(str(exc))
         return report
 
-    report.tags_read = True
-    normalized, errors = normalize_fields(raw_fields)
-    report.errors.extend(errors)
-    if fix_multivalue and not errors:
+    parsed = classify_fields(raw_fields)
+    report.errors.extend(parsed.errors)
+    if fix_multivalue and not parsed.errors:
         try:
-            repaired = deduplicate_tags(path, raw_fields, normalized)
+            repaired = deduplicate_tags(path, raw_fields, parsed.values)
             if repaired:
                 report.warnings.append(f"Deduplicated tag(s): {', '.join(repaired)}")
                 report.content_sha256, report.file_bytes = compute_sha256_and_size(path)
                 duration_ms, raw_fields = read_flac_metadata(path)
+                parsed = classify_fields(raw_fields)
+                report.errors.extend(parsed.errors)
         except (subprocess.CalledProcessError, OSError, ValueError) as exc:
             report.errors.append(f"Could not deduplicate tags: {exc}")
             return report
 
     report.duration_ms = duration_ms
     report.raw_fields = raw_fields
-    report.clean_fields = {key: values[0] for key, values in normalized.items()}
+    report.clean_fields = {key: values[0] for key, values in parsed.values.items()}
     report.multi_value_fields = {
-        key: values for key, values in normalized.items() if key in MULTI_VALUE_FIELDS
+        key: values
+        for key, values in parsed.values.items()
+        if key in MULTI_VALUE_FIELDS
     }
 
     def missing(key: str) -> bool:
-        # A singular tag that is present but refused above already has its own error.
-        return key not in report.clean_fields and (
-            key in MULTI_VALUE_FIELDS or key not in raw_fields
-        )
+        return key not in report.clean_fields and key not in parsed.rejected
 
     for required in ("TITLE", "ALBUM", "ARTIST"):
         if missing(required):
             report.errors.append(f"Missing required tag '{required}'")
 
-    if "ALBUMARTIST" not in report.clean_fields:
+    if missing("ALBUMARTIST"):
         report.warnings.append(
             "ALBUMARTIST absent (recommended for compilations and consistent album grouping)"
         )
@@ -375,14 +404,19 @@ def validate_track(
         else:
             report.track_no = tno
 
-    if "DISCNUMBER" in report.clean_fields:
+    if "DISCNUMBER" in parsed.rejected:
+        report.disc = DiscState.INVALID
+    elif "DISCNUMBER" in report.clean_fields:
         dno = parse_position(report.clean_fields["DISCNUMBER"])
         if dno is None:
             report.errors.append(
                 f"Invalid DISCNUMBER: {report.clean_fields['DISCNUMBER']!r}"
             )
+            report.disc = DiscState.INVALID
         else:
-            report.disc_no = dno
+            report.disc = dno
+    else:
+        report.disc = DiscState.ABSENT
 
     return report
 
@@ -403,13 +437,10 @@ def validate_album_directory(
         for p in flacs
     ]
     album_errors: List[str] = []
-    # A file whose tags could not be read already fails; judging its missing positions would blame the album.
-    read = [r for r in reports if r.tags_read]
 
-    disc_values = [r.disc_no for r in read]
-    any_disc = any(d is not None for d in disc_values)
-    all_disc = all(d is not None for d in disc_values)
-    if any_disc and not all_disc:
+    has_disc = any(r.disc_no is not None for r in reports)
+    omits_disc = any(r.disc is DiscState.ABSENT for r in reports)
+    if has_disc and omits_disc:
         album_errors.append(
             "Inconsistent DISCNUMBER tags: either set DISCNUMBER on every track or omit it on all tracks of a single-disc album"
         )
@@ -424,7 +455,14 @@ def validate_album_directory(
             f"Multiple distinct MUSICBRAINZ_ALBUMID values in one folder: {sorted(album_mbids)}"
         )
 
-    if all(r.track_no is not None for r in reports) and not (any_disc and not all_disc):
+    resolved_discs = all(
+        r.disc_no is not None or r.disc is DiscState.ABSENT for r in reports
+    )
+    if (
+        all(r.track_no is not None for r in reports)
+        and resolved_discs
+        and not (has_disc and omits_disc)
+    ):
         by_disc: Dict[int, List[TrackReport]] = {}
         for r in reports:
             by_disc.setdefault(r.disc_no if r.disc_no is not None else 1, []).append(r)
