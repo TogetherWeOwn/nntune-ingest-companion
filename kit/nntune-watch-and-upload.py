@@ -929,12 +929,17 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
     )
 
 
+def discard_attempt(work: Work) -> None:
+    """Release an unfinished import's copies. The dropped album is still intact."""
+    delete_copy(work.away / "source")
+    delete_copy(work.away / "importing")
+    delete_copy(work.folder / "library.db")
+
+
 def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
     source, importing = copied_album(work), work.away / "importing"
-    # An earlier attempt left these. The id of this attempt is saved, so they prove nothing.
-    delete_copy(work.away / "source")
-    delete_copy(importing)
+    discard_attempt(work)
 
     def useless_links(folder: str, names: List[str]) -> List[str]:
         """List the links that lead nowhere, or back to a folder above them."""
@@ -953,7 +958,6 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         dropped = placed_tracks(source)
     except OSError as error:
         if is_full(error):
-            delete_copy(work.away / "source")
             raise
         return f"The album could not be copied: {error}"
     with contextlib.closing(sqlite3.connect(library)) as own:
@@ -1153,7 +1157,12 @@ def import_album(
         with tempfile.TemporaryDirectory(prefix="nntune-") as temp:
             library = Path(temp) / "library.db"
             error = copy_library(beets_config, work.folder, library)
-            error = error or import_copy(work, beets_config, library)
+            try:
+                error = error or import_copy(work, beets_config, library)
+            except (OSError, sqlite3.Error) as why:
+                if is_full(why) and not beets_was_done(work):
+                    discard_attempt(work)
+                raise
     try:
         return finish_import(work, needs_review_dir, validator_path, error)
     except AlbumWaits:
@@ -1167,10 +1176,14 @@ def run_validator(
     validator_path: Path,
     manifest_path: Optional[Path] = None,
     lock: Optional[IO[str]] = None,
+    waiting: Iterable[Path] = (),
 ) -> Optional[str]:
     command = [sys.executable, str(validator_path), "--fix-multivalue"]
     if manifest_path is not None:
         command += ["--manifest", str(manifest_path)]
+    for folder in waiting:
+        if album_dir in folder.parents:
+            command += ["--exclude-dir", str(folder)]
     command.append(str(album_dir))
     # If only the watcher stops, the next one waits until this validator is done too.
     held = [lock.fileno()] if lock else []
@@ -1189,10 +1202,10 @@ def invalid_albums(
     Skip the folders in waiting. An album or a copy in those belongs to unfinished work.
     """
     for folder in sorted({track.parent for track in unpublished(root)}):
-        if not set(folder.parents).isdisjoint(waiting):
+        if not {folder, *folder.parents}.isdisjoint(waiting):
             continue
         if folder.is_dir():  # It can have gone to review with the folder above it.
-            error = run_validator(folder, validator_path)
+            error = run_validator(folder, validator_path, waiting=waiting)
             if error:
                 yield folder, error
 

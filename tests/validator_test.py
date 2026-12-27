@@ -555,6 +555,18 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(list(self.review.iterdir()), [])
                 self.assertEqual(self.run_pass(), "")
 
+    def test_a_full_disk_saving_the_library_leaves_room_for_smaller_albums(self):
+        big, small = self.drop(*self.big_and_small_album())
+        with self.disk_with(145_000):
+            # Big fits until the watcher saves the library beside it.
+            for _ in range(2):
+                self.assertIn("[WAIT]", self.run_pass())
+                self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+        self.run_pass()
+        self.assertEqual(self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]])
+        self.assertEqual(self.originals(), [big, small])
+        self.assertEqual(self.run_pass(), "")
+
     def test_a_copy_counts_artwork_in_a_linked_folder(self):
         self.drop(self.two_tracks())
         art = self.data / "art"
@@ -574,13 +586,16 @@ class WatcherTests(unittest.TestCase):
         with self.disk_with(0):
             self.assertIn("needs 1 MiB", self.run_pass())
 
-    def test_review_keeps_skipped_and_invalid_tracks_after_repeated_waits(self):
-        source = self.two_tracks()
+    def full_review_disk(self):
         usage = shutil.disk_usage
 
         def space(path):
             return usage(path)._replace(free=0) if path == self.review else usage(path)
 
+        return mock.patch.object(shutil, "disk_usage", space)
+
+    def test_review_keeps_skipped_and_invalid_tracks_after_repeated_waits(self):
+        source = self.two_tracks()
         for reason in ("beets skipped", "NNTune validation failed"):
             with self.subTest(reason=reason):
                 self.drop(source)
@@ -591,7 +606,7 @@ class WatcherTests(unittest.TestCase):
                 else:
                     self.flac(album / "3.flac", 3, "TITLE=No track number")
                     tracks = {"1.flac", "2.flac", "3.flac"}
-                with mock.patch.object(shutil, "disk_usage", space):
+                with self.full_review_disk():
                     for _ in range(2):
                         self.assertIn("no room for a copy", self.run_pass())
                 self.run_pass()
@@ -599,6 +614,20 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(set(self.files(self.review / "Echo")), tracks)
                 note = self.review / "Echo" / ".nntune-reason.txt"
                 self.assertIn(reason, note.read_text())
+
+    def test_a_loose_track_in_ready_excludes_tracks_waiting_for_review(self):
+        os.environ["MATCH"] = "1"
+        self.flac(self.inbox / "Old" / "2.flac", 2, "TITLE=Old", "TRACKNUMBER=2")
+        self.flac(self.ready / "1.flac", 1, "TITLE=New", "TRACKNUMBER=1")
+        with self.full_review_disk():
+            self.assertIn("[WAIT]", self.run_pass())
+            self.assertEqual(self.published(), [["New"]])
+        self.run_pass()
+        self.assertEqual(self.run_pass(), "")
+        self.assertTrue((self.review / "Old" / "2.flac").is_file())
+        manifest = json.loads((self.ready / watch.MANIFEST).read_text())
+        self.assertEqual([t["filename"] for t in manifest["tracks"]], ["1.flac"])
+        self.assertTrue((self.ready / "1.flac").is_file())
 
     def test_a_subfolder_of_an_album_waiting_for_review_is_not_published(self):
         box = self.ready / "Box"
