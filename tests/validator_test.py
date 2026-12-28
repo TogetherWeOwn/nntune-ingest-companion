@@ -1,3 +1,4 @@
+import builtins
 import contextlib
 import errno
 import importlib.util
@@ -500,6 +501,783 @@ class WatcherTests(unittest.TestCase):
                 records = [*self.ready.rglob(".nntune-original-????????.json")]
                 self.assertEqual(len(records), 1)
             step += 1
+
+    def disk_with(self, room, known=True, writes=False):
+        """Give the disk room for this many bytes. Python copies files with sendfile."""
+
+        def used():
+            files = (path for path in self.data.rglob("*") if path.is_file())
+            return sum(path.stat().st_size for path in files)
+
+        def copy(target, source, offset, count, send=os.sendfile):
+            if used() + os.fstat(source).st_size - offset > end:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return send(target, source, offset, count)
+
+        def usage(_):
+            return mock.Mock(free=end - used() if known else 2**40)
+
+        data_root = self.data.resolve()
+
+        class LimitedFile:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                self._handle.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._handle.__exit__(*args)
+
+            def write(self, data):
+                encoding = getattr(self._handle, "encoding", None) or "utf-8"
+                size = (
+                    len(data)
+                    if isinstance(data, (bytes, bytearray, memoryview))
+                    else len(data.encode(encoding))
+                )
+                if used() + size > end:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return self._handle.write(data)
+
+            def writelines(self, lines):
+                for line in lines:
+                    self.write(line)
+
+            def __getattr__(self, name):
+                return getattr(self._handle, name)
+
+        real_open = builtins.open
+
+        def open_file(file, mode="r", *args, **kwargs):
+            handle = real_open(file, mode, *args, **kwargs)
+            if (
+                isinstance(file, (str, os.PathLike))
+                and any(flag in mode for flag in "wax+")
+                and Path(os.fsdecode(file)).resolve().is_relative_to(data_root)
+            ):
+                return LimitedFile(handle)
+            return handle
+
+        end, disk = used() + room, contextlib.ExitStack()
+        disk.enter_context(mock.patch.object(os, "sendfile", copy))
+        disk.enter_context(mock.patch.object(shutil, "disk_usage", usage))
+        if writes:
+            disk.enter_context(mock.patch.object(builtins, "open", open_file))
+            disk.enter_context(mock.patch.object(io, "open", open_file))
+        return disk
+
+    def big_and_small_album(self):
+        """Make an album of more than 100 kB, and one of less than 25 kB."""
+        albums = [self.two_tracks("Big"), self.two_tracks("Small", sample=2)]
+        for track in albums[0].iterdir():
+            subprocess.run(["metaflac", "--add-padding=50000", track], check=True)
+            os.utime(track, (1, 1))
+        return albums
+
+    def drop(self, *albums):
+        self.empty()
+        for album in albums:
+            shutil.copytree(album, self.inbox / album.name)
+        return [self.files(album) for album in albums]
+
+    def test_an_album_waits_for_room_for_its_copy_and_the_others_go_on(self):
+        # The disk can be full from the start, or something else can fill it meanwhile.
+        albums, both = self.big_and_small_album(), (True, False)
+        for known, self.separate_mounts in itertools.product(both, both):
+            big, small = self.drop(*albums)
+            with self.subTest(known=known, separate_mounts=self.separate_mounts):
+                with self.disk_with(80_000, known):
+                    for _ in range(2):
+                        said = self.run_pass()
+                        (line,) = [s for s in said.splitlines() if "[WAIT]" in s]
+                        self.assertIn("no room for a copy of it", line)
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual([*self.ready.rglob("source/**/*.flac")], [])
+                self.run_pass()
+                titles = [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                self.assertEqual(self.published(), titles)
+                self.assertEqual(self.originals(), [big, small])
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.run_pass(), "")
+
+    def test_a_full_disk_saving_the_library_leaves_room_for_smaller_albums(self):
+        big, small = self.drop(*self.big_and_small_album())
+        with self.disk_with(145_000):
+            # Big fits until the watcher saves the library beside it.
+            for _ in range(2):
+                self.assertIn("[WAIT]", self.run_pass())
+                self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+        self.run_pass()
+        self.assertEqual(self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]])
+        self.assertEqual(self.originals(), [big, small])
+        self.assertEqual(self.run_pass(), "")
+
+    def test_a_full_disk_saving_the_library_with_history_still_publishes(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        albums = self.big_and_small_album()
+        for known, self.separate_mounts in itertools.product(
+            (True, False), (True, False)
+        ):
+            history.unlink(missing_ok=True)
+            big, small = self.drop(*albums)
+            with self.subTest(known=known, separate_mounts=self.separate_mounts):
+                with self.disk_with(145_000, known):
+                    for _ in range(2):
+                        self.assertIn("[WAIT]", self.run_pass())
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual(list(self.review.iterdir()), [])
+                self.run_pass()
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.originals(), [big, small])
+                self.check_published()
+                self.assertEqual([*self.data.rglob("retry*")], [])
+                self.assertEqual(self.run_pass(), "")
+                # A later drop with the same name is still skipped by beets history.
+                shutil.copytree(albums[0], self.inbox / "Big")
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Big"), big)
+
+    def test_separate_mount_full_inbox_history_retry_still_publishes(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        albums = self.big_and_small_album()
+        real_run = subprocess.run
+        real_open = builtins.open
+        real_sendfile = os.sendfile
+
+        for case, code in (
+            ("inbox-only", errno.ENOSPC),
+            ("inbox-only", errno.EDQUOT),
+            ("both-mounts", errno.ENOSPC),
+        ):
+            history.unlink(missing_ok=True)
+            self.separate_mounts = True
+            big, small = self.drop(*albums)
+            roots = (
+                (self.inbox.resolve(),)
+                if case == "inbox-only"
+                else (self.inbox.resolve(), self.ready.resolve())
+            )
+            full, triggered = [False], [False]
+
+            def in_full_mount(path, roots=roots):
+                target = Path(os.fsdecode(path)).resolve()
+                return any(target.is_relative_to(root) for root in roots)
+
+            def full_error(code=code):
+                return OSError(code, os.strerror(code))
+
+            class BlockedWriter:
+                def __init__(self, handle):
+                    self._handle = handle
+
+                def __enter__(self):
+                    self._handle.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._handle.__exit__(*args)
+
+                def write(self, data):
+                    if full[0]:
+                        raise full_error()
+                    return self._handle.write(data)
+
+                def writelines(self, lines):
+                    for line in lines:
+                        self.write(line)
+
+                def __getattr__(self, name):
+                    return getattr(self._handle, name)
+
+            def open_file(path, mode="r", *args, **kwargs):
+                handle = real_open(path, mode, *args, **kwargs)
+                if (
+                    isinstance(path, (str, os.PathLike))
+                    and any(flag in mode for flag in "wax+")
+                    and in_full_mount(path)
+                ):
+                    return BlockedWriter(handle)
+                return handle
+
+            def sendfile(dst, src, offset, count):
+                if full[0] and in_full_mount(os.readlink(f"/proc/self/fd/{dst}")):
+                    raise full_error()
+                return real_sendfile(dst, src, offset, count)
+
+            def disk_usage(path):
+                return mock.Mock(free=0 if full[0] and in_full_mount(path) else 10**7)
+
+            def run_beet(command, **options):
+                result = real_run(command, **options)
+                if (
+                    command[0] == "beet"
+                    and "import" in command
+                    and Path(command[-1]).name == "Big"
+                    and not triggered[0]
+                ):
+                    full[0] = triggered[0] = True
+                return result
+
+            with self.subTest(case=case, code=code):
+                with (
+                    mock.patch.object(shutil, "disk_usage", side_effect=disk_usage),
+                    mock.patch.object(os, "sendfile", side_effect=sendfile),
+                    mock.patch.object(builtins, "open", side_effect=open_file),
+                    mock.patch.object(io, "open", side_effect=open_file),
+                    mock.patch.object(subprocess, "run", side_effect=run_beet),
+                ):
+                    self.assertIn("[WAIT]", self.run_pass())
+                    self.assertTrue([*self.data.rglob("retry*")])
+                    self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("importing")], [])
+                    self.assertEqual([*self.data.rglob("library.db")], [])
+                    full[0] = False
+                    self.run_pass()
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.originals(), [big, small])
+                self.check_published()
+                self.assertEqual([*self.data.rglob("retry*")], [])
+                self.assertEqual(self.run_pass(), "")
+                shutil.copytree(albums[0], self.inbox / "Big")
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Big"), big)
+
+    def test_missing_root_folder_waits_on_full_disk_and_recovers_in_main(self):
+        small = self.two_tracks("Small", sample=2)
+        real_mkdir = os.mkdir
+
+        for root_name, code in itertools.product(
+            ("review", "inbox"), (errno.ENOSPC, errno.EDQUOT)
+        ):
+            self.drop(small)
+            target = getattr(self, root_name)
+            shutil.rmtree(target)
+
+            def fail_root(path, *args, target=target, code=code, **kwargs):
+                if Path(path) == target:
+                    raise OSError(code, os.strerror(code))
+                return real_mkdir(path, *args, **kwargs)
+
+            with self.subTest(root=root_name, code=code):
+                with mock.patch.object(os, "mkdir", side_effect=fail_root):
+                    said = self.run_pass()
+                self.assertIn("[WAIT] A disk is full", said)
+                self.assertEqual(self.status, 1)
+                self.assertEqual(self.published(), [])
+                self.assertFalse(target.exists())
+                self.run_pass()
+                self.assertEqual(self.status, 0)
+                self.assertTrue(target.is_dir())
+                if root_name == "review":
+                    self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+
+        with self.subTest(case="main-daemon-recovers"):
+            self.drop(small)
+            shutil.rmtree(self.review)
+            blocked, sleeps = [True], [0]
+
+            def fail_review(path, *args, **kwargs):
+                if blocked[0] and Path(path) == self.review:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_mkdir(path, *args, **kwargs)
+
+            def fake_sleep(_):
+                sleeps[0] += 1
+                if sleeps[0] == 1:
+                    blocked[0] = False
+                else:
+                    raise StopIteration
+
+            argv = ["watch", "--data-dir", str(self.data), "--interval", "1"]
+            with (
+                mock.patch.object(os, "mkdir", side_effect=fail_review),
+                mock.patch.object(watch.time, "sleep", side_effect=fake_sleep),
+                mock.patch("sys.argv", argv),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(StopIteration):
+                    watch.main()
+            self.assertEqual(sleeps[0], 2)
+            self.assertTrue(self.review.is_dir())
+            self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+
+        with self.subTest(case="eacces-not-masked"):
+            self.drop(small)
+            shutil.rmtree(self.review)
+
+            def deny_review(path, *args, **kwargs):
+                if Path(path) == self.review:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_mkdir(path, *args, **kwargs)
+
+            with mock.patch.object(os, "mkdir", side_effect=deny_review):
+                with self.assertRaises(PermissionError):
+                    self.run_pass()
+
+    def test_a_copy_counts_artwork_in_a_linked_folder(self):
+        self.drop(self.two_tracks())
+        art = self.data / "art"
+        self.put({art / "poster": b"x" * 2**20})
+        (art / "loop").symlink_to(art)
+        (self.inbox / "Echo" / "art").symlink_to(art)
+        disk = mock.Mock(free=2**20)
+        with mock.patch.object(shutil, "disk_usage", return_value=disk):
+            for _ in range(2):
+                self.assertIn("needs 2 MiB", self.run_pass())
+                self.assertEqual(self.published(), [])
+        self.run_pass()
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+
+    def test_a_copy_of_exactly_one_mib_reports_one_mib(self):
+        self.put({self.inbox / "Album" / "01.flac": b"x" * 2**20})
+        with self.disk_with(0):
+            self.assertIn("needs 1 MiB", self.run_pass())
+
+    def test_copy_size_check_handles_linked_folder_dag_without_exponential_walk(self):
+        dag = self.data.parent / "dag"
+        shutil.rmtree(dag, ignore_errors=True)
+        self.put({dag / "d0" / "cover": b"x" * 100})
+        for i in range(1, 21):
+            level = dag / f"d{i}"
+            level.mkdir()
+            (level / "a").symlink_to(f"../d{i - 1}")
+            (level / "b").symlink_to(f"../d{i - 1}")
+        self.drop(self.two_tracks("Big"), self.two_tracks("Small", sample=2))
+        (self.inbox / "Big" / "art").symlink_to(dag / "d20")
+        dag_root = dag.resolve()
+        real_iterdir = Path.iterdir
+        visits = [0]
+
+        def count_iterdir(path):
+            resolved = path.resolve()
+            if resolved == dag_root or dag_root in resolved.parents:
+                visits[0] += 1
+            return real_iterdir(path)
+
+        with (
+            self.disk_with(80_000),
+            mock.patch.object(Path, "iterdir", count_iterdir),
+        ):
+            said = self.run_pass()
+        self.assertIn("needs 101 MiB", said)
+        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+        self.assertLess(visits[0], 100)
+
+    def test_partial_retry_import_leaves_skipped_tracks_at_standard_source_path(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        album = self.big_and_small_album()[0]
+        self.put({album / "CD2" / "3.flac": b"three"})
+        self.drop(album)
+        seen = []
+        real_finish = watch.finish_import
+
+        def check_source(work, *args, **kwargs):
+            seen.append(
+                (
+                    (work.away / "source" / "Big" / "CD2" / "3.flac").is_file(),
+                    (work.away / "source" / "retry-1").exists(),
+                )
+            )
+            return real_finish(work, *args, **kwargs)
+
+        with self.disk_with(145_000, known=False):
+            self.assertIn("[WAIT]", self.run_pass())
+        self.assertTrue([*self.data.rglob("retry*")])
+        with mock.patch.object(watch, "finish_import", side_effect=check_source):
+            self.run_pass()
+        self.assertEqual(seen, [(True, False)])
+        self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+        self.assertEqual(self.files(self.review / "Big"), {"CD2/3.flac": b"three"})
+        note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+        self.assertIn("beets skipped", note)
+        self.assertEqual([*self.data.rglob("retry*")], [])
+        self.assertEqual(self.run_pass(), "")
+
+    def full_review_disk(self):
+        usage = shutil.disk_usage
+
+        def space(path):
+            return usage(path)._replace(free=0) if path == self.review else usage(path)
+
+        return mock.patch.object(shutil, "disk_usage", space)
+
+    def test_review_keeps_skipped_and_invalid_tracks_after_repeated_waits(self):
+        source = self.two_tracks()
+        for reason in ("beets skipped", "NNTune validation failed"):
+            with self.subTest(reason=reason):
+                self.drop(source)
+                album = self.inbox / "Echo"
+                if reason == "beets skipped":
+                    self.put({album / "CD2/3.flac": b"three"})
+                    tracks = {"CD2/3.flac"}
+                else:
+                    self.flac(album / "3.flac", 3, "TITLE=No track number")
+                    tracks = {"1.flac", "2.flac", "3.flac"}
+                with self.full_review_disk():
+                    for _ in range(2):
+                        self.assertIn("no room for a copy", self.run_pass())
+                self.run_pass()
+                self.assertEqual(self.run_pass(), "")
+                self.assertEqual(set(self.files(self.review / "Echo")), tracks)
+                note = self.review / "Echo" / ".nntune-reason.txt"
+                self.assertIn(reason, note.read_text())
+
+    def test_an_album_in_ready_excludes_tracks_waiting_for_review(self):
+        with self.subTest(case="album-parent"):
+            self.flac(
+                self.ready / "Artist" / "Old" / "2.flac",
+                2,
+                "TITLE=Old",
+                "TRACKNUMBER=2",
+            )
+            with self.full_review_disk():
+                self.assertIn("[WAIT]", self.run_pass(skip_beets=True))
+            self.flac(self.ready / "Artist" / "1.flac", 1, "TITLE=New", "TRACKNUMBER=1")
+            with self.full_review_disk():
+                self.assertIn("[WAIT]", self.run_pass(skip_beets=True))
+                self.assertEqual(self.published(), [["New"]])
+            self.run_pass(skip_beets=True)
+            self.assertEqual(self.run_pass(skip_beets=True), "")
+            self.assertTrue((self.review / "Old" / "2.flac").is_file())
+            manifest = json.loads((self.ready / "Artist" / watch.MANIFEST).read_text())
+            self.assertEqual([t["filename"] for t in manifest["tracks"]], ["1.flac"])
+            self.assertTrue((self.ready / "Artist" / "1.flac").is_file())
+
+        with self.subTest(case="loose-in-ready"):
+            self.empty()
+            os.environ["MATCH"] = "1"
+            self.flac(self.inbox / "Old" / "2.flac", 2, "TITLE=Old", "TRACKNUMBER=2")
+            self.flac(self.ready / "1.flac", 1, "TITLE=New", "TRACKNUMBER=1")
+            with self.full_review_disk():
+                said = self.run_pass()
+                self.assertIn("[WAIT]", said)
+                self.assertIn("Put the loose files", said)
+                self.assertEqual(self.status, 1)
+                self.assertEqual(self.published(), [])
+                self.assertFalse((self.ready / watch.MANIFEST).exists())
+            self.run_pass()
+            self.assertTrue((self.review / "Old" / "2.flac").is_file())
+            self.assertFalse((self.ready / watch.MANIFEST).exists())
+            self.assertTrue((self.ready / "1.flac").is_file())
+
+    def test_a_subfolder_of_an_album_waiting_for_review_is_not_published(self):
+        box = self.ready / "Box"
+        for sample, folder in enumerate((box, box / "Bonus", self.ready / "Solo"), 1):
+            self.flac(
+                folder / "1.flac", sample, f"TITLE={folder.name}", "TRACKNUMBER=1"
+            )
+        tracks = self.files(box)
+        mkdir = os.mkdir
+
+        def full_review(path, *args, **kwargs):
+            if Path(path).parent == self.review:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(os, "mkdir", full_review):
+            for _ in range(2):
+                self.assertIn("[WAIT]", self.run_pass(skip_beets=True))
+                self.assertEqual(self.published(), [["Solo"]])
+                self.assertEqual(self.files(box), tracks)
+        self.run_pass(skip_beets=True)
+        self.assertEqual(self.files(self.review / "Box"), tracks)
+        self.assertEqual(list(self.review.rglob("nntune-manifest.json")), [])
+        self.assertEqual(self.published(), [["Solo"]])
+
+    def test_an_album_waits_for_room_on_its_way_to_review(self):
+        big = {"1.flac": b"a" * 60_000, "2.flac": b"b" * 60_000}
+        small = {"1.flac": b"c" * 16_000}
+        for known in (True, False):
+            self.empty()
+            self.put({self.ready / "Big" / name: data for name, data in big.items()})
+            self.put(
+                {self.ready / "Small" / name: data for name, data in small.items()}
+            )
+            with self.subTest(known=known), self.disk_with(80_000, known):
+                for _ in range(2):
+                    self.assertIn("no room for a copy", self.run_pass())
+                    self.assertEqual(self.files(self.review / "Small"), small)
+                    self.assertEqual([*self.review.rglob("copy/*")], [])
+            self.run_pass()
+            self.assertEqual(self.files(self.review / "Big"), big)
+            self.assertEqual(self.originals(), [big, small])
+            self.assertEqual(self.run_pass(), "")
+
+    def test_failed_import_releases_copies_for_review_and_smaller_albums(self):
+        albums = self.big_and_small_album()
+        real_run = subprocess.run
+        real_mkdir = os.mkdir
+        real_matches = watch.library_matches_files
+        full = OSError(errno.ENOSPC, "No space left on device")
+
+        with self.subTest(case="beets-exits-nonzero"):
+            self.separate_mounts = False
+            os.environ["MATCH"] = "1"
+            self.drop(*albums)
+            big_calls = [0]
+
+            def fill_and_fail(command, **options):
+                if command[0] == "beet" and "import" in command:
+                    if Path(command[-1]).name == "Big":
+                        big_calls[0] += 1
+                        dest = Path(command[command.index("-d") + 1])
+                        partial = dest / "Alice" / "Big" / ".1.flac.x.beets"
+                        partial.parent.mkdir(parents=True, exist_ok=True)
+                        partial.write_bytes(b"x" * shutil.disk_usage(self.data).free)
+                        return subprocess.CompletedProcess(
+                            command,
+                            1,
+                            "",
+                            "OSError: [Errno 28] No space left on device",
+                        )
+                return real_run(command, **options)
+
+            with (
+                self.disk_with(160_000, writes=True),
+                mock.patch.object(subprocess, "run", side_effect=fill_and_fail),
+            ):
+                for i in range(3):
+                    said = self.run_pass()
+                    if i > 0:
+                        self.assertEqual(said, "")
+                    self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                    note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+                    self.assertIn("beets exited 1", note)
+                    self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("importing")], [])
+            self.assertEqual(big_calls[0], 1)
+
+        with self.subTest(case="unsure-titles"):
+            self.separate_mounts = False
+            os.environ["MATCH"] = "1"
+            self.empty()
+            repeated = self.data.parent / "RepeatedBig"
+            shutil.rmtree(repeated, ignore_errors=True)
+            for number in (1, 2):
+                track = repeated / f"{number}.flac"
+                self.flac(track, number, "TITLE=Echo")
+                subprocess.run(["metaflac", "--add-padding=50000", track], check=True)
+                os.utime(track, (1, 1))
+            self.drop(repeated, albums[1])
+            places = json.dumps(
+                [
+                    {"TITLE": "Echo", "DISCNUMBER": "1", "TRACKNUMBER": "1"},
+                    {"TITLE": "Echo", "DISCNUMBER": "2", "TRACKNUMBER": "1"},
+                ]
+            )
+
+            def run_with_places(command, **options):
+                if command[0] == "beet" and "import" in command:
+                    env = {**os.environ}
+                    if Path(command[-1]).name == "RepeatedBig":
+                        env["PLACES"] = places
+                    else:
+                        env.pop("PLACES", None)
+                    return real_run(command, env=env, **options)
+                return real_run(command, **options)
+
+            with (
+                self.disk_with(140_000, known=False, writes=True),
+                mock.patch.object(subprocess, "run", side_effect=run_with_places),
+            ):
+                self.run_pass()
+                self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                note = (self.review / "RepeatedBig" / ".nntune-reason.txt").read_text()
+                self.assertIn("repeated titles", note)
+                self.assertEqual([*self.data.rglob("source")], [])
+                self.assertEqual([*self.data.rglob("importing")], [])
+                self.assertEqual(self.run_pass(), "")
+
+        with self.subTest(case="library-mismatch"):
+            self.separate_mounts = False
+            os.environ["MATCH"] = "1"
+            self.drop(*albums)
+
+            def mismatch_big(work):
+                if work.record["name"] == "Big":
+                    return False
+                return real_matches(work)
+
+            with (
+                self.disk_with(160_000, writes=True),
+                mock.patch.object(
+                    watch, "library_matches_files", side_effect=mismatch_big
+                ),
+            ):
+                self.run_pass()
+                self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+                self.assertIn("do not match its library", note)
+                self.assertEqual([*self.data.rglob("source")], [])
+                self.assertEqual([*self.data.rglob("importing")], [])
+                self.assertEqual([*self.data.rglob("library.db")], [])
+                self.assertEqual(self.run_pass(), "")
+
+        with self.subTest(case="full-review-record"):
+            self.separate_mounts = True
+            os.environ["MATCH"] = "1"
+            self.drop(*albums)
+            big_calls = [0]
+            block_review = [True]
+
+            def fail_big(command, **options):
+                if command[0] == "beet" and "import" in command:
+                    if Path(command[-1]).name == "Big":
+                        big_calls[0] += 1
+                        dest = Path(command[command.index("-d") + 1])
+                        partial = dest / "Alice" / "Big" / ".1.flac.x.beets"
+                        partial.parent.mkdir(parents=True, exist_ok=True)
+                        partial.write_bytes(b"partial")
+                        return subprocess.CompletedProcess(
+                            command, 1, "", "beets failed"
+                        )
+                return real_run(command, **options)
+
+            def fail_review_mkdir(path, *args, **kwargs):
+                if block_review[0] and Path(path).parent == self.review:
+                    raise full
+                return real_mkdir(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(subprocess, "run", side_effect=fail_big),
+                mock.patch.object(os, "mkdir", side_effect=fail_review_mkdir),
+            ):
+                for _ in range(2):
+                    self.assertIn("[WAIT]", self.run_pass())
+                    self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                    self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("importing")], [])
+                    self.assertEqual(big_calls[0], 1)
+                block_review[0] = False
+                self.run_pass()
+                note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+                self.assertIn("beets exited 1", note)
+                self.assertEqual(big_calls[0], 1)
+                self.assertEqual(self.run_pass(), "")
+
+    def test_unmatched_album_releases_copies_before_moving_to_review(self):
+        albums = self.big_and_small_album()
+        real_run = subprocess.run
+
+        def match_only_small(command, **options):
+            if command[0] == "beet" and "import" in command:
+                env = {**os.environ}
+                if Path(command[-1]).name == "Big":
+                    env.pop("MATCH", None)
+                else:
+                    env["MATCH"] = "1"
+                return real_run(command, env=env, **options)
+            return real_run(command, **options)
+
+        for room, known in ((158_000, True), (140_000, False)):
+            self.separate_mounts = False
+            self.drop(*albums)
+            with (
+                self.subTest(room=room, known=known),
+                self.disk_with(room, known, writes=True),
+                mock.patch.object(subprocess, "run", side_effect=match_only_small),
+            ):
+                for i in range(3):
+                    said = self.run_pass()
+                    if i > 0:
+                        self.assertEqual(said, "")
+                    self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                    note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+                    self.assertIn("beets skipped", note)
+                    self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("importing")], [])
+                    self.assertEqual([*self.data.rglob("imported")], [])
+                    self.assertEqual([*self.data.rglob("library.db")], [])
+
+    def test_an_album_waits_when_making_a_copy_folder_hits_a_full_disk(self):
+        albums = self.big_and_small_album()
+        self.put({albums[0] / "extras" / "art": b"cover"})
+        full = OSError(errno.ENOSPC, "No space left on device")
+        real_mkdir = os.mkdir
+
+        del os.environ["MATCH"]
+        self.separate_mounts = True
+        big, small = self.drop(*albums)
+
+        def fail_copy_extras(path, *args, **kwargs):
+            if Path(path).parts[-2:] == ("copy", "extras"):
+                raise full
+            return real_mkdir(path, *args, **kwargs)
+
+        with self.subTest(case="review-nested-mkdir"):
+            with mock.patch.object(os, "mkdir", side_effect=fail_copy_extras):
+                for _ in range(2):
+                    said = self.run_pass()
+                    self.assertIn("no room for a copy", said)
+                    self.assertEqual(self.files(self.review / "Small"), small)
+                    self.assertEqual([*self.review.rglob("copy")], [])
+            for _ in range(2):
+                self.run_pass()
+            self.assertEqual(self.files(self.review / "Big"), big)
+            self.assertEqual(self.originals(), [big, small])
+            self.assertEqual(self.run_pass(), "")
+
+        os.environ["MATCH"] = "1"
+        self.separate_mounts = False
+        for case, parts, once in (
+            ("import-source-mkdir", ("source",), True),
+            ("import-album-mkdir", ("source", "Big"), True),
+            ("import-nested-mkdir", ("source", "Big", "extras"), False),
+        ):
+            big, small = self.drop(*albums)
+            remaining = [1]
+
+            def fail_import_mkdir(path, *args, parts=parts, once=once, **kwargs):
+                if Path(path).parts[-len(parts) :] == parts and (
+                    not once or remaining[0] > 0
+                ):
+                    remaining[0] -= 1
+                    raise full
+                return real_mkdir(path, *args, **kwargs)
+
+            with self.subTest(case=case):
+                with mock.patch.object(os, "mkdir", side_effect=fail_import_mkdir):
+                    for _ in range(1 if once else 2):
+                        said = self.run_pass()
+                        self.assertIn("no room for a copy", said)
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual(list(self.review.iterdir()), [])
+                        self.assertEqual([*self.ready.rglob("source")], [])
+                for _ in range(2):
+                    self.run_pass()
+                titles = [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                self.assertEqual(self.published(), titles)
+                self.assertEqual(self.originals(), [big, small])
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.run_pass(), "")
+
+    def test_a_disk_without_room_for_a_record_does_not_stop_the_watcher(self):
+        file = OSError(errno.ENOSPC, "No space left on device")
+        library = sqlite3.OperationalError("database or disk is full")
+        library.sqlite_errorcode = sqlite3.SQLITE_FULL
+        steps = ((tempfile, "mkdtemp", file), (watch, "import_copy", library))
+        for place, step, full in steps:
+            self.empty()
+            self.put({self.inbox / "Album" / "01.flac": b"one"})
+            with self.subTest(step=step):
+                with mock.patch.object(place, step, side_effect=full):
+                    self.assertIn("[WAIT] A disk is full", self.run_pass())
+                self.assertEqual(self.audio(), [b"one"])
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Album"), {"01.flac": b"one"})
 
     def test_an_import_that_outlives_the_watcher_is_waited_for(self):
         source = self.two_tracks()
