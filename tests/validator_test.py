@@ -1986,6 +1986,21 @@ class WatcherTests(unittest.TestCase):
             self.run_pass()
         self.assertEqual(self.files(self.inbox), {"Album/01.flac": b"one"})
 
+    def test_a_file_that_is_filled_in_place_with_a_fixed_future_date_waits(self):
+        track = self.inbox / "Album" / "01.flac"
+        self.put({track: b"   "})
+        os.utime(track, (2**32, 2**32))
+
+        def fill(_):
+            seen = track.stat().st_ctime_ns
+            while track.stat().st_ctime_ns == seen:  # Its clock ticks in milliseconds.
+                track.write_bytes(b"one")
+                os.utime(track, (2**32, 2**32))
+
+        with mock.patch.object(watch.time, "sleep", fill):
+            self.run_pass()
+        self.assertEqual(self.files(self.inbox), {"Album/01.flac": b"one"})
+
     def test_a_growing_file_with_a_fixed_future_date_waits_then_imports(self):
         os.environ["MATCH"] = "1"
         source = self.data.parent / "Loose.flac"
