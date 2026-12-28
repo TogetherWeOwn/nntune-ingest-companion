@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -624,8 +625,8 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
                     (self.ready / "Artist").chmod(0o555)
                     rc1, out1 = self.run_pass(skip_beets=True)
                     self.assertEqual(rc1, 1)
-                    self.assertIn("[WAIT]", out1)
-                    self.assertIn(str(self.ready / "Artist"), out1)
+                    self.assertIn(f"[WAIT] {moved[0]} waits. ", out1)
+                    self.assertIn(f"because {self.ready / 'Artist'} is read-only", out1)
                     self.assertEqual([f for _, f, _ in self.review_albums()], [later])
                     (self.ready / "Artist").chmod(0o755)
                     rc2, out2 = self.run_pass(skip_beets=True)
@@ -639,6 +640,56 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
                 more = killed
             step += 1
         self.assertTrue(exercised)
+
+    def test_a_validator_that_outlives_the_watcher_cannot_replace_a_manifest(self):
+        """The first validator writes late: after the next run wrote its CD2 manifest."""
+        marks = self.root / "marks"
+        marks.mkdir()
+        late = f"""#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+marks, album = Path({str(marks)!r}), Path(sys.argv[-1])
+def wait_for(name, seconds):
+    end = time.monotonic() + seconds
+    while not (marks / name).exists() and time.monotonic() < end:
+        time.sleep(0.01)
+first = not (marks / "started").exists()
+if first:
+    (marks / "started").touch()
+    wait_for("CD2", 2)
+"""
+        body = SYNTHETIC_VALIDATOR.split("\n", 1)[1]
+        end = """
+(marks / ("late" if first else album.name)).touch()
+if album.name == "CD2":
+    wait_for("late", 10)
+"""
+        self.validator.write_text(late + body + end, encoding="utf-8")
+        album = {"CD1/01.flac": b"VALID:cd1", "CD2/01.flac": b"VALID:cd2"}
+        self.put({self.inbox / "Album" / k: v for k, v in album.items()})
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                self.run_pass(beet_mode="match")
+            finally:
+                os._exit(1)
+        deadline = time.monotonic() + 30
+        while not (marks / "started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        self.assertTrue((marks / "started").exists())
+        self.assertFalse((marks / "late").exists())
+
+        self.assertEqual(self.run_pass(beet_mode="match")[0], 0)
+        self.assertTrue((marks / "late").exists())
+        found = {
+            Path(rel).parent.name: [track["marker"] for track in manifest["tracks"]]
+            for rel, manifest in self.ready_manifests()
+        }
+        self.assertEqual(found, {"CD1": ["VALID:cd1"], "CD2": ["VALID:cd2"]})
+        self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
 
     def test_a_validator_that_prints_raw_bytes_sends_only_its_album_to_review(self):
         # A validator can print a name as it is on disk, and that is not always UTF-8.

@@ -40,6 +40,7 @@ typecheck:
 test:
 	node --test tests/worker.test.js
 	python3 tests/validator_test.py
+	python3 -I -S tests/server_upload_test.py
 	python3 -I -S tests/dropbox_client_test.py
 	node --test tests/integration.test.js
 	docker build --target pqc-test --progress=plain .
