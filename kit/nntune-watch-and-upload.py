@@ -63,7 +63,7 @@ def folder_is_settled(
 ) -> bool:
     skip = set(excluded)
 
-    def snapshot() -> Dict[Path, Tuple[float, int]]:
+    def snapshot() -> Dict[Path, Tuple[float, int, int]]:
         # A stopped validator can leave a part of a manifest. That is no change by someone.
         files = (
             (p, p.stat())
@@ -72,15 +72,16 @@ def folder_is_settled(
             and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
             and (not skip or skip.isdisjoint(p.parents))
         )
-        return {p: (info.st_mtime, info.st_size) for p, info in files}
+        return {p: (i.st_mtime, i.st_size, i.st_ctime_ns) for p, i in files}
 
     try:
         now, before = time.time(), snapshot()
-        if any(0 <= now - date < settle_seconds for date, _ in before.values()):
+        if any(0 <= now - date < settle_seconds for date, *_ in before.values()):
             return False
-        if all(date <= now for date, _ in before.values()):
+        if all(date <= now for date, *_ in before.values()):
             return True
         # A date ahead of this clock does not tell when a file changed, so look twice.
+        # A program can set the date and the size, but every write moves the change time.
         time.sleep(settle_seconds)
         return snapshot() == before
     except FileNotFoundError:
