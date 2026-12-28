@@ -1107,7 +1107,11 @@ def run_validator(
     # If only the watcher stops, the next one waits until this validator is done too.
     held = [lock.fileno()] if lock else []
     proc = subprocess.run(
-        command, capture_output=True, text=True, errors="backslashreplace", pass_fds=held
+        command,
+        capture_output=True,
+        text=True,
+        errors="backslashreplace",
+        pass_fds=held,
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
