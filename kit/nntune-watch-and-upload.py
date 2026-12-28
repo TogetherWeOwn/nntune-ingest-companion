@@ -790,6 +790,11 @@ def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
                 query = "SELECT name FROM sqlite_master WHERE type = 'table'"
                 tables = {name for (name,) in own.execute(query)}
     except sqlite3.Error as error:
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+            album = folder.with_name(folder.name + "-album")
+            raise AlbumWaits(
+                album, f"Free disk space to copy the beets library {library}: {error}"
+            ) from error
         return f"Cannot use the beets library {library}: {error}"
     if not tables <= TABLES:
         return "The watcher does not support the library of this version of beets."

@@ -2654,6 +2654,55 @@ class WatcherTests(unittest.TestCase):
         self.run_pass(settle_seconds=0)
         self.assertEqual(self.entries(), {"Echo 1": ["Echo 1"], "Echo 2": ["Echo 2"]})
 
+    def pass_with_backup_error(self, statement):
+        connect = sqlite3.connect
+        copies = []
+
+        def prepare_copy(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            if Path(path).name == "library.db":
+                copies.append(Path(path))
+                db.execute(statement)
+            return db
+
+        with mock.patch.object(sqlite3, "connect", prepare_copy):
+            said = self.run_pass()
+        (copy,) = copies
+        self.assertFalse(copy.exists())
+        return said
+
+    def test_an_album_waits_when_the_library_backup_runs_out_of_space(self):
+        source = self.two_tracks()
+        shutil.copytree(source, self.inbox / "Album")
+        said = self.pass_with_backup_error("PRAGMA max_page_count = 1")
+        self.assertIn("[WAIT]", said)
+        self.assertEqual(self.status, 1)
+        (queued,) = self.inbox.glob("*/1.flac")
+        self.assertEqual(self.files(queued.parent), self.files(source))
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(self.files(self.ready), {})
+        self.assertEqual(self.published(), [])
+        self.assertEqual(self.entries(), {})
+
+        for _ in range(2):
+            self.run_pass()
+            self.assertEqual(self.status, 0)
+            self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+            self.check_published()
+            self.assertEqual(self.originals(), [self.files(source)])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assertEqual(list(self.review.iterdir()), [])
+
+    def test_other_library_backup_errors_go_to_review(self):
+        source = self.two_tracks()
+        shutil.copytree(source, self.inbox / "Album")
+        said = self.pass_with_backup_error("BEGIN IMMEDIATE")
+        self.assertNotIn("[WAIT]", said)
+        (album,) = self.review.iterdir()
+        self.assertEqual(self.files(album), self.files(source))
+        reason = (album / ".nntune-reason.txt").read_text()
+        self.assertIn("destination database is in use", reason)
+
     def test_a_library_that_cannot_be_kept_right_stops_the_import_first(self):
         source = self.two_tracks()
         whole = {path.name: path.read_bytes() for path in source.iterdir()}
