@@ -1394,7 +1394,13 @@ def run_validator(
     command.append(str(album_dir))
     # If only the watcher stops, the next one waits until this validator is done too.
     held = [lock.fileno()] if lock else []
-    proc = subprocess.run(command, capture_output=True, text=True, pass_fds=held)
+    proc = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        errors="backslashreplace",
+        pass_fds=held,
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
