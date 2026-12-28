@@ -87,6 +87,7 @@ Each original has a hidden folder of its own, beside the place where you dropped
 - Sometimes the watcher has to change the text of a link for that. If it could not give the folder of the link its exact permissions back, the album waits where you put it, and the other albums go on. The log then has a line that starts with `[WAIT]`. It names the folder and says what to do. This can only happen when the watcher does not run as root.
 - An album that has to go to `music/needs-review/` waits too if its own folder is read-only for the watcher. An album from `music/inbox/` then waits under the hidden name that the `[WAIT]` line gives. The line starts with the place where the album is now, and ends with the last line of the error. Make that folder writable, for example with `chmod u+w`, and the next pass moves the album. The whole error is then in its `.nntune-reason.txt`. beets does not look it up again.
 - An original needs as much space as its album. While the watcher works on an album, it can need up to three times that space.
+- If the disk has no room for a copy of an album, the album waits and the other albums go on. The `[WAIT]` line says how much room the copy needs. Once there is room, the next passes finish the album.
 - After a stop, a `.json` file can remain without its folder. You can delete it.
 
 The watcher never deletes an original. Delete them yourself, one album at a time:
@@ -115,7 +116,7 @@ If beets imported the album before, it now goes to `music/needs-review/`. For an
 
 #### Albums that you put straight into `music/ready/`
 
-The watcher checks each folder in `music/ready/`, whatever its name is. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
+The watcher checks each folder in `music/ready/`, whatever its name is. It waits until no file in the folder has changed for five seconds, so you can copy an album there while it runs, unless your copy tool preserves old file timestamps (such as `cp -p` or `rsync -a`). In that case, stop the watcher or copy into a folder outside `music/ready/` first and move it in once complete. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
 An album that fails goes to `music/needs-review/`. With Docker, that is a copy, and the original is set aside beside its old place. Without Docker, an album without links is moved itself, and no original is left. The same is true for an album from `music/inbox/` that goes to review as a whole.
 
