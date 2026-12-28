@@ -164,6 +164,8 @@ def end_work(work: Work) -> None:
         "copy",
         "reason",
         "reason.tmp",
+        "retry",
+        "retry.tmp",
         "link",
         "loose",
         "move.json",
@@ -497,7 +499,9 @@ def copy_folder(
     )
     if size > shutil.disk_usage(disk).free:
         raise full
-    root = copy if copy.parent.exists() else copy.parent
+    root = copy
+    while root.parent != root and not root.parent.exists():
+        root = root.parent
     try:
         copy_dir(source, copy)
     except OSError as error:
@@ -627,7 +631,27 @@ def keep_taken_links(work: Work) -> None:
 
 def copied_album(work: Work) -> Path:
     """The copy of the album that beets takes the tracks from."""
-    return work.away / "source" / work.record["name"]
+    base = work.away / "source"
+    with contextlib.suppress(OSError, ValueError):
+        attempt = int((work.folder / "retry").read_text(encoding="utf-8"))
+        if attempt > 0:
+            base /= f"retry-{attempt}"
+    return base / work.record["name"]
+
+
+def next_retry(work: Work) -> None:
+    """Use a fresh source path on the next try so incremental beets does not skip it."""
+    marker, tmp = work.folder / "retry", work.folder / "retry.tmp"
+    attempt = 0
+    with contextlib.suppress(OSError, ValueError):
+        attempt = int(marker.read_text(encoding="utf-8"))
+    try:
+        tmp.write_text(str(attempt + 1), encoding="utf-8")
+        tmp.replace(marker)
+    except OSError as error:
+        if not is_full(error):
+            raise
+        tmp.unlink(missing_ok=True)
 
 
 def is_imported(work: Work) -> bool:
@@ -990,6 +1014,14 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
             path = os.fsencode(source / name)
             own.execute("UPDATE items SET path = ? WHERE id = ?", (path, item))
         own.commit()
+    need = library.stat().st_size
+    if need > shutil.disk_usage(work.folder).free:
+        discard_attempt(work)
+        raise AlbumWaits(
+            taken,
+            f"The disk with {work.folder.parent} has no room for the library copy, "
+            f"which needs {math.ceil(need / 2**20)} MiB. Make room there.",
+        )
     importing.mkdir()
     attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
     beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
@@ -1002,28 +1034,34 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     if proc.returncode != 0:
         discard_attempt(work)
         return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
-    # Check this before the library is saved, so that a saved one is always of a sure import.
-    unsure = unsure_titles(dropped, placed_tracks(importing))
-    if unsure:
-        discard_attempt(work)
-        return unsure
-    with contextlib.closing(sqlite3.connect(library)) as own:
-        has_added = own.execute(
-            "SELECT 1 FROM items JOIN item_attributes ON entity_id = items.id"
-            " WHERE key = ? LIMIT 1",
-            (NEW,),
-        ).fetchone()
-    if not has_added:
-        left = any(not path.is_dir() for path in importing.rglob("*"))
-        discard_attempt(work)
-        if left:
+    try:
+        # Check this before the library is saved, so that a saved one is always of a sure import.
+        unsure = unsure_titles(dropped, placed_tracks(importing))
+        if unsure:
+            discard_attempt(work)
+            return unsure
+        with contextlib.closing(sqlite3.connect(library)) as own:
+            has_added = own.execute(
+                "SELECT 1 FROM items JOIN item_attributes ON entity_id = items.id"
+                " WHERE key = ? LIMIT 1",
+                (NEW,),
+            ).fetchone()
+        if not has_added:
+            left = any(not path.is_dir() for path in importing.rglob("*"))
+            discard_attempt(work)
+            if left:
+                return "The files that beets moved do not match its library."
+            return SKIPPED if find_tracks(taken_album(work)) else ""
+        shutil.copy(library, work.folder / "library.db")
+        if not library_matches_files(work):
+            discard_attempt(work)
             return "The files that beets moved do not match its library."
-        return SKIPPED if find_tracks(taken_album(work)) else ""
-    shutil.copy(library, work.folder / "library.db")
-    if not library_matches_files(work):
-        discard_attempt(work)
-        return "The files that beets moved do not match its library."
-    importing.rename(work.away / "imported")
+        importing.rename(work.away / "imported")
+    except (OSError, sqlite3.Error) as error:
+        if is_full(error) and not beets_was_done(work):
+            discard_attempt(work)
+            next_retry(work)
+        raise
     return ""
 
 
@@ -1305,7 +1343,10 @@ def process_once(
             print(f"[WAIT] A disk is full, so an album waits. Make room. ({error})")
 
     for d in (inbox_dir, ready_dir, needs_review_dir):
-        d.mkdir(parents=True, exist_ok=True)
+        with waits():
+            d.mkdir(parents=True, exist_ok=True)
+            continue
+        return 1
     waiting_for_review = set()
     for work in unfinished_work(needs_review_dir, MOVE):
         with waits():

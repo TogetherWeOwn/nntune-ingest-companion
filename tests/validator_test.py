@@ -614,6 +614,107 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(self.originals(), [big, small])
         self.assertEqual(self.run_pass(), "")
 
+    def test_a_full_disk_saving_the_library_with_history_still_publishes(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        albums = self.big_and_small_album()
+        for known, self.separate_mounts in itertools.product(
+            (True, False), (True, False)
+        ):
+            history.unlink(missing_ok=True)
+            big, small = self.drop(*albums)
+            with self.subTest(known=known, separate_mounts=self.separate_mounts):
+                with self.disk_with(145_000, known):
+                    for _ in range(2):
+                        self.assertIn("[WAIT]", self.run_pass())
+                        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+                        self.assertEqual(list(self.review.iterdir()), [])
+                self.run_pass()
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.originals(), [big, small])
+                self.check_published()
+                self.assertEqual([*self.data.rglob("retry*")], [])
+                self.assertEqual(self.run_pass(), "")
+                # A later drop with the same name is still skipped by beets history.
+                shutil.copytree(albums[0], self.inbox / "Big")
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Big"), big)
+
+    def test_missing_root_folder_waits_on_full_disk_and_recovers_in_main(self):
+        small = self.two_tracks("Small", sample=2)
+        real_mkdir = os.mkdir
+
+        for root_name, code in itertools.product(
+            ("review", "inbox"), (errno.ENOSPC, errno.EDQUOT)
+        ):
+            self.drop(small)
+            target = getattr(self, root_name)
+            shutil.rmtree(target)
+
+            def fail_root(path, *args, target=target, code=code, **kwargs):
+                if Path(path) == target:
+                    raise OSError(code, os.strerror(code))
+                return real_mkdir(path, *args, **kwargs)
+
+            with self.subTest(root=root_name, code=code):
+                with mock.patch.object(os, "mkdir", side_effect=fail_root):
+                    said = self.run_pass()
+                self.assertIn("[WAIT] A disk is full", said)
+                self.assertEqual(self.status, 1)
+                self.assertEqual(self.published(), [])
+                self.assertFalse(target.exists())
+                self.run_pass()
+                self.assertEqual(self.status, 0)
+                self.assertTrue(target.is_dir())
+                if root_name == "review":
+                    self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+
+        with self.subTest(case="main-daemon-recovers"):
+            self.drop(small)
+            shutil.rmtree(self.review)
+            blocked, sleeps = [True], [0]
+
+            def fail_review(path, *args, **kwargs):
+                if blocked[0] and Path(path) == self.review:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_mkdir(path, *args, **kwargs)
+
+            def fake_sleep(_):
+                sleeps[0] += 1
+                if sleeps[0] == 1:
+                    blocked[0] = False
+                else:
+                    raise StopIteration
+
+            argv = ["watch", "--data-dir", str(self.data), "--interval", "1"]
+            with (
+                mock.patch.object(os, "mkdir", side_effect=fail_review),
+                mock.patch.object(watch.time, "sleep", side_effect=fake_sleep),
+                mock.patch("sys.argv", argv),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(StopIteration):
+                    watch.main()
+            self.assertEqual(sleeps[0], 2)
+            self.assertTrue(self.review.is_dir())
+            self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+
+        with self.subTest(case="eacces-not-masked"):
+            self.drop(small)
+            shutil.rmtree(self.review)
+
+            def deny_review(path, *args, **kwargs):
+                if Path(path) == self.review:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_mkdir(path, *args, **kwargs)
+
+            with mock.patch.object(os, "mkdir", side_effect=deny_review):
+                with self.assertRaises(PermissionError):
+                    self.run_pass()
+
     def test_a_copy_counts_artwork_in_a_linked_folder(self):
         self.drop(self.two_tracks())
         art = self.data / "art"
@@ -817,7 +918,7 @@ class WatcherTests(unittest.TestCase):
                 return real_run(command, **options)
 
             with (
-                self.disk_with(140_000, writes=True),
+                self.disk_with(140_000, known=False, writes=True),
                 mock.patch.object(subprocess, "run", side_effect=run_with_places),
             ):
                 self.run_pass()
@@ -909,12 +1010,12 @@ class WatcherTests(unittest.TestCase):
                 return real_run(command, env=env, **options)
             return real_run(command, **options)
 
-        for room in (158_000, 140_000):  # Above Big + beets-library.db (~137 KB).
+        for room, known in ((158_000, True), (140_000, False)):
             self.separate_mounts = False
             self.drop(*albums)
             with (
-                self.subTest(room=room),
-                self.disk_with(room, writes=True),
+                self.subTest(room=room, known=known),
+                self.disk_with(room, known, writes=True),
                 mock.patch.object(subprocess, "run", side_effect=match_only_small),
             ):
                 for i in range(3):
