@@ -643,6 +643,116 @@ class WatcherTests(unittest.TestCase):
                 self.run_pass()
                 self.assertEqual(self.files(self.review / "Big"), big)
 
+    def test_separate_mount_full_inbox_history_retry_still_publishes(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        albums = self.big_and_small_album()
+        real_run = subprocess.run
+        real_open = builtins.open
+        real_sendfile = os.sendfile
+
+        for case, code in (
+            ("inbox-only", errno.ENOSPC),
+            ("inbox-only", errno.EDQUOT),
+            ("both-mounts", errno.ENOSPC),
+        ):
+            history.unlink(missing_ok=True)
+            self.separate_mounts = True
+            big, small = self.drop(*albums)
+            roots = (
+                (self.inbox.resolve(),)
+                if case == "inbox-only"
+                else (self.inbox.resolve(), self.ready.resolve())
+            )
+            full, triggered = [False], [False]
+
+            def in_full_mount(path, roots=roots):
+                target = Path(os.fsdecode(path)).resolve()
+                return any(target.is_relative_to(root) for root in roots)
+
+            def full_error(code=code):
+                return OSError(code, os.strerror(code))
+
+            class BlockedWriter:
+                def __init__(self, handle):
+                    self._handle = handle
+
+                def __enter__(self):
+                    self._handle.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._handle.__exit__(*args)
+
+                def write(self, data):
+                    if full[0]:
+                        raise full_error()
+                    return self._handle.write(data)
+
+                def writelines(self, lines):
+                    for line in lines:
+                        self.write(line)
+
+                def __getattr__(self, name):
+                    return getattr(self._handle, name)
+
+            def open_file(path, mode="r", *args, **kwargs):
+                handle = real_open(path, mode, *args, **kwargs)
+                if (
+                    isinstance(path, (str, os.PathLike))
+                    and any(flag in mode for flag in "wax+")
+                    and in_full_mount(path)
+                ):
+                    return BlockedWriter(handle)
+                return handle
+
+            def sendfile(dst, src, offset, count):
+                if full[0] and in_full_mount(os.readlink(f"/proc/self/fd/{dst}")):
+                    raise full_error()
+                return real_sendfile(dst, src, offset, count)
+
+            def disk_usage(path):
+                return mock.Mock(free=0 if full[0] and in_full_mount(path) else 10**7)
+
+            def run_beet(command, **options):
+                result = real_run(command, **options)
+                if (
+                    command[0] == "beet"
+                    and "import" in command
+                    and Path(command[-1]).name == "Big"
+                    and not triggered[0]
+                ):
+                    full[0] = triggered[0] = True
+                return result
+
+            with self.subTest(case=case, code=code):
+                with (
+                    mock.patch.object(shutil, "disk_usage", side_effect=disk_usage),
+                    mock.patch.object(os, "sendfile", side_effect=sendfile),
+                    mock.patch.object(builtins, "open", side_effect=open_file),
+                    mock.patch.object(io, "open", side_effect=open_file),
+                    mock.patch.object(subprocess, "run", side_effect=run_beet),
+                ):
+                    self.assertIn("[WAIT]", self.run_pass())
+                    self.assertTrue([*self.data.rglob("retry*")])
+                    self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("importing")], [])
+                    self.assertEqual([*self.data.rglob("library.db")], [])
+                    full[0] = False
+                    self.run_pass()
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(self.originals(), [big, small])
+                self.check_published()
+                self.assertEqual([*self.data.rglob("retry*")], [])
+                self.assertEqual(self.run_pass(), "")
+                shutil.copytree(albums[0], self.inbox / "Big")
+                self.run_pass()
+                self.assertEqual(self.files(self.review / "Big"), big)
+
     def test_missing_root_folder_waits_on_full_disk_and_recovers_in_main(self):
         small = self.two_tracks("Small", sample=2)
         real_mkdir = os.mkdir

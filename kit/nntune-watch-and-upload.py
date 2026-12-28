@@ -164,8 +164,6 @@ def end_work(work: Work) -> None:
         "copy",
         "reason",
         "reason.tmp",
-        "retry",
-        "retry.tmp",
         "link",
         "loose",
         "move.json",
@@ -173,6 +171,11 @@ def end_work(work: Work) -> None:
     )
     for name in (*names, "library.db", "files.json", "manifests", "manifest.tmp"):
         delete_copy(work.folder / name)
+    for folder in (work.folder, work.away):
+        for name in ("retry", "retry.tmp"):
+            delete_copy(folder / name)
+        for marker in folder.glob("retry-*"):
+            delete_copy(marker)
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
     (work.folder / RECORD).unlink()
@@ -629,29 +632,50 @@ def keep_taken_links(work: Work) -> None:
         keep_links(taken, old, taken, work.folder / "link")
 
 
+def retry_attempt(work: Work) -> int:
+    """How many earlier attempts hit a full disk after beets ran."""
+    attempt = 0
+    for folder in (work.away, work.folder):
+        with contextlib.suppress(OSError, ValueError):
+            attempt = max(attempt, int((folder / "retry").read_text(encoding="utf-8")))
+        with contextlib.suppress(OSError):
+            for marker in folder.glob("retry-*"):
+                with contextlib.suppress(ValueError):
+                    attempt = max(attempt, int(marker.name.removeprefix("retry-")))
+    return attempt
+
+
 def copied_album(work: Work) -> Path:
     """The copy of the album that beets takes the tracks from."""
     base = work.away / "source"
-    with contextlib.suppress(OSError, ValueError):
-        attempt = int((work.folder / "retry").read_text(encoding="utf-8"))
-        if attempt > 0:
-            base /= f"retry-{attempt}"
+    attempt = retry_attempt(work)
+    if attempt > 0:
+        base /= f"retry-{attempt}"
     return base / work.record["name"]
 
 
 def next_retry(work: Work) -> None:
     """Use a fresh source path on the next try so incremental beets does not skip it."""
-    marker, tmp = work.folder / "retry", work.folder / "retry.tmp"
-    attempt = 0
-    with contextlib.suppress(OSError, ValueError):
-        attempt = int(marker.read_text(encoding="utf-8"))
-    try:
-        tmp.write_text(str(attempt + 1), encoding="utf-8")
-        tmp.replace(marker)
-    except OSError as error:
-        if not is_full(error):
-            raise
-        tmp.unlink(missing_ok=True)
+    nxt = retry_attempt(work) + 1
+    for folder in (work.away, work.folder):
+        marker, tmp = folder / "retry", folder / "retry.tmp"
+        try:
+            tmp.write_text(str(nxt), encoding="utf-8")
+            tmp.replace(marker)
+            return
+        except OSError as error:
+            if not is_full(error):
+                raise
+            tmp.unlink(missing_ok=True)
+    # Both mounts are out of space; renaming an existing file needs no blocks or inodes.
+    for path in (
+        *sorted(work.away.glob("retry-*")),
+        *sorted(work.folder.glob("retry-*")),
+        work.folder / "files.json",
+    ):
+        if path.is_file():
+            path.replace(path.with_name(f"retry-{nxt}"))
+            return
 
 
 def is_imported(work: Work) -> bool:
