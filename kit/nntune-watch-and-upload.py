@@ -465,17 +465,31 @@ def copy_folder(
     So look first, and delete the part if something else fills the disk meanwhile.
     """
 
-    def copy_dir(src: Path, dst: Path, measure: bool = False) -> int:
+    measured: Dict[str, int] = {}
+
+    def copy_dir(
+        src: Path,
+        dst: Path,
+        measure: bool = False,
+        ancestors: Optional[Set[str]] = None,
+    ) -> Tuple[int, bool]:
         """Count bytes first, following the same links as the copy."""
-        size = 0
+        real = os.path.realpath(src) if measure else ""
+        if measure and real in measured:
+            return measured[real], False
+        seen = set() if ancestors is None else ancestors
+        size, loop_hit = 0, False
         children = list(src.iterdir())
         skipped = (
             set(ignore(str(src), [child.name for child in children]))
             if ignore
             else set()
         )
+        if measure and skipped and seen:
+            loop_hit = any(os.path.realpath(src / name) in seen for name in skipped)
         if not measure:
             os.makedirs(dst)
+        next_ancestors = seen | {real} if measure else seen
         for child in children:
             if child.name in skipped:
                 continue
@@ -485,16 +499,20 @@ def copy_folder(
                     os.symlink(os.readlink(child), target)
                     shutil.copystat(child, target, follow_symlinks=False)
             elif child.is_dir():
-                size += copy_dir(child, target, measure)
+                sub_size, sub_loop = copy_dir(child, target, measure, next_ancestors)
+                size += sub_size
+                loop_hit = loop_hit or sub_loop
             elif measure:
                 size += child.stat().st_size
             else:
                 shutil.copy2(child, target)
         if not measure:
             shutil.copystat(src, dst)
-        return size
+        elif not loop_hit:
+            measured[real] = size
+        return size, loop_hit
 
-    size = copy_dir(source, copy, measure=True)
+    size, _ = copy_dir(source, copy, measure=True)
     full = AlbumWaits(
         album,
         f"The disk with {disk} has no room for a copy of it, which needs "
@@ -647,6 +665,9 @@ def retry_attempt(work: Work) -> int:
 
 def copied_album(work: Work) -> Path:
     """The copy of the album that beets takes the tracks from."""
+    plain = work.away / "source" / work.record["name"]
+    if os.path.lexists(plain):
+        return plain
     base = work.away / "source"
     attempt = retry_attempt(work)
     if attempt > 0:
@@ -1080,6 +1101,11 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         if not library_matches_files(work):
             discard_attempt(work)
             return "The files that beets moved do not match its library."
+        plain = work.away / "source" / work.record["name"]
+        if source != plain and os.path.lexists(source):
+            source.rename(plain)
+            with contextlib.suppress(OSError):
+                source.parent.rmdir()
         importing.rename(work.away / "imported")
     except (OSError, sqlite3.Error) as error:
         if is_full(error) and not beets_was_done(work):

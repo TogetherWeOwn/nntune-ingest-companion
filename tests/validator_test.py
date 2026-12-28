@@ -844,6 +844,68 @@ class WatcherTests(unittest.TestCase):
         with self.disk_with(0):
             self.assertIn("needs 1 MiB", self.run_pass())
 
+    def test_copy_size_check_handles_linked_folder_dag_without_exponential_walk(self):
+        dag = self.data.parent / "dag"
+        shutil.rmtree(dag, ignore_errors=True)
+        self.put({dag / "d0" / "cover": b"x" * 100})
+        for i in range(1, 21):
+            level = dag / f"d{i}"
+            level.mkdir()
+            (level / "a").symlink_to(f"../d{i - 1}")
+            (level / "b").symlink_to(f"../d{i - 1}")
+        self.drop(self.two_tracks("Big"), self.two_tracks("Small", sample=2))
+        (self.inbox / "Big" / "art").symlink_to(dag / "d20")
+        dag_root = dag.resolve()
+        real_iterdir = Path.iterdir
+        visits = [0]
+
+        def count_iterdir(path):
+            resolved = path.resolve()
+            if resolved == dag_root or dag_root in resolved.parents:
+                visits[0] += 1
+            return real_iterdir(path)
+
+        with (
+            self.disk_with(80_000),
+            mock.patch.object(Path, "iterdir", count_iterdir),
+        ):
+            said = self.run_pass()
+        self.assertIn("needs 101 MiB", said)
+        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+        self.assertLess(visits[0], 100)
+
+    def test_partial_retry_import_leaves_skipped_tracks_at_standard_source_path(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        album = self.big_and_small_album()[0]
+        self.put({album / "CD2" / "3.flac": b"three"})
+        self.drop(album)
+        seen = []
+        real_finish = watch.finish_import
+
+        def check_source(work, *args, **kwargs):
+            seen.append(
+                (
+                    (work.away / "source" / "Big" / "CD2" / "3.flac").is_file(),
+                    (work.away / "source" / "retry-1").exists(),
+                )
+            )
+            return real_finish(work, *args, **kwargs)
+
+        with self.disk_with(145_000, known=False):
+            self.assertIn("[WAIT]", self.run_pass())
+        self.assertTrue([*self.data.rglob("retry*")])
+        with mock.patch.object(watch, "finish_import", side_effect=check_source):
+            self.run_pass()
+        self.assertEqual(seen, [(True, False)])
+        self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+        self.assertEqual(self.files(self.review / "Big"), {"CD2/3.flac": b"three"})
+        note = (self.review / "Big" / ".nntune-reason.txt").read_text()
+        self.assertIn("beets skipped", note)
+        self.assertEqual([*self.data.rglob("retry*")], [])
+        self.assertEqual(self.run_pass(), "")
+
     def full_review_disk(self):
         usage = shutil.disk_usage
 
