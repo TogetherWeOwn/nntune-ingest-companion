@@ -737,7 +737,7 @@ class WatcherTests(unittest.TestCase):
                     self.assertIn("[WAIT]", self.run_pass())
                     self.assertTrue([*self.data.rglob("retry*")])
                     self.assertEqual([*self.data.rglob("source")], [])
-                    self.assertEqual([*self.data.rglob("retries")], [])
+                    self.assertEqual([*self.data.rglob(watch.RETRY_DIR)], [])
                     self.assertEqual([*self.data.rglob("importing")], [])
                     self.assertEqual([*self.data.rglob("library.db")], [])
                     full[0] = False
@@ -749,7 +749,7 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(self.originals(), [big, small])
                 self.check_published()
                 self.assertEqual([*self.data.rglob("retry*")], [])
-                self.assertEqual([*self.data.rglob("retries")], [])
+                self.assertEqual([*self.data.rglob(watch.RETRY_DIR)], [])
                 self.assertEqual(self.run_pass(), "")
                 shutil.copytree(albums[0], self.inbox / "Big")
                 self.run_pass()
@@ -891,7 +891,7 @@ class WatcherTests(unittest.TestCase):
                 (
                     (work.away / "source" / "Big" / "CD2" / "3.flac").is_file(),
                     (work.away / "source" / "retry-1").exists(),
-                    (work.away / "retries").exists(),
+                    (work.away / "source" / watch.RETRY_DIR).exists(),
                 )
             )
             return real_finish(work, *args, **kwargs)
@@ -912,7 +912,7 @@ class WatcherTests(unittest.TestCase):
     def assert_no_temp_retry_state(self):
         self.assertEqual([*self.data.rglob(".nntune-import-*")], [])
         self.assertEqual([*self.data.rglob(".nntune-move-*")], [])
-        self.assertEqual([*self.data.rglob("retries")], [])
+        self.assertEqual([*self.data.rglob(watch.RETRY_DIR)], [])
         for folder in (self.inbox, self.ready):
             self.assertEqual([*folder.glob("retry")], [])
             self.assertEqual([*folder.glob("retry-*")], [])
@@ -1010,12 +1010,58 @@ class WatcherTests(unittest.TestCase):
             self.assert_no_temp_retry_state()
             self.assertIs(watch.finish_import, real_finish)
 
+        with self.subTest(case="retry-1-late-arriving-nested-track"):
+            history.unlink(missing_ok=True)
+            self.empty()
+            album = self.inbox / "retry-1"
+            shutil.copytree(big, album)
+            late = self.data.parent / "late-nested-3.flac"
+            self.flac(late, 10, "TRACKNUMBER=3", "TITLE=Late 3")
+            late_bytes = late.read_bytes()
+            expected_original = {**self.files(album), "retry-1/3.flac": late_bytes}
+            with self.disk_with(145_000, known=False):
+                self.assertIn("[WAIT]", self.run_pass())
+
+            def stop_once(*args, **kwargs):
+                raise RuntimeError("stop before finish_import")
+
+            with mock.patch.object(watch, "finish_import", side_effect=stop_once):
+                with self.assertRaisesRegex(RuntimeError, "stop before finish_import"):
+                    self.run_pass()
+            (taken,) = self.inbox.glob(".nntune-import-*-album")
+            self.put({taken / "retry-1" / "3.flac": late_bytes})
+            with self.full_review_disk():
+                said = self.run_pass()
+            self.assertIn("[WAIT]", said)
+            self.assertNotIn("Processing", said)
+            said = self.run_pass()
+            self.assertNotIn("Processing", said)
+            self.assertEqual(self.status, 0)
+            self.assertEqual((self.run_pass(), self.status), ("", 0))
+            self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+            self.check_published()
+            self.assertEqual(self.listed(self.review), [self.review / "retry-1"])
+            self.assertEqual(
+                self.files(self.review / "retry-1"), {"retry-1/3.flac": late_bytes}
+            )
+            note = (self.review / "retry-1" / ".nntune-reason.txt").read_text()
+            self.assertEqual(note.strip(), watch.CHANGED)
+            self.assertEqual(self.originals(), [expected_original])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assert_no_temp_retry_state()
+
     def test_pending_old_retry_work_is_preserved_across_upgrade_and_restart(self):
         history = self.data.parent / "history"
         os.environ["HISTORY"] = str(history)
         os.environ["MATCH"] = "1"
         self.separate_mounts = True
         big, small = self.big_and_small_album()
+
+        def strip_retries_flag():
+            for path in self.inbox.glob(".nntune-import-*/library.json"):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data.pop("retries", None)
+                path.write_text(json.dumps(data), encoding="utf-8")
 
         def legacy_source(work):
             attempt = watch.retry_attempt(work)
@@ -1050,6 +1096,7 @@ class WatcherTests(unittest.TestCase):
                 with self.assertRaises(OSError) as caught:
                     self.run_pass()
             self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+            strip_retries_flag()
             (away,) = self.ready.glob(".nntune-import-*")
             self.assertTrue(
                 (away / "source" / "retry-1" / "retry-1" / "CD2" / "3.flac").is_file()
@@ -1096,6 +1143,7 @@ class WatcherTests(unittest.TestCase):
                         RuntimeError, "stop before finish_import"
                     ):
                         self.run_pass()
+                strip_retries_flag()
                 (away,) = self.ready.glob(".nntune-import-*")
                 plain = away / "source" / name
                 tmp = away / "source-tmp"
@@ -1124,6 +1172,48 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(self.listed(self.inbox), [])
                 self.assert_no_temp_retry_state()
 
+        with self.subTest(case="legacy-imported-retry-1-overlapping-keys"):
+            history.unlink(missing_ok=True)
+            self.empty()
+            album = self.inbox / "retry-1"
+            shutil.copytree(big, album)
+            extra = {
+                "retry-1/3.flac": b"outer",
+                "retry-1/retry-1/3.flac": b"inner",
+            }
+            self.put({album / rel: data for rel, data in extra.items()})
+            expected_original = self.files(album)
+            with self.disk_with(145_000, known=False):
+                self.assertIn("[WAIT]", self.run_pass())
+
+            def stop_once(*args, **kwargs):
+                raise RuntimeError("stop before finish_import")
+
+            with mock.patch.object(watch, "finish_import", side_effect=stop_once):
+                with self.assertRaisesRegex(RuntimeError, "stop before finish_import"):
+                    self.run_pass()
+            strip_retries_flag()
+            (away,) = self.ready.glob(".nntune-import-*")
+            plain = away / "source" / "retry-1"
+            tmp = away / "source-tmp"
+            plain.rename(tmp)
+            nested = away / "source" / "retry-1" / "retry-1"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            tmp.rename(nested)
+            said = self.run_pass()
+            self.assertNotIn("Processing", said)
+            self.assertEqual(self.status, 0)
+            self.assertEqual((self.run_pass(), self.status), ("", 0))
+            self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+            self.check_published()
+            self.assertEqual(self.listed(self.review), [self.review / "retry-1"])
+            self.assertEqual(self.files(self.review / "retry-1"), extra)
+            note = (self.review / "retry-1" / ".nntune-reason.txt").read_text()
+            self.assertIn("beets skipped", note)
+            self.assertEqual(self.originals(), [expected_original])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assert_no_temp_retry_state()
+
         with self.subTest(case="legacy-beets-was-done-retry-1"):
             history.unlink(missing_ok=True)
             self.empty()
@@ -1144,6 +1234,7 @@ class WatcherTests(unittest.TestCase):
                 with self.assertRaises(OSError) as caught:
                     self.run_pass()
             self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+            strip_retries_flag()
             said = self.run_pass()
             self.assertNotIn("Processing", said)
             self.assertEqual(self.status, 0)
@@ -1159,6 +1250,106 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(self.originals(), [expected_original])
             self.assertEqual(self.listed(self.inbox), [])
             self.assert_no_temp_retry_state()
+
+    def test_enclosing_invalid_ready_folder_waits_for_nested_review_move(self):
+        self.separate_mounts = True
+        parent = self.ready / "Parent"
+        child = parent / "Child"
+        self.flac(child / "2.flac", 2, "TITLE=Child", "TRACKNUMBER=2")
+        os.utime(child / "2.flac", (1, 1))
+        child_files = self.files(child)
+        with self.full_review_disk():
+            self.assertIn("[WAIT]", self.run_pass(skip_beets=True))
+        self.assertTrue(list(self.review.glob(".nntune-move-*")))
+        self.assertTrue(list(parent.glob(".nntune-move-*")))
+        self.flac(parent / "bad.flac", 1, "TRACKNUMBER=1")
+        os.utime(parent / "bad.flac", (1, 1))
+        parent_files = {"bad.flac": (parent / "bad.flac").read_bytes()}
+
+        real_finish_move = watch.finish_move
+        real_usage = shutil.disk_usage
+        in_child_move = [False]
+
+        def wait_child_move(work):
+            in_child_move[0] = True
+            try:
+                return real_finish_move(work)
+            finally:
+                in_child_move[0] = False
+
+        def space(path):
+            if in_child_move[0] and path == self.review:
+                return real_usage(path)._replace(free=0)
+            return real_usage(path)
+
+        with (
+            mock.patch.object(watch, "finish_move", side_effect=wait_child_move),
+            mock.patch.object(shutil, "disk_usage", side_effect=space),
+        ):
+            said = self.run_pass(skip_beets=True)
+        self.assertIn("waits for unfinished work inside it", said)
+        self.assertEqual(self.status, 1)
+        self.assertTrue(list(self.review.glob(".nntune-move-*")))
+        self.assertTrue(list(parent.glob(".nntune-move-*")))
+        self.assertFalse((self.review / "Parent").exists())
+
+        self.run_pass(skip_beets=True, settle_seconds=0)
+        self.assertEqual(self.status, 1)
+        self.assertEqual(
+            (self.run_pass(skip_beets=True, settle_seconds=0), self.status), ("", 0)
+        )
+        self.assertEqual(self.files(self.review / "Child"), child_files)
+        self.assertIn(
+            "contiguous", (self.review / "Child" / ".nntune-reason.txt").read_text()
+        )
+        self.assertEqual(
+            (self.review / "Parent" / "bad.flac").read_bytes(),
+            parent_files["bad.flac"],
+        )
+        self.assertEqual(list((self.review / "Parent").glob(".nntune-move-*")), [])
+        self.assertIn(
+            "Missing required tag 'TITLE'",
+            (self.review / "Parent" / ".nntune-reason.txt").read_text(),
+        )
+        self.assert_no_temp_retry_state()
+
+    def test_enclosing_invalid_ready_folder_waits_for_pending_library_update(self):
+        os.environ["MATCH"] = "1"
+        self.separate_mounts = True
+        small = self.two_tracks("Small", sample=2)
+        shutil.copytree(small, self.inbox / "Small")
+        bad = self.ready / "Alice" / "bad.flac"
+        self.flac(bad, 9, "TRACKNUMBER=1")
+        os.utime(bad, (1, 1))
+        real_update = watch.update_library
+        fail_once = [True]
+
+        def fail_update_once(*args, **kwargs):
+            if fail_once[0] and list(self.inbox.glob(".nntune-import-*/move.json")):
+                fail_once[0] = False
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(watch, "update_library", side_effect=fail_update_once):
+            said = self.run_pass(settle_seconds=0)
+        self.assertIn("[WAIT]", said)
+        self.assertIn("waits for unfinished work inside it", said)
+        self.assertEqual(self.status, 1)
+        self.assertTrue((self.ready / "Alice" / "Small").is_dir())
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertTrue(list(self.inbox.glob(".nntune-import-*/move.json")))
+        self.assertEqual(self.entries(), {})
+
+        bad.unlink()
+        self.run_pass()
+        self.assertEqual(self.status, 0)
+        self.assertEqual((self.run_pass(), self.status), ("", 0))
+        self.assertEqual(self.published(), [["Small 1", "Small 2"]])
+        self.assertEqual(
+            self.entries(), {"Small 1": ["Small 1"], "Small 2": ["Small 2"]}
+        )
+        self.check_published()
+        self.assert_no_temp_retry_state()
 
     def full_review_disk(self):
         usage = shutil.disk_usage

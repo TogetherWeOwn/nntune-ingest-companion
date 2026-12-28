@@ -34,6 +34,7 @@ RECORD = "record.json"
 MODE = "mode.json"
 MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
+RETRY_DIR = ".nntune-retries"
 ORIGINAL = ".nntune-original-"
 FIELDS = {
     MOVE: {"folder", "away", "name", "source", "reason"},
@@ -668,27 +669,16 @@ def retry_source(work: Work) -> Path:
     name = work.record["name"]
     attempt = retry_attempt(work)
     if attempt > 0:
-        return work.away / "retries" / str(attempt) / name
+        return work.away / "source" / RETRY_DIR / str(attempt) / name
     return work.away / "source" / name
 
 
-def is_legacy_retry_wrapper(work: Work, plain: Path, legacy: Path) -> bool:
-    """Whether plain/name is an older watcher's source/retry-<n>/<name> wrapper."""
-    if not legacy.is_dir() or legacy.is_symlink():
-        return False
-    try:
-        if list(plain.iterdir()) != [legacy]:
-            return False
-        digests = json.loads((work.folder / "files.json").read_text())
-    except (OSError, ValueError):
-        return False
-    files = [p for p in legacy.rglob("*") if p.is_file()]
-    if any(str(p.relative_to(plain)) in digests for p in files):
-        return False
-    if any(str(p.relative_to(legacy)) in digests for p in files):
-        return True
-    prefix = f"{work.record['name']}/"
-    return not any(key.startswith(prefix) for key in digests)
+def uses_retry_dir(work: Work) -> bool:
+    """Whether this attempt was started with retry copies under RETRY_DIR."""
+    with contextlib.suppress(OSError, ValueError):
+        data = json.loads((work.folder / "library.json").read_text())
+        return bool(data.get("retries"))
+    return False
 
 
 def copied_album(work: Work) -> Path:
@@ -697,18 +687,17 @@ def copied_album(work: Work) -> Path:
     plain = work.away / "source" / name
     attempt = retry_attempt(work)
     if attempt > 0:
-        current = work.away / "retries" / str(attempt) / name
+        current = work.away / "source" / RETRY_DIR / str(attempt) / name
         if os.path.lexists(current):
             return current
+        if uses_retry_dir(work):
+            return plain
         legacy = work.away / "source" / f"retry-{attempt}" / name
         if name == f"retry-{attempt}":
-            if os.path.lexists(plain):
-                return legacy if is_legacy_retry_wrapper(work, plain, legacy) else plain
-        else:
-            if os.path.lexists(plain):
-                return plain
-            if os.path.lexists(legacy):
+            if legacy.is_dir() and not legacy.is_symlink():
                 return legacy
+        elif not os.path.lexists(plain) and os.path.lexists(legacy):
+            return legacy
     return plain
 
 
@@ -720,11 +709,10 @@ def normalize_retry_source(work: Work) -> None:
         return
     if source.is_relative_to(plain):
         return  # Legacy source/retry-<n>/<name> where name == retry-<n>.
-    plain.parent.mkdir(parents=True, exist_ok=True)
     source.rename(plain)
     with contextlib.suppress(OSError):
         source.parent.rmdir()
-    delete_copy(work.away / "retries")
+    delete_copy(work.away / "source" / RETRY_DIR)
 
 
 def next_retry(work: Work) -> None:
@@ -784,7 +772,12 @@ def copy_library(beets_config: Path, folder: Path, copy: Path) -> str:
     if setting and setting[1] not in ("ask", "skip", "keep"):
         return f"The watcher does not support duplicate_action: {setting[1]}."
     library, music = map(os.path.realpath, found.groups())
-    place = {"library": library, "music": music, "attempt": os.urandom(8).hex()}
+    place = {
+        "library": library,
+        "music": music,
+        "attempt": os.urandom(8).hex(),
+        "retries": True,
+    }
     (folder / "library.json").write_text(json.dumps(place))
     try:
         with contextlib.closing(sqlite3.connect(library, timeout=60)) as real:
@@ -1076,7 +1069,6 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
 def discard_attempt(work: Work) -> None:
     """Release an unfinished import's copies. The dropped album is still intact."""
     delete_copy(work.away / "source")
-    delete_copy(work.away / "retries")
     delete_copy(work.away / "importing")
     delete_copy(work.folder / "library.db")
 
@@ -1120,9 +1112,6 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
             f"The disk with {work.folder.parent} has no room for the library copy, "
             f"which needs {math.ceil(need / 2**20)} MiB. Make room there.",
         )
-    plain = work.away / "source" / work.record["name"]
-    if source != plain:
-        plain.parent.mkdir(parents=True, exist_ok=True)
     importing.mkdir()
     attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
     beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
@@ -1239,6 +1228,24 @@ def has_pending_move_under(needs_review_dir: Path, root: Path) -> bool:
     )
 
 
+def has_pending_ready_work_under(
+    ready_dir: Path, needs_review_dir: Path, inbox_dir: Path, root: Path
+) -> bool:
+    """Whether root holds a waiting review move or a pending library update target."""
+    if has_pending_move_under(needs_review_dir, root):
+        return True
+    normalized = Path(os.path.normpath(root))
+    for work in unfinished_work(inbox_dir, IMPORT):
+        try:
+            step = json.loads((work.folder / "move.json").read_text())
+            target = Path(os.path.normpath(ready_dir / step["target"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if target == normalized or normalized in target.parents:
+            return True
+    return False
+
+
 def validate_imported(
     work: Work, folder: Path, album: Path, validator_path: Path
 ) -> str:
@@ -1298,7 +1305,6 @@ def finish_import(
             rest = old = copied_album(work)
         else:
             delete_copy(work.away / "source")
-            delete_copy(work.away / "retries")
         tracks = find_tracks(rest)
         if tracks:
             changed = added and changed_tracks(work, rest) == tracks
@@ -1313,7 +1319,6 @@ def finish_import(
         return failures + 1
     for copies in (
         "source",
-        "retries",
         "importing",
         "imported",
     ):  # What is left in them.
@@ -1522,6 +1527,11 @@ def process_once(
         if album_dir == ready_dir:
             # This folder holds the other albums, and under Docker it is a mount.
             print(f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})")
+        elif has_pending_ready_work_under(
+            ready_dir, needs_review_dir, inbox_dir, album_dir
+        ):
+            print(f"[WAIT] {album_dir} waits for unfinished work inside it.")
+            waiting.add(album_dir)
         else:
             with waits():
                 move_to_needs_review(album_dir, needs_review_dir, err)
