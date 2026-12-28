@@ -737,6 +737,7 @@ class WatcherTests(unittest.TestCase):
                     self.assertIn("[WAIT]", self.run_pass())
                     self.assertTrue([*self.data.rglob("retry*")])
                     self.assertEqual([*self.data.rglob("source")], [])
+                    self.assertEqual([*self.data.rglob("retries")], [])
                     self.assertEqual([*self.data.rglob("importing")], [])
                     self.assertEqual([*self.data.rglob("library.db")], [])
                     full[0] = False
@@ -748,6 +749,7 @@ class WatcherTests(unittest.TestCase):
                 self.assertEqual(self.originals(), [big, small])
                 self.check_published()
                 self.assertEqual([*self.data.rglob("retry*")], [])
+                self.assertEqual([*self.data.rglob("retries")], [])
                 self.assertEqual(self.run_pass(), "")
                 shutil.copytree(albums[0], self.inbox / "Big")
                 self.run_pass()
@@ -889,6 +891,7 @@ class WatcherTests(unittest.TestCase):
                 (
                     (work.away / "source" / "Big" / "CD2" / "3.flac").is_file(),
                     (work.away / "source" / "retry-1").exists(),
+                    (work.away / "retries").exists(),
                 )
             )
             return real_finish(work, *args, **kwargs)
@@ -898,13 +901,264 @@ class WatcherTests(unittest.TestCase):
         self.assertTrue([*self.data.rglob("retry*")])
         with mock.patch.object(watch, "finish_import", side_effect=check_source):
             self.run_pass()
-        self.assertEqual(seen, [(True, False)])
+        self.assertEqual(seen, [(True, False, False)])
         self.assertEqual(self.published(), [["Big 1", "Big 2"]])
         self.assertEqual(self.files(self.review / "Big"), {"CD2/3.flac": b"three"})
         note = (self.review / "Big" / ".nntune-reason.txt").read_text()
         self.assertIn("beets skipped", note)
         self.assertEqual([*self.data.rglob("retry*")], [])
         self.assertEqual(self.run_pass(), "")
+
+    def assert_no_temp_retry_state(self):
+        self.assertEqual([*self.data.rglob(".nntune-import-*")], [])
+        self.assertEqual([*self.data.rglob(".nntune-move-*")], [])
+        self.assertEqual([*self.data.rglob("retries")], [])
+        for folder in (self.inbox, self.ready):
+            self.assertEqual([*folder.glob("retry")], [])
+            self.assertEqual([*folder.glob("retry-*")], [])
+
+    def test_retrying_album_named_like_retry_metadata_with_skipped_track_and_restart(
+        self,
+    ):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        self.separate_mounts = True
+        big, small = self.big_and_small_album()
+
+        for case, name, retries, extra in (
+            ("retry-1", "retry-1", 1, {"CD2/3.flac": b"three"}),
+            ("retry-2", "retry-2", 2, {"CD2/3.flac": b"three"}),
+            ("retry-1-nested-subdir", "retry-1", 1, {"retry-1/3.flac": b"three"}),
+        ):
+            with self.subTest(case=case):
+                history.unlink(missing_ok=True)
+                self.empty()
+                album = self.inbox / name
+                shutil.copytree(big, album)
+                self.put({album / rel: data for rel, data in extra.items()})
+                expected_original = self.files(album)
+                expected_small = self.files(small)
+                with self.disk_with(145_000, known=False):
+                    for attempt in range(1, retries + 1):
+                        said = self.run_pass()
+                        self.assertIn("[WAIT]", said)
+                        self.assertEqual(self.status, 1)
+                        markers = [
+                            p.read_text(encoding="utf-8")
+                            for p in self.data.rglob(".nntune-import-*/retry")
+                        ]
+                        self.assertEqual(markers, [str(attempt)])
+                shutil.copytree(small, self.inbox / "Small")
+                self.run_pass()
+                self.assertEqual(self.status, 0)
+                self.assertEqual((self.run_pass(), self.status), ("", 0))
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.check_published()
+                self.assertEqual(self.listed(self.review), [self.review / name])
+                self.assertEqual(self.files(self.review / name), extra)
+                note = (self.review / name / ".nntune-reason.txt").read_text()
+                self.assertIn("beets skipped", note)
+                self.assertCountEqual(
+                    self.originals(), [expected_original, expected_small]
+                )
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assert_no_temp_retry_state()
+                if case == "retry-1":
+                    shutil.copytree(big, self.inbox / name)
+                    self.run_pass()
+                    self.assertEqual(len(self.listed(self.review)), 2)
+
+        with self.subTest(case="retry-1-changed-track"):
+            history.unlink(missing_ok=True)
+            self.empty()
+            album = self.inbox / "retry-1"
+            shutil.copytree(big, album)
+            other = self.data.parent / "changed-retry-2.flac"
+            self.flac(other, 9, "TRACKNUMBER=2", "TITLE=Big 2")
+            changed_bytes = other.read_bytes()
+            expected_original = {**self.files(album), "2.flac": changed_bytes}
+            with self.disk_with(145_000, known=False):
+                self.assertIn("[WAIT]", self.run_pass())
+            real_finish = watch.finish_import
+
+            def stop_once(*args, **kwargs):
+                raise RuntimeError("stop before finish_import")
+
+            with mock.patch.object(watch, "finish_import", side_effect=stop_once):
+                with self.assertRaisesRegex(RuntimeError, "stop before finish_import"):
+                    self.run_pass()
+            (taken,) = self.inbox.glob(".nntune-import-*-album")
+            (taken / "2.flac").write_bytes(changed_bytes)
+            os.utime(taken / "2.flac", (1, 1))
+            said = self.run_pass()
+            self.assertNotIn("Processing", said)
+            self.assertEqual(self.status, 0)
+            self.assertEqual((self.run_pass(), self.status), ("", 0))
+            self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+            self.check_published()
+            self.assertEqual(self.listed(self.review), [self.review / "retry-1"])
+            self.assertEqual(
+                self.files(self.review / "retry-1"), {"2.flac": changed_bytes}
+            )
+            note = (self.review / "retry-1" / ".nntune-reason.txt").read_text()
+            self.assertEqual(note.strip(), watch.CHANGED)
+            self.assertEqual(self.originals(), [expected_original])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assert_no_temp_retry_state()
+            self.assertIs(watch.finish_import, real_finish)
+
+    def test_pending_old_retry_work_is_preserved_across_upgrade_and_restart(self):
+        history = self.data.parent / "history"
+        os.environ["HISTORY"] = str(history)
+        os.environ["MATCH"] = "1"
+        self.separate_mounts = True
+        big, small = self.big_and_small_album()
+
+        def legacy_source(work):
+            attempt = watch.retry_attempt(work)
+            base = work.away / "source"
+            if attempt > 0:
+                base /= f"retry-{attempt}"
+            return base / work.record["name"]
+
+        def crash_like_c955e7b5(work):
+            plain = work.away / "source" / work.record["name"]
+            source = legacy_source(work)
+            if source != plain:
+                source.rename(plain)
+
+        with self.subTest(case="legacy-c955e7b5-crash-retry-1"):
+            history.unlink(missing_ok=True)
+            self.empty()
+            album = self.inbox / "retry-1"
+            shutil.copytree(big, album)
+            self.put({album / "CD2" / "3.flac": b"three"})
+            expected_original = self.files(album)
+            expected_small = self.files(small)
+            with self.disk_with(145_000, known=False):
+                self.assertIn("[WAIT]", self.run_pass())
+            shutil.copytree(small, self.inbox / "Small")
+            with (
+                mock.patch.object(watch, "retry_source", side_effect=legacy_source),
+                mock.patch.object(
+                    watch, "normalize_retry_source", side_effect=crash_like_c955e7b5
+                ),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    self.run_pass()
+            self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+            (away,) = self.ready.glob(".nntune-import-*")
+            self.assertTrue(
+                (away / "source" / "retry-1" / "retry-1" / "CD2" / "3.flac").is_file()
+            )
+            self.assertTrue((away / "importing").is_dir())
+            self.assertTrue(any(self.inbox.glob(".nntune-import-*/library.db")))
+            recorded = history.read_text(encoding="utf-8").splitlines()
+            self.assertIn(str(away / "source" / "retry-1"), recorded)
+            self.assertIn(str(away / "source" / "retry-1" / "retry-1"), recorded)
+            self.run_pass()
+            self.assertEqual(self.status, 0)
+            self.assertEqual((self.run_pass(), self.status), ("", 0))
+            self.assertEqual(
+                self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+            )
+            self.check_published()
+            self.assertEqual(self.listed(self.review), [self.review / "retry-1"])
+            self.assertEqual(
+                self.files(self.review / "retry-1"), {"CD2/3.flac": b"three"}
+            )
+            note = (self.review / "retry-1" / ".nntune-reason.txt").read_text()
+            self.assertIn("beets skipped", note)
+            self.assertCountEqual(self.originals(), [expected_original, expected_small])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assert_no_temp_retry_state()
+
+        for name in ("retry-1", "Big"):
+            with self.subTest(case=f"legacy-imported-{name}"):
+                history.unlink(missing_ok=True)
+                self.empty()
+                album = self.inbox / name
+                shutil.copytree(big, album)
+                self.put({album / "CD2" / "3.flac": b"three"})
+                expected_original = self.files(album)
+                expected_small = self.files(small)
+                with self.disk_with(145_000, known=False):
+                    self.assertIn("[WAIT]", self.run_pass())
+
+                def stop_once(*args, **kwargs):
+                    raise RuntimeError("stop before finish_import")
+
+                with mock.patch.object(watch, "finish_import", side_effect=stop_once):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "stop before finish_import"
+                    ):
+                        self.run_pass()
+                (away,) = self.ready.glob(".nntune-import-*")
+                plain = away / "source" / name
+                tmp = away / "source-tmp"
+                plain.rename(tmp)
+                nested = away / "source" / "retry-1" / name
+                nested.parent.mkdir(parents=True, exist_ok=True)
+                tmp.rename(nested)
+                shutil.copytree(small, self.inbox / "Small")
+                said = self.run_pass()
+                self.assertNotIn("Processing " + name, said)
+                self.assertEqual(self.status, 0)
+                self.assertEqual((self.run_pass(), self.status), ("", 0))
+                self.assertEqual(
+                    self.published(), [["Big 1", "Big 2"], ["Small 1", "Small 2"]]
+                )
+                self.check_published()
+                self.assertEqual(self.listed(self.review), [self.review / name])
+                self.assertEqual(
+                    self.files(self.review / name), {"CD2/3.flac": b"three"}
+                )
+                note = (self.review / name / ".nntune-reason.txt").read_text()
+                self.assertIn("beets skipped", note)
+                self.assertCountEqual(
+                    self.originals(), [expected_original, expected_small]
+                )
+                self.assertEqual(self.listed(self.inbox), [])
+                self.assert_no_temp_retry_state()
+
+        with self.subTest(case="legacy-beets-was-done-retry-1"):
+            history.unlink(missing_ok=True)
+            self.empty()
+            album = self.inbox / "retry-1"
+            shutil.copytree(big, album)
+            self.flac(album / "CD2" / "3.flac", 3, "TITLE=Bonus", "TRACKNUMBER=3")
+            os.utime(album / "CD2" / "3.flac", (1, 1))
+            skipped_bytes = (album / "CD2" / "3.flac").read_bytes()
+            expected_original = self.files(album)
+            with self.disk_with(145_000 + len(skipped_bytes), known=False):
+                self.assertIn("[WAIT]", self.run_pass())
+            with (
+                mock.patch.object(watch, "retry_source", side_effect=legacy_source),
+                mock.patch.object(
+                    watch, "normalize_retry_source", side_effect=crash_like_c955e7b5
+                ),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    self.run_pass()
+            self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+            said = self.run_pass()
+            self.assertNotIn("Processing", said)
+            self.assertEqual(self.status, 0)
+            self.assertEqual((self.run_pass(), self.status), ("", 0))
+            self.assertEqual(self.published(), [["Big 1", "Big 2"]])
+            self.check_published()
+            self.assertEqual(self.listed(self.review), [self.review / "retry-1"])
+            self.assertEqual(
+                self.files(self.review / "retry-1"), {"CD2/3.flac": skipped_bytes}
+            )
+            note = (self.review / "retry-1" / ".nntune-reason.txt").read_text()
+            self.assertIn("beets skipped", note)
+            self.assertEqual(self.originals(), [expected_original])
+            self.assertEqual(self.listed(self.inbox), [])
+            self.assert_no_temp_retry_state()
 
     def full_review_disk(self):
         usage = shutil.disk_usage

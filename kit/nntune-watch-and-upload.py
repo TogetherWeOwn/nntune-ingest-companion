@@ -663,16 +663,68 @@ def retry_attempt(work: Work) -> int:
     return attempt
 
 
-def copied_album(work: Work) -> Path:
-    """The copy of the album that beets takes the tracks from."""
-    plain = work.away / "source" / work.record["name"]
-    if os.path.lexists(plain):
-        return plain
-    base = work.away / "source"
+def retry_source(work: Work) -> Path:
+    """Where this attempt copies the album for beets to import."""
+    name = work.record["name"]
     attempt = retry_attempt(work)
     if attempt > 0:
-        base /= f"retry-{attempt}"
-    return base / work.record["name"]
+        return work.away / "retries" / str(attempt) / name
+    return work.away / "source" / name
+
+
+def is_legacy_retry_wrapper(work: Work, plain: Path, legacy: Path) -> bool:
+    """Whether plain/name is an older watcher's source/retry-<n>/<name> wrapper."""
+    if not legacy.is_dir() or legacy.is_symlink():
+        return False
+    try:
+        if list(plain.iterdir()) != [legacy]:
+            return False
+        digests = json.loads((work.folder / "files.json").read_text())
+    except (OSError, ValueError):
+        return False
+    files = [p for p in legacy.rglob("*") if p.is_file()]
+    if any(str(p.relative_to(plain)) in digests for p in files):
+        return False
+    if any(str(p.relative_to(legacy)) in digests for p in files):
+        return True
+    prefix = f"{work.record['name']}/"
+    return not any(key.startswith(prefix) for key in digests)
+
+
+def copied_album(work: Work) -> Path:
+    """The copy of the album that beets takes the tracks from."""
+    name = work.record["name"]
+    plain = work.away / "source" / name
+    attempt = retry_attempt(work)
+    if attempt > 0:
+        current = work.away / "retries" / str(attempt) / name
+        if os.path.lexists(current):
+            return current
+        legacy = work.away / "source" / f"retry-{attempt}" / name
+        if name == f"retry-{attempt}":
+            if os.path.lexists(plain):
+                return legacy if is_legacy_retry_wrapper(work, plain, legacy) else plain
+        else:
+            if os.path.lexists(plain):
+                return plain
+            if os.path.lexists(legacy):
+                return legacy
+    return plain
+
+
+def normalize_retry_source(work: Work) -> None:
+    """Put a finished retry attempt's source copy at source/<name>."""
+    plain = work.away / "source" / work.record["name"]
+    source = copied_album(work)
+    if source == plain or not os.path.lexists(source):
+        return
+    if source.is_relative_to(plain):
+        return  # Legacy source/retry-<n>/<name> where name == retry-<n>.
+    plain.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(plain)
+    with contextlib.suppress(OSError):
+        source.parent.rmdir()
+    delete_copy(work.away / "retries")
 
 
 def next_retry(work: Work) -> None:
@@ -1024,14 +1076,15 @@ def unsure_titles(dropped: List[Placed], imported: List[Placed]) -> str:
 def discard_attempt(work: Work) -> None:
     """Release an unfinished import's copies. The dropped album is still intact."""
     delete_copy(work.away / "source")
+    delete_copy(work.away / "retries")
     delete_copy(work.away / "importing")
     delete_copy(work.folder / "library.db")
 
 
 def import_copy(work: Work, beets_config: Path, library: Path) -> str:
     """Let beets import a copy of the album. Return what went wrong, if anything."""
-    source, importing = copied_album(work), work.away / "importing"
     discard_attempt(work)
+    source, importing = retry_source(work), work.away / "importing"
 
     def useless_links(folder: str, names: List[str]) -> List[str]:
         """List the links that lead nowhere, or back to a folder above them."""
@@ -1067,6 +1120,9 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
             f"The disk with {work.folder.parent} has no room for the library copy, "
             f"which needs {math.ceil(need / 2**20)} MiB. Make room there.",
         )
+    plain = work.away / "source" / work.record["name"]
+    if source != plain:
+        plain.parent.mkdir(parents=True, exist_ok=True)
     importing.mkdir()
     attempt = json.loads((work.folder / "library.json").read_text())["attempt"]
     beet = ["beet", "-c", str(beets_config), "-d", str(importing), "-l", str(library)]
@@ -1101,11 +1157,7 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         if not library_matches_files(work):
             discard_attempt(work)
             return "The files that beets moved do not match its library."
-        plain = work.away / "source" / work.record["name"]
-        if source != plain and os.path.lexists(source):
-            source.rename(plain)
-            with contextlib.suppress(OSError):
-                source.parent.rmdir()
+        normalize_retry_source(work)
         importing.rename(work.away / "imported")
     except (OSError, sqlite3.Error) as error:
         if is_full(error) and not beets_was_done(work):
@@ -1246,6 +1298,7 @@ def finish_import(
             rest = old = copied_album(work)
         else:
             delete_copy(work.away / "source")
+            delete_copy(work.away / "retries")
         tracks = find_tracks(rest)
         if tracks:
             changed = added and changed_tracks(work, rest) == tracks
@@ -1258,7 +1311,12 @@ def finish_import(
         taken.rename(free_path(old))
     if has_pending_move_under(needs_review_dir, work.away):
         return failures + 1
-    for copies in ("source", "importing", "imported"):  # What is left in them.
+    for copies in (
+        "source",
+        "retries",
+        "importing",
+        "imported",
+    ):  # What is left in them.
         delete_copy(work.away / copies)
     end_work(work)
     return failures
@@ -1410,6 +1468,7 @@ def process_once(
         with waits():
             keep_taken_links(work)
             if not is_imported(work) and beets_was_done(work):
+                normalize_retry_source(work)
                 (work.away / "importing").rename(work.away / "imported")
             if skip_beets:
                 failures += finish_import(work, needs_review_dir, validator_path)
