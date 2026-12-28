@@ -422,10 +422,16 @@ def validate_track(
 
 
 def validate_album_directory(
-    album_dir: Path, fix_multivalue: bool, skip_audio_test: bool
+    album_dir: Path,
+    fix_multivalue: bool,
+    skip_audio_test: bool,
+    excluded: FrozenSet[Path] = frozenset(),
 ) -> Tuple[List[TrackReport], List[str]]:
     flacs = sorted(
-        p for p in album_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+        p
+        for p in album_dir.rglob("*")
+        if p.suffix.lower() == ".flac" and p.is_file()
+        if not excluded or excluded.isdisjoint(p.parents)
     )
     if not flacs:
         return [], [f"No .flac files found under {album_dir}"]
@@ -570,6 +576,13 @@ def main() -> int:
     parser.add_argument(
         "--manifest", type=Path, help="Optional output path for nntune-manifest.json"
     )
+    parser.add_argument(
+        "--exclude-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Skip this directory and its subdirectories",
+    )
     args = parser.parse_args()
 
     album_dir = args.album_dir.resolve()
@@ -581,6 +594,7 @@ def main() -> int:
         album_dir,
         fix_multivalue=args.fix_multivalue,
         skip_audio_test=args.skip_audio_test,
+        excluded=frozenset(path.resolve() for path in args.exclude_dir),
     )
 
     had_errors = bool(album_errors)
