@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,9 @@ if args[0] == "import":
         sys.exit(0)
     extra = [a.split("=", 1) for flag, a in zip(args, args[1:]) if flag == "--set"]
     drop = Path(args[-1])
+    if os.environ.get("BEET_CALLS"):
+        with open(os.environ["BEET_CALLS"], "a") as calls:
+            print(drop.name, file=calls)
     tracks = sorted(
         p for p in drop.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
     )
@@ -161,6 +165,11 @@ if args[0] == "import":
                 encoding="utf-8",
             )
     library.commit()
+    if drop.name == "A" and os.environ.get("BEET_STREAMS"):
+        for name in os.environ["BEET_STREAMS"].split():
+            stream = getattr(sys, name)
+            stream.buffer.write(name.encode() + b" track \xff unreadable\n")
+        sys.exit(int(os.environ["BEET_EXIT"]))
 """
 
 
@@ -690,6 +699,46 @@ if album.name == "CD2":
         }
         self.assertEqual(found, {"CD1": ["VALID:cd1"], "CD2": ["VALID:cd2"]})
         self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
+
+    def test_raw_beets_output_preserves_import_result_and_next_album(self):
+        calls = self.data / "calls"
+        for streams, status in (
+            ("stdout", 7),
+            ("stderr", 7),
+            ("stdout stderr", 7),
+            ("stdout", 0),
+            ("stderr", 0),
+        ):
+            with self.subTest(streams=streams, status=status):
+                self.empty()
+                tracks = {"A": b"VALID:one", "B": b"VALID:two"}
+                self.put({self.inbox / a / "1.flac": t for a, t in tracks.items()})
+                os.environ.update(
+                    BEET_CALLS=str(calls), BEET_STREAMS=streams, BEET_EXIT=str(status)
+                )
+                imported = ["B"] if status else ["A", "B"]
+                for _ in range(2):
+                    rc, log = self.run_pass(beet_mode="match")
+                    self.assertEqual(rc, 0, log)
+                    self.assertEqual(calls.read_text().splitlines(), ["A", "B"])
+                    self.assertEqual(
+                        self.files_in(self.ready),
+                        {f"Artist/{a}/1.flac": tracks[a] for a in imported},
+                    )
+                    manifests = [Path(p).parent.name for p, _ in self.ready_manifests()]
+                    self.assertEqual(manifests, imported)
+                    with contextlib.closing(sqlite3.connect(self.library)) as db:
+                        for table in ("albums", "items"):
+                            query = f"SELECT album FROM {table} ORDER BY album"
+                            rows = db.execute(query)
+                            self.assertEqual([a for (a,) in rows], imported)
+                    review = {"A/1.flac": tracks["A"]} if status else {}
+                    self.assertEqual(self.files_in(self.review), review)
+                    if status:
+                        reason = (self.review / "A" / ".nntune-reason.txt").read_text()
+                        self.assertIn("beets exited 7:", reason)
+                        for name in streams.split():
+                            self.assertIn(rf"{name} track \xff unreadable", reason)
 
     def test_a_validator_that_prints_raw_bytes_sends_only_its_album_to_review(self):
         # A validator can print a name as it is on disk, and that is not always UTF-8.
