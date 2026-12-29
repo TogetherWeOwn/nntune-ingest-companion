@@ -1125,11 +1125,13 @@ def import_copy(work: Work, beets_config: Path, library: Path) -> str:
         [*beet, "import", "-q", "--set", f"{NEW}={attempt}", str(source)],
         capture_output=True,
         text=True,
+        errors="backslashreplace",
         pass_fds=[work.lock.fileno()],
     )
     if proc.returncode != 0:
         discard_attempt(work)
-        return f"beets exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+        detail = f"{proc.stderr.rstrip()}\n{proc.stdout}".strip()
+        return f"beets exited {proc.returncode}: {detail}"
     try:
         # Check this before the library is saved, so that a saved one is always of a sure import.
         unsure = unsure_titles(dropped, placed_tracks(importing))
