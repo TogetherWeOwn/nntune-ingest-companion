@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-work-55-nested-ready-r1-a1-d036c902a2b0",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-work-55-nested-ready-r1",
+  "repo": "TogetherWeOwn/nntune-ingest-companion",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "d1714a001358b262e8b89bff7d630e9aab4e6122",
+  "setup": "full",
+  "start_by": 1798533864,
+  "task": "job-work-55-nested-ready-r1",
+  "timeout_seconds": 3600
+}
