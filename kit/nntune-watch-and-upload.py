@@ -76,13 +76,20 @@ def folder_is_settled(
 
     try:
         now, before = time.time(), snapshot()
+        if not before or settle_seconds <= 0:
+            return True
         if any(0 <= now - date < settle_seconds for date, *_ in before.values()):
             return False
+        # A writer can restore an old date after each write. Count quiet time
+        # since the last change, unless a future date calls for a full wait.
+        # Writes through a writable memory map can leave ctime unchanged (#62).
+        wait = settle_seconds
         if all(date <= now for date, *_ in before.values()):
-            return True
-        # A date ahead of this clock does not tell when a file changed, so look twice.
-        # A program can set the date and the size, but every write moves the change time.
-        time.sleep(settle_seconds)
+            changed = max(ctime_ns for _, _, ctime_ns in before.values()) / 1e9
+            wait -= max(0, now - changed)
+            if wait <= 0:
+                return True
+        time.sleep(wait)
         return snapshot() == before
     except FileNotFoundError:
         return False

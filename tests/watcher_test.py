@@ -650,6 +650,84 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
             step += 1
         self.assertTrue(exercised)
 
+    def test_same_size_writes_with_a_preserved_date_wait_across_restarts(self):
+        settle = 0.5
+        command = [
+            sys.executable,
+            str(WATCHER),
+            "--once",
+            "--data-dir",
+            str(self.data),
+            "--beets-config",
+            str(self.beets_config),
+            "--validator",
+            str(self.validator),
+            "--settle-seconds",
+            str(settle),
+        ]
+        for folder in (self.inbox, self.ready):
+            # Scale the ten-second clock crossing and five-second wait down by ten.
+            for offset in (-60, 1, 3600):
+                with self.subTest(folder=folder.name, offset=offset):
+                    self.empty()
+                    track = folder / "Album" / "01.flac"
+                    track.parent.mkdir()
+                    stamp = time.time() + offset
+                    with track.open("wb", buffering=0) as writer:
+
+                        def write(title):
+                            writer.seek(0)
+                            writer.write(b"VALID:" + title)
+                            os.utime(writer.fileno(), (stamp, stamp))
+
+                        write(b"first")
+                        until = time.monotonic() + 2
+                        writes = 0
+                        while time.monotonic() < until:
+                            # Restart on every pass, keeping the writer open.
+                            with subprocess.Popen(
+                                command,
+                                env=dict(os.environ, BEET_MODE="match"),
+                                stdout=subprocess.PIPE,
+                                text=True,
+                            ) as proc:
+                                while proc.poll() is None:
+                                    writes += 1
+                                    write(f"{writes:05d}".encode())
+                                    time.sleep(0.05)
+                                    if time.monotonic() > until + 5:
+                                        proc.kill()
+                                        self.fail("Watcher did not finish a pass")
+                                output, _ = proc.communicate()
+                            self.assertEqual(proc.returncode, 0)
+                            self.assertNotIn("[INBOX] Processing", output)
+                            self.assertTrue(track.is_file())
+                            self.assertEqual(self.ready_manifests(), [])
+                        write(b"final")
+
+                    time.sleep(settle)
+                    status, output = self.run_pass(
+                        beet_mode="match", settle_seconds=settle
+                    )
+                    self.assertEqual(status, 0, output)
+                    self.assertEqual(
+                        output.count("[INBOX] Processing"), int(folder == self.inbox)
+                    )
+                    [(path, manifest)] = self.ready_manifests()
+                    self.assertEqual(
+                        [t["marker"] for t in manifest["tracks"]], ["VALID:final"]
+                    )
+                    with (self.ready / path).open() as published:
+                        self.assertEqual(
+                            self.run_pass(beet_mode="match", settle_seconds=settle),
+                            (0, ""),
+                        )
+                        self.assertTrue(
+                            os.path.samefile(published.fileno(), self.ready / path)
+                        )
+                    self.assertEqual(self.ready_manifests(), [(path, manifest)])
+                    self.assertEqual(self.review_albums(), [])
+
     def test_a_validator_that_outlives_the_watcher_cannot_replace_a_manifest(self):
         """The first validator writes late: after the next run wrote its CD2 manifest."""
         marks = self.root / "marks"
