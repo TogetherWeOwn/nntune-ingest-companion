@@ -63,6 +63,14 @@ An album that fails goes to `music/needs-review/`, and `.nntune-reason.txt` in i
 
 To fix the album, use the untouched one from step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. Fix the album in Picard and repeat the steps with a new folder name. With Docker, the folder that you moved also stays in `music/ready/` as a hidden [original](#originals). Its repeated tags can be repaired already.
 
+#### When the watcher takes an album
+
+In both `music/inbox/` and `music/ready/`, the watcher waits for five seconds of quiet by default. It checks the file's change time as well as its modification time. Ordinary writes reset the wait even if the size stays the same and the writer restores an old date. This also works if the clock catches up with a future date during the copy.
+
+Allow another polling interval (ten seconds by default) before processing starts. If a date is still in the future, the watcher compares the files five seconds apart. It can do this twice for an inbox album, before and after it takes the folder.
+
+A pause of five seconds can look like a finished copy. Writes through a writable memory map can also leave the change time unchanged ([#62](https://github.com/TogetherWeOwn/nntune-ingest-companion/issues/62)). In either case, finish the album outside the watched folders and move it in when complete.
+
 #### Albums in `music/inbox/`
 
 Do not rely on this folder for matching yet. In tests with beets 2.15.0 and the shipped config, albums from `music/inbox/` went to `music/needs-review/`, even one with MusicBrainz IDs. The files that you dropped stay unchanged. The Docker image does not pin beets, so it can contain another version. [#23](https://github.com/TogetherWeOwn/nntune-ingest-companion/issues/23) lists what is still open.
@@ -116,7 +124,7 @@ If beets imported the album before, it now goes to `music/needs-review/`. For an
 
 #### Albums that you put straight into `music/ready/`
 
-The watcher checks each folder in `music/ready/`, whatever its name is. It waits until no file in the folder has changed for five seconds, so you can copy an album there while it runs, unless your copy tool preserves old file timestamps (such as `cp -p` or `rsync -a`). In that case, stop the watcher or copy into a folder outside `music/ready/` first and move it in once complete. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
+The watcher checks each folder in `music/ready/`, whatever its name is. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
 An album that fails goes to `music/needs-review/`. With Docker, that is a copy, and the original is set aside beside its old place. Without Docker, an album without links is moved itself, and no original is left. The same is true for an album from `music/inbox/` that goes to review as a whole.
 

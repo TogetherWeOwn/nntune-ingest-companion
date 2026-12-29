@@ -208,6 +208,9 @@ class WatcherTests(unittest.TestCase):
         self.tracks = {}
         self.separate_mounts = True
         self.enterContext(mock.patch.object(os, "rename", self.rename))
+        # The watcher waits after a new file, also if its date is old. Only the wait is
+        # left out here. watcher_test.py really waits.
+        self.enterContext(mock.patch.object(watch.time, "sleep"))
 
     def empty(self):
         shutil.rmtree(self.data, ignore_errors=True)
@@ -224,7 +227,7 @@ class WatcherTests(unittest.TestCase):
         move(source, target, **kwargs)
 
     def put(self, files):
-        """Write files that are old enough to be settled."""
+        """Write files with an old date, so that no one seems to be writing them."""
         for path, content in files.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
@@ -802,6 +805,7 @@ class WatcherTests(unittest.TestCase):
                     raise StopIteration
 
             argv = ["watch", "--data-dir", str(self.data), "--interval", "1"]
+            argv += ["--settle-seconds", "0"]  # Only the interval sleeps.
             with (
                 mock.patch.object(os, "mkdir", side_effect=fail_review),
                 mock.patch.object(watch.time, "sleep", side_effect=fake_sleep),
@@ -3558,6 +3562,7 @@ class WatcherTests(unittest.TestCase):
     def test_a_name_that_is_not_utf8_never_stops_the_other_albums(self):
         name = os.fsdecode(b"Bj\xf6rk")
         command = [sys.executable, watcher, "--once", "--data-dir", self.data]
+        command += ["--settle-seconds", "0"]
         # How Python prints such a name: not at all in most locales, as raw bytes in C.UTF-8.
         for errors in ("strict", "surrogateescape"):
             self.empty()
