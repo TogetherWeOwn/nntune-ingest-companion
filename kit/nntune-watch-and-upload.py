@@ -61,20 +61,28 @@ def folder_is_settled(
     settle_seconds: float,
     ignore_partial_manifest: bool = False,
     excluded: Iterable[Path] = (),
-    shared_parent: bool = False,
+    shared_parents: Tuple[Path, ...] = (),
 ) -> bool:
     skip = set(excluded)
 
+    def paths() -> Iterator[Path]:
+        yield from (p for p in folder.rglob("*") if p.is_file())
+        for parent in shared_parents:
+            for path in parent.iterdir():
+                if (
+                    path.is_file()
+                    and path.name != MANIFEST
+                    and not recorded_original(path)
+                ):
+                    yield path
+
     def snapshot() -> Dict[Path, Tuple[float, int, int]]:
-        paths = folder.iterdir() if shared_parent else folder.rglob("*")
         # A stopped validator can leave a partial manifest. A previous pass
         # can also leave a manifest or an original's record in a shared parent.
         files = (
             (p, p.stat())
-            for p in paths
-            if p.is_file()
-            and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
-            and not (shared_parent and (p.name == MANIFEST or recorded_original(p)))
+            for p in paths()
+            if not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
             and (not skip or skip.isdisjoint(p.parents))
         )
         return {p: (i.st_mtime, i.st_size, i.st_ctime_ns) for p, i in files}
@@ -1444,10 +1452,7 @@ def invalid_albums(
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
     albums = {track.parent for track in unpublished(root)}
-    ancestors = {
-        parent for album in albums for parent in album.parents if root in parent.parents
-    }
-    for folder in sorted(albums | ancestors):
+    for folder in sorted(albums):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue
@@ -1463,11 +1468,9 @@ def invalid_albums(
             settle_seconds,
             ignore_partial_manifest=True,
             excluded=skip,
-            shared_parent=folder not in albums,
+            shared_parents=tuple(p for p in folder.parents if root in p.parents),
         ):
             deferred.add(folder)  # Nested tracks wait with their album.
-            continue
-        if folder not in albums:
             continue
         error = run_validator(folder, validator_path, waiting=skip)
         if error:
