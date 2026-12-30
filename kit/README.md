@@ -67,7 +67,7 @@ To fix the album, use the untouched one from step 1, or copy the failed folder t
 
 In both `music/inbox/` and `music/ready/`, the default quiet interval is five seconds. The watcher checks each file's change time as well as its modification time. Ordinary writes reset the wait even if the size stays the same and the writer restores an old date. This also works if the clock catches up with a future date during the copy.
 
-In `music/ready/`, nested folders wait until the whole top-level folder is quiet. For example, a change to `Album/cover.jpg` makes `Album/CD1/` wait. Other albums beside `Album/` can still proceed.
+In `music/ready/`, the watcher checks the whole album, including its subfolders. It also checks files directly in each parent folder below `music/ready/`. For example, a change to `Album/cover.jpg` makes `Album/CD1/` wait. If `Alice/` has no tracks of its own, copying `Alice/Next/` does not delay `Alice/Album/`.
 
 Allow another polling interval (ten seconds by default) before processing starts. If a date is still in the future, the watcher compares the files five seconds apart. It can do this twice for an inbox album, before and after it takes the folder.
 

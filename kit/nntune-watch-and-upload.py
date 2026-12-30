@@ -36,6 +36,7 @@ MOVE = ".nntune-move-"
 IMPORT = ".nntune-import-"
 RETRY_DIR = ".nntune-retries"
 ORIGINAL = ".nntune-original-"
+ORIGINAL_RECORD = f"{ORIGINAL}????????.json"
 FIELDS = {
     MOVE: {"folder", "away", "name", "source", "reason"},
     IMPORT: {"folder", "away", "name"},
@@ -60,16 +61,20 @@ def folder_is_settled(
     settle_seconds: float,
     ignore_partial_manifest: bool = False,
     excluded: Iterable[Path] = (),
+    shared_parent: bool = False,
 ) -> bool:
     skip = set(excluded)
 
     def snapshot() -> Dict[Path, Tuple[float, int, int]]:
-        # A stopped validator can leave a part of a manifest. That is no change by someone.
+        paths = folder.iterdir() if shared_parent else folder.rglob("*")
+        # A stopped validator can leave a partial manifest. A previous pass
+        # can also leave a manifest or an original's record in a shared parent.
         files = (
             (p, p.stat())
-            for p in folder.rglob("*")
+            for p in paths
             if p.is_file()
             and not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
+            and not (shared_parent and (p.name == MANIFEST or recorded_original(p)))
             and (not skip or skip.isdisjoint(p.parents))
         )
         return {p: (i.st_mtime, i.st_size, i.st_ctime_ns) for p, i in files}
@@ -261,17 +266,24 @@ def set_aside(album: Path, name: str, parent: Path) -> None:
         raise
 
 
-def originals(root: Path) -> Set[Path]:
-    """List the albums under root that the watcher set aside.
+def recorded_original(record: Path) -> Optional[Path]:
+    """Someone can use the same names, so a name alone does not identify an original."""
+    if not record.match(ORIGINAL_RECORD):
+        return None
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        original = record.with_name(json.loads(record.read_text())["folder"])
+        if original.name.startswith(f"{record.stem}-"):
+            return original
+    return None
 
-    Someone can use the same names, so a name does not show that. The record does.
-    """
+
+def originals(root: Path) -> Set[Path]:
+    """List the albums under root that the watcher set aside."""
     found = set()
-    for record in root.rglob(f"{ORIGINAL}????????.json"):
-        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-            original = record.with_name(json.loads(record.read_text())["folder"])
-            if original.name.startswith(f"{record.stem}-"):
-                found.add(original)
+    for record in root.rglob(ORIGINAL_RECORD):
+        original = recorded_original(record)
+        if original is not None:
+            found.add(original)
     return found
 
 
@@ -1445,8 +1457,13 @@ def invalid_albums(
             # ready/ holds albums; loose tracks here must not be validated as one.
             yield folder, "loose files are not in an album folder"
             continue
+        # Validation reads a whole album. A shared parent only contributes its own files.
         if not folder_is_settled(
-            folder, settle_seconds, ignore_partial_manifest=True, excluded=skip
+            folder,
+            settle_seconds,
+            ignore_partial_manifest=True,
+            excluded=skip,
+            shared_parent=folder not in albums,
         ):
             deferred.add(folder)  # Nested tracks wait with their album.
             continue

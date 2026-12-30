@@ -700,6 +700,92 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(self.review_albums(), [])
 
+    def test_only_the_album_being_copied_waits_under_a_shared_parent(self):
+        artist = self.ready / "Alice"
+        incoming = artist / "Incoming" / "01.flac"
+        # A user file can have the same name as a record of an original.
+        note = artist / ".nntune-original-abcdefgh.json"
+        self.put(
+            {
+                artist / "Album" / "01.flac": b"VALID:done",
+                incoming: b"incomplete",
+                note: b"{}",
+            }
+        )
+        now = int(time.time()) + 60
+        os.utime(note, (now, now))
+        with mock.patch.object(time, "time", return_value=now):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(self.ready_manifests(), [])
+        self.assertEqual(self.review_albums(), [])
+
+        os.utime(incoming, (now + 5, now + 5))
+        with mock.patch.object(time, "time", return_value=now + 5):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(
+            [path for path, _ in self.ready_manifests()],
+            ["Alice/Album/nntune-manifest.json"],
+        )
+        self.assertEqual(incoming.read_bytes(), b"incomplete")
+        self.assertEqual(self.review_albums(), [])
+
+    def test_restart_after_only_the_parent_manifest_was_written(self):
+        album = self.ready / "Album"
+        child = album / "Extras" / "02.flac"
+        self.put({album / "01.flac": b"VALID:first", child: b"VALID:extra"})
+        now = int(time.time()) + 60
+        os.utime(child, (now, now))
+        with mock.patch.object(time, "time", return_value=now):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(self.ready_manifests(), [])
+
+        # Restore the state between the two manifest writes.
+        self.assertEqual(self.run_pass(skip_beets=True), (0, ""))
+        expected = self.ready_manifests()
+        (child.parent / "nntune-manifest.json").unlink()
+        os.utime(album / "nntune-manifest.json", (now + 5, now + 5))
+        with mock.patch.object(time, "time", return_value=now + 5):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(self.ready_manifests(), expected)
+
+    @not_as_root
+    def test_sibling_outputs_do_not_delay_readonly_album_recovery(self):
+        artist = self.ready / "Alice"
+        album = artist / "Album"
+        for sibling in (b"VALID:next", b"BAD:next"):
+            with self.subTest(sibling=sibling):
+                self.empty()
+                self.put(
+                    {
+                        album / "01.flac": b"BAD:album",
+                        artist / "Next" / "01.flac": sibling,
+                    }
+                )
+                album.chmod(0o555)
+                status, output = self.run_pass(skip_beets=True)
+                self.assertEqual(status, 1)
+                self.assertIn(f"[WAIT] {album} waits.", output)
+
+                # Only the manifest or the record of the original is recent.
+                (record,) = artist.rglob("*.json")
+                now = int(time.time()) + 60
+                os.utime(record, (now, now))
+                with mock.patch.object(time, "time", return_value=now):
+                    status, output = self.run_pass(skip_beets=True, settle_seconds=5)
+                    self.assertEqual(output.count(f"[WAIT] {album} waits."), 1, output)
+                    self.assertEqual(status, 1)
+                    album.chmod(0o755)
+                    status, output = self.run_pass(skip_beets=True, settle_seconds=5)
+                    self.assertNotIn("[WAIT]", output)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(
+                        self.run_pass(skip_beets=True, settle_seconds=5), (0, "")
+                    )
+                expected = [("Album", {"01.flac": b"BAD:album"}, True)]
+                if sibling == b"BAD:next":
+                    expected.append(("Next", {"01.flac": sibling}, True))
+                self.assertEqual(self.review_albums(), expected)
+
     def test_same_size_writes_with_a_preserved_date_wait_across_restarts(self):
         settle = 0.5
         command = [
