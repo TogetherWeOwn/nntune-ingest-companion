@@ -3658,6 +3658,33 @@ class WatcherTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
 
+    def test_cover_started_during_disc_wait_defers_the_manifest(self):
+        source = self.two_tracks()
+        disc = self.ready / "Album" / "CD1"
+        disc.mkdir(parents=True)
+        shutil.copy2(source / "1.flac", disc)
+        cover = disc.parent / "cover.jpg"
+
+        def copy_cover(seconds):
+            with cover.open("ab") as file:
+                file.write(b"partial")
+
+        with mock.patch.object(watch.time, "sleep", side_effect=copy_cover):
+            self.run_pass(skip_beets=True)
+        self.assertTrue(cover.exists())
+        self.assertEqual(self.published(), [])
+        self.assertEqual(self.status, 0)
+
+        shutil.copy2(source / "2.flac", disc)
+        cover.write_bytes(b"complete")
+        with mock.patch.object(
+            watch.time, "time", return_value=cover.stat().st_mtime + 6
+        ):
+            self.run_pass(skip_beets=True)
+        self.assertEqual(self.status, 0)
+        self.assertEqual(self.published(), [["Echo 1", "Echo 2"]])
+        self.assertEqual(list(self.review.iterdir()), [])
+
     def test_a_nested_track_waits_for_the_whole_album_before_review(self):
         album = self.valid_album()
         self.flac(album / "Extras" / "3.flac", 3, "TITLE=Echo 3", "TRACKNUMBER=3")

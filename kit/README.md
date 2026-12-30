@@ -65,11 +65,13 @@ To fix the album, use the untouched one from step 1, or copy the failed folder t
 
 #### When the watcher takes an album
 
-In both `music/inbox/` and `music/ready/`, the watcher waits for five seconds of quiet by default. It checks the file's change time as well as its modification time. Ordinary writes reset the wait even if the size stays the same and the writer restores an old date. This also works if the clock catches up with a future date during the copy.
+In both `music/inbox/` and `music/ready/`, the default quiet interval is five seconds. The watcher checks each file's change time as well as its modification time. Ordinary writes reset the wait even if the size stays the same and the writer restores an old date. This also works if the clock catches up with a future date during the copy.
+
+In `music/ready/`, the watcher checks the whole album, including its subfolders. It also checks files directly in each parent folder below `music/ready/`. For example, a change to `Album/cover.jpg` makes `Album/CD1/` wait. If `Alice/` has no tracks of its own, copying `Alice/Next/` does not delay `Alice/Album/`.
 
 Allow another polling interval (ten seconds by default) before processing starts. If a date is still in the future, the watcher compares the files five seconds apart. It can do this twice for an inbox album, before and after it takes the folder.
 
-A pause of five seconds can look like a finished copy. Writes through a writable memory map can also leave the change time unchanged ([#62](https://github.com/TogetherWeOwn/nntune-ingest-companion/issues/62)). In either case, finish the album outside the watched folders and move it in when complete.
+A pause of five seconds can look like a finished copy. Writes through a writable memory map can also leave the change time unchanged ([#62](https://github.com/TogetherWeOwn/nntune-ingest-companion/issues/62)). If a copy can pause that long or uses a writable memory map, stop the watcher until the copy finishes. You can also finish the album outside the watched folders and move it in afterwards.
 
 #### Albums in `music/inbox/`
 
@@ -84,7 +86,7 @@ During an import, the album waits in a hidden folder in `music/inbox/`, and beet
 
 The watcher never changes or deletes the files that you drop in `music/inbox/`. When it is done with an album, it sets the original aside there, with its logs and scans. If you drop a link to a folder, only the link is set aside. See [Originals](#originals) for how to delete or restore one.
 
-If the watcher stops, the first pass after the next start finishes the import or the move, also with `--once`. Only an album with a file that changed in the last five seconds waits for a later pass. If beets was already done with an album, the watcher publishes it without another look-up. It does that only if it saved the whole library copy, the original is unchanged, and every recording is there. Otherwise beets starts again. beets can then skip the album because it remembers it, and the complete album goes to `music/needs-review/`. Anything that you drop in the meantime is a separate album, also when it has the same name. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name. Files dropped straight into `music/ready/` stay there when they fail validation, so put each album in its own folder.
+If the watcher stops, the first pass after the next start finishes the import or the move, also with `--once`. Only an album with a file that changed in the last five seconds waits for a later pass. If beets was already done with an album, the watcher publishes it without another look-up. It does that only if it saved the whole library copy, the original is unchanged, and every recording is there. Otherwise beets starts again. beets can then skip the album because it remembers it, and the complete album goes to `music/needs-review/`. Anything that you drop in the meantime is a separate album, also when it has the same name. An album never joins a folder that is already there. If a folder or an older library entry has its name, it gets a number after the name.
 
 #### Originals
 
@@ -123,6 +125,8 @@ docker compose run --rm --entrypoint sh nntune-ingest-companion -c 'cd /data/inb
 If beets imported the album before, it now goes to `music/needs-review/`. For an original in a folder in `music/ready/`, use that folder in the commands.
 
 #### Albums that you put straight into `music/ready/`
+
+Put each album in its own folder. The watcher refuses loose FLAC files directly in `music/ready/` and leaves them in place. It reports them on every pass, even if `music/ready/nntune-manifest.json` exists. With `--once`, it exits with status 1.
 
 The watcher checks each folder in `music/ready/`, whatever its name is. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
