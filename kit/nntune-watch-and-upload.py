@@ -636,7 +636,8 @@ def unpublished(ready_dir: Path) -> List[Path]:
     return [
         track
         for track in find_tracks(ready_dir)
-        if not (track.parent / MANIFEST).exists() and kept.isdisjoint(track.parents)
+        if (track.parent == ready_dir or not (track.parent / MANIFEST).exists())
+        and kept.isdisjoint(track.parents)
     ]
 
 
@@ -1430,7 +1431,11 @@ def invalid_albums(
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
-    for folder in sorted({track.parent for track in unpublished(root)}):
+    albums = {track.parent for track in unpublished(root)}
+    ancestors = {
+        parent for album in albums for parent in album.parents if root in parent.parents
+    }
+    for folder in sorted(albums | ancestors):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue
@@ -1444,6 +1449,8 @@ def invalid_albums(
             folder, settle_seconds, ignore_partial_manifest=True, excluded=skip
         ):
             deferred.add(folder)  # Nested tracks wait with their album.
+            continue
+        if folder not in albums:
             continue
         error = run_validator(folder, validator_path, waiting=skip)
         if error:

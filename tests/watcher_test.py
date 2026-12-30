@@ -650,6 +650,56 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
             step += 1
         self.assertTrue(exercised)
 
+    def test_a_root_manifest_never_hides_loose_tracks_in_ready(self):
+        manifest = self.ready / "nntune-manifest.json"
+        track = self.ready / "loose.flac"
+        self.put({manifest: b'{"tracks": []}\n', track: b"VALID:loose"})
+
+        for _ in range(2):
+            status, output = self.run_pass(skip_beets=True)
+            self.assertEqual(status, 1, output)
+            self.assertIn("Put the loose files", output)
+            self.assertEqual(manifest.read_bytes(), b'{"tracks": []}\n')
+            self.assertEqual(track.read_bytes(), b"VALID:loose")
+            self.assertEqual(self.review_albums(), [])
+
+    def test_nested_tracks_wait_for_a_quiet_ancestor_without_tracks(self):
+        album = self.ready / "Album"
+        cover = album / "cover.jpg"
+        first = album / "Discs" / "CD1" / "01.flac"
+        second = album / "Discs" / "CD2" / "01.flac"
+        self.put(
+            {
+                cover: b"cover",
+                first: b"VALID:first",
+                second: b"incomplete",
+                self.ready / "Other" / "01.flac": b"VALID:other",
+            }
+        )
+        # Advance past the files' change times, leaving only the cover recent.
+        now = int(time.time()) + 60
+        os.utime(cover, (now, now))
+        with mock.patch.object(time, "time", return_value=now):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(
+            [path for path, _ in self.ready_manifests()], ["Other/nntune-manifest.json"]
+        )
+        self.assertEqual(second.read_bytes(), b"incomplete")
+        self.assertEqual(self.review_albums(), [])
+
+        self.put({second: b"VALID:second"})
+        with mock.patch.object(time, "time", return_value=now + 5):
+            self.assertEqual(self.run_pass(skip_beets=True, settle_seconds=5), (0, ""))
+        self.assertEqual(
+            {path: m["tracks"][0]["marker"] for path, m in self.ready_manifests()},
+            {
+                "Album/Discs/CD1/nntune-manifest.json": "VALID:first",
+                "Album/Discs/CD2/nntune-manifest.json": "VALID:second",
+                "Other/nntune-manifest.json": "VALID:other",
+            },
+        )
+        self.assertEqual(self.review_albums(), [])
+
     def test_same_size_writes_with_a_preserved_date_wait_across_restarts(self):
         settle = 0.5
         command = [
