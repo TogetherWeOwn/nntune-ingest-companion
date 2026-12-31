@@ -33,12 +33,19 @@ class PolicyTest(unittest.TestCase):
         check(Path("src/lib.rs"), "fn main() {}")
         check(Path("src/lib.rs"), "rustls::crypto::aws_lc_rs::default_provider()")
 
+    def test_handshake_must_be_a_regular_file(self):
+        tree = b"120000 blob ab\ttests/pqc_tls_test.py\0"
+        with (
+            patch("subprocess.check_output", side_effect=[b"head", tree]),
+            self.assertRaisesRegex(ValueError, "expected a regular file"),
+        ):
+            policy["check_commit"]()
+
     def test_incomplete_tree(self):
         for tree, data in (
             (b"", b""),
             (b"100644 blob ab\ttests/pqc_tls_test.py\0", b""),
             (b"100644 blob ab\ttests/pqc_tls_test.py\0", b"# X25519MLKEM768"),
-            (b"120000 blob ab\ttests/pqc_tls_test.py\0", b"X25519MLKEM768"),
         ):
             with (
                 self.subTest(tree),
