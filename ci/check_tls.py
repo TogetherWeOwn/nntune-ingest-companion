@@ -1,5 +1,6 @@
 """Check the tracked TLS policy in the selected commit without checking out its code."""
 
+import hashlib
 import re
 import subprocess
 import tomllib
@@ -12,24 +13,22 @@ def git(*args):
 
 def check_file(name, data):
     if name.name == "Cargo.lock":
-        packages = tomllib.loads(data)["package"]
-        kem = any(p["name"] == "ml-kem" for p in packages)
-        for package in packages:
-            if (
-                package["name"] == "rustls"
-                and not kem
-                and "aws-lc-rs" not in package.get("dependencies", [])
-            ):
-                raise ValueError(f"{name}: rustls needs aws-lc-rs or ml-kem")
+        for package in tomllib.loads(data).get("package", []):
+            if package["name"] != "rustls":
+                continue
+            dependencies = {
+                dep.split(" ", 1)[0] for dep in package.get("dependencies", [])
+            }
+            if not dependencies.intersection({"aws-lc-rs", "ml-kem"}):
+                raise ValueError(
+                    f"{name}: rustls needs a direct hybrid provider dependency"
+                )
     elif name.suffix == ".rs":
-        if (
-            re.search(
-                r"\b(?:ring\s*::\s*default_provider|rustls_rustcrypto\s*::\s*provider)\s*\(",
-                data,
-            )
-            and "MLKEM768" not in data
+        if re.search(
+            r"\b(?:ring\s*::\s*default_provider|rustls_rustcrypto\s*::\s*provider)\s*\(",
+            data,
         ):
-            raise ValueError(f"{name}: classic TLS provider without hybrid support")
+            raise ValueError(f"{name}: classic TLS provider requires separate review")
         if re.search(
             r"with_protocol_versions\s*\(\s*&\s*\[\s*&\s*(?:rustls\s*::\s*)?version\s*::\s*TLS12\s*,?\s*\]",
             data,
@@ -39,7 +38,7 @@ def check_file(name, data):
 
 def check_commit():
     head = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-    entries = git("ls-tree", "-r", "-z", head).split(b"\0")
+    entries = git("ls-tree", "--full-tree", "-r", "-z", head).split(b"\0")
     proof = False
     for entry in filter(None, entries):
         metadata, raw_path = entry.split(b"\t", 1)
@@ -52,10 +51,15 @@ def check_commit():
             raise ValueError(f"{path}: expected a regular file")
         data = git("cat-file", "blob", oid.decode()).decode()
         if test:
-            proof = "X25519MLKEM768" in data
+            # Pin the complete, reviewed handshake assertions. A group name in a
+            # comment or an empty test cannot replace the executable Docker test.
+            proof = (
+                hashlib.sha256(data.encode()).hexdigest()
+                == "5d95b0370afb730807eb4a2e5c6f8243aa39d96b5e0fdd9edaebb4e70b292531"
+            )
         check_file(path, data)
     if not proof:
-        raise ValueError("tests/pqc_tls_test.py must cover hybrid exchange")
+        raise ValueError("review the handshake test and update its policy digest")
 
 
 if __name__ == "__main__":
