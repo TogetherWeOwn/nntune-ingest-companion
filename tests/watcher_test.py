@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -509,6 +510,101 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
                     more = killed
                 step += 1
             self.assertTrue(tested_wait)
+
+    def test_resume_flat_import_before_manifest_replacement(self):
+        self.validator.write_text(
+            "import runpy, sys\n"
+            "sys.argv.insert(1, '--skip-audio-test')\n"
+            f"runpy.run_path({str(watch.DEFAULT_VALIDATOR)!r}, run_name='__main__')\n"
+        )
+        # STREAMINFO and Vorbis comments only, with no audio frames.
+        info = struct.pack(">10xQ16x", (44100 << 44) | 44100)
+        tags = [b"ALBUM=Album", b"ARTIST=Artist", b"TITLE=One", b"TRACKNUMBER=1/1"]
+        body = struct.pack("<II", 0, len(tags))
+        body += b"".join(struct.pack("<I", len(tag)) + tag for tag in tags)
+        original = (
+            b"fLaC\x00\x00\x00\x22"
+            + info
+            + b"\x84"
+            + len(body).to_bytes(3, "big")
+            + body
+        )
+
+        target = self.ready / "Artist/Album"
+
+        def stop_before_move(event, args):
+            if event == "os.rename":
+                src, dest = map(Path, args[:2])
+                if before_album:
+                    if dest == target:
+                        os.kill(os.getpid(), signal.SIGKILL)
+                elif src.name == watch.PUBLICATION_TEMP and dest.name == watch.MANIFEST:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+        for changed, before_album in ((False, False), (True, False), (True, True)):
+            with self.subTest(changed=changed, before_album=before_album):
+                self.empty()
+                self.put({self.inbox / "Album/01.flac": original})
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        sys.addaudithook(stop_before_move)
+                        self.run_pass(beet_mode="match")
+                    finally:
+                        os._exit(1)
+                self.assertEqual(
+                    os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL
+                )
+                [staged] = self.ready.rglob("01.flac")
+                self.assertEqual(staged.read_bytes(), original)
+                self.assertEqual(
+                    (staged.parent / watch.MANIFEST).exists(), before_album
+                )
+                if changed:
+                    incomplete = original.replace(b"1/1", b"1/2")
+                    staged.write_bytes(incomplete)
+                    reason = "declares track totals [2]"
+                    self.assertIn(
+                        reason, watch.run_validator(staged.parent, self.validator)
+                    )
+
+                if before_album:
+                    # Stop again after review. The pending move must not add library rows.
+                    with (
+                        mock.patch.object(
+                            watch, "keep_original", side_effect=InterruptedError
+                        ),
+                        self.assertRaises(InterruptedError),
+                    ):
+                        self.run_pass(beet_mode="match")
+                else:
+                    self.assertEqual(self.run_pass(beet_mode="match")[0], int(changed))
+                self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
+                [source] = watch.originals(self.inbox)
+                self.assertEqual(self.files_in(source), {"01.flac": original})
+                with contextlib.closing(sqlite3.connect(self.library)) as db:
+                    rows = db.execute("SELECT path FROM items").fetchall()
+                if changed:
+                    self.assertEqual(rows, [])
+                    self.assertFalse(list(self.ready.rglob(watch.MANIFEST)))
+                    self.assertFalse(watch.find_tracks(self.ready))
+                    self.assertEqual(
+                        self.review_albums(), [("Album", {"01.flac": incomplete}, True)]
+                    )
+                    self.assertIn(
+                        reason, (self.review / "Album/.nntune-reason.txt").read_text()
+                    )
+                    self.assertFalse(list(self.review.rglob(watch.MANIFEST)))
+                else:
+                    self.assertEqual(rows, [(b"Artist/Album/01.flac",)])
+                    self.assertEqual(self.review_albums(), [])
+                    [(path, manifest)] = self.ready_manifests()
+                    self.assertEqual(path, "Artist/Album/" + watch.MANIFEST)
+                    self.assertEqual(manifest["album_dir"], str(target))
+                    self.assertEqual(
+                        manifest["tracks"][0]["content_sha256"],
+                        hashlib.sha256(original).hexdigest(),
+                    )
 
     def test_imported_multidisc_validation_failure_never_exposes_partial_manifest(self):
         album1 = {"CD1/01.flac": b"VALID:album1:cd1", "CD2/01.flac": b"BAD:album1:cd2"}

@@ -953,7 +953,9 @@ def update_library(work: Work, ready_dir: Path) -> None:
         return
     folder, target = Path(step["folder"]), ready_dir / step["target"]
     if (work.away / "imported" / folder).is_dir():
-        return  # The watcher stopped before the move.
+        # Revalidation may now send this album to review instead.
+        (work.folder / "move.json").unlink()
+        return
     place = json.loads((work.folder / "library.json").read_text())
     music = Path(place["music"])
 
@@ -1295,6 +1297,10 @@ def validate_imported(
     staged_root = work.folder / "manifests" / folder
     tmp = work.folder / "manifest.tmp"
     errors: List[str] = []
+    # A stop can leave manifests in either location for an older set of tracks.
+    delete_copy(staged_root)
+    for manifest in album.rglob(MANIFEST):
+        manifest.unlink()
     subfolders = sorted({track.parent for track in find_tracks(album)})
     validate_whole_album = subfolders != [album]
     if validate_whole_album:
@@ -1305,11 +1311,7 @@ def validate_imported(
         if error:
             errors.append(error)
     for sub in subfolders if not errors else []:
-        if (sub / MANIFEST).exists():
-            continue
         staged = staged_root / sub.relative_to(album) / MANIFEST
-        if staged.is_file():
-            continue
         staged.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
         error = run_validator(
@@ -1325,8 +1327,6 @@ def validate_imported(
         else:
             tmp.replace(staged)
     if errors:
-        for manifest in album.rglob(MANIFEST):
-            manifest.unlink()
         delete_copy(staged_root)
         return "\n".join(errors)
     return ""
