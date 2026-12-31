@@ -3,6 +3,7 @@
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
+cd "$root"
 policy_sha256=ebc8654abe3508eca01f34c37c66ac6f60e1691fc664fb86a73dea0248ffe7ec
 if [[ "$(sha256sum < "$root/ci/check_tls.py")" != "$policy_sha256  -" ]]; then
   echo "TLS policy digest changed. Review the policy and its fixtures before updating the pin." >&2
