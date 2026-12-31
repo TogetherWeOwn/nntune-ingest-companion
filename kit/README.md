@@ -1,8 +1,12 @@
 # NNTune Music Ingest Kit (Picard + beets + Drop-Folder Pipeline)
 
-Everything here matches NNTune's exact FLAC parser and album-matching rules so your music imports cleanly on the first try.
+Use the standalone validator to check a tagged album folder before import.
 
 The validator preserves individual artist credits and MusicBrainz artist IDs, deduplicates identical values, and rejects conflicting singular tags. It checks the 8 MiB metadata prefix and requires contiguous disc numbers and track numbers starting at 1. The manifest keeps the first valid artist value in `tags` for existing consumers and all valid values in `multi_value_tags`.
+
+Totals are optional. The standalone validator checks the denominator in `DISCNUMBER` and `TRACKNUMBER` (such as `1/2`), plus `DISCTOTAL`, `TOTALDISCS`, `TRACKTOTAL` and `TOTALTRACKS`. Disc totals must match the number of discs present. Track totals can match each disc separately, or every disc must declare the same album-wide count. For two discs with 2 and 3 tracks, use 2 and 3 respectively, or 5 on both. Number tracks from 1 on each disc either way.
+
+Invalid, conflicting or ambiguous totals fail validation and the watcher sends the album to review. Without totals, a missing last track or disc can go undetected. These folder checks do not change MusicBrainz release matching.
 
 ---
 
@@ -57,7 +61,7 @@ Then, for each album:
    ```bash
    cat "music/ready/Artist - Album/nntune-manifest.json"
    ```
-   The watcher writes this file only when the album passes every check. Compare its `track_count` with the album, because the watcher does not notice when the last tracks are missing.
+   The watcher writes this file only when the album passes every check. Compare its `track_count` with the album, because missing last tracks can pass validation when the tags do not declare totals.
 
 An album that fails goes to `music/needs-review/`, and `.nntune-reason.txt` in its folder says why. If you find neither file, the watcher may still be checking the album.
 

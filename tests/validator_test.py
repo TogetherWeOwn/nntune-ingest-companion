@@ -4189,6 +4189,75 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
             ["Conflicting values for singular tag 'DISCNUMBER'"],
         )
 
+    def test_standalone_track_total_scope(self):
+        for first, second, valid in (
+            ("1/2", "1/1", True),
+            ("1/3", "1/3", True),
+            ("1/2", "1", True),
+            ("1/3", "1", False),
+            ("1/2", "1/3", False),
+            ("1/4", "1/4", False),
+            ("1/1", "1/1", False),
+        ):
+            with self.subTest(first=first, second=second):
+                folder = self.album("scope")
+                self.write_track(folder, "a.flac", track=first, disc="1/2")
+                self.write_track(folder, "b.flac", track="2", disc="1")
+                self.write_track(folder, "c.flac", track=second, disc="2")
+                reports, errors = flac.validate_album_directory(
+                    folder, False, True, check_totals=True
+                )
+                self.assertFalse(any(r.errors for r in reports))
+                self.assertEqual(not errors, valid, errors)
+
+    def test_standalone_named_totals_and_shared_defaults(self):
+        folder = self.album("named")
+        path = self.write_track(
+            folder,
+            "a.flac",
+            ["tracktotal=02", "TRACKTOTAL=2", "totaldiscs=2"],
+            track="1/2",
+            disc="1/2",
+        )
+        self.write_track(folder, "b.flac", ["TOTALTRACKS=2", "DISCTOTAL=2"], disc="2")
+        _, fields = flac.read_flac_metadata(path)
+        self.assertTrue(set(fields).isdisjoint(flac.TOTAL_FIELDS))
+        reports, errors = flac.validate_album_directory(
+            folder, True, True, check_totals=True
+        )
+        self.assertEqual(errors, [])
+        for report in reports:
+            self.assertEqual(report.errors, [])
+            self.assertTrue(set(report.clean_fields).isdisjoint(flac.TOTAL_FIELDS))
+
+    def test_standalone_rejects_bad_totals_before_manifest(self):
+        folder = self.album("invalid")
+        invalid = ("", "0", "1/1", "１", "1\t", "2147483648")
+        for track, disc, extra in (
+            ("1/2", None, []),
+            ("1", "1/2", []),
+            ("1", None, ["TOTALDISCS=2"]),
+            ("1/1", "1", ["TRACKTOTAL=2"]),
+            ("1", "1/1", ["DISCTOTAL=2"]),
+            ("1", None, ["TOTALTRACKS=1", "TRACKTOTAL=2"]),
+            ("1", None, ["TRACKTOTAL=1", "TRACKTOTAL=2"]),
+            *(("1", None, [f"TRACKTOTAL={v}"]) for v in invalid),
+        ):
+            with self.subTest(track=track, disc=disc, extra=extra):
+                self.write_track(folder, "a.flac", extra, track=track, disc=disc)
+                reports, errors = flac.validate_album_directory(folder, False, True)
+                self.assertEqual((reports[0].errors, errors), ([], []))
+                with (
+                    mock.patch.object(
+                        sys, "argv", [str(validator), "--skip-audio-test", str(folder)]
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    self.assertEqual(flac.main(), 1)
+                self.assertIn("[FAIL]", stderr.getvalue())
+                self.assertFalse((folder / "nntune-manifest.json").exists())
+
     def test_failed_tag_deduplication_causes_no_false_album_numbering_errors(self):
         folder = self.album("dedup-failure")
         self.write_track(folder, "01.flac", track="1", disc="1")

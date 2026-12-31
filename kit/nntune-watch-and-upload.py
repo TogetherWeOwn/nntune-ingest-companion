@@ -921,7 +921,10 @@ def publish(work: Work, folder: Path, ready_dir: Path) -> None:
             manifest = json.loads(source.read_text(encoding="utf-8"))
             manifest["album_dir"] = str(target / rel_dir)
             dest = album / rel_dir / MANIFEST
-            validate_flac.write_manifest(dest, json.dumps(manifest, indent=2) + "\n")
+            # Keep interrupted writes outside the album that will be published.
+            validate_flac.write_manifest(
+                dest, json.dumps(manifest, indent=2) + "\n", staging_dir=work.away
+            )
         step = {"folder": str(folder), "target": str(target.relative_to(ready_dir))}
         (work.folder / "move.json").write_text(json.dumps(step))
         target.parent.mkdir(parents=True, exist_ok=True)
