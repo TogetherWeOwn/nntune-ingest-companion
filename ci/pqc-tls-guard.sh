@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
-# Runs the fleet PQC TLS guard on the checked-out commit. A finding fails the job:
-# this repo's PQC-KX work is done.
+# Keep the static policy and the two runtime images in sync.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
-tmp=$(mktemp -d)
-trap 'rm -r -- "$tmp"' EXIT
-
-upstream_sha256=0a49205754f9ed78905b261ab691aa3163e4f18ad966e81230ba13cb60561900
-if [[ "$(sha256sum < "$root/ci/t3-pqc-tls-guard")" != "$upstream_sha256  -" ]]; then
-  echo "ci/t3-pqc-tls-guard: not the pinned copy of t3-handoff bin/t3-pqc-tls-guard. Change the guard upstream, recopy it here and update upstream_sha256 in ci/pqc-tls-guard.sh." >&2
+cd "$root"
+policy_sha256=ebc8654abe3508eca01f34c37c66ac6f60e1691fc664fb86a73dea0248ffe7ec
+if [[ "$(sha256sum < "$root/ci/check_tls.py")" != "$policy_sha256  -" ]]; then
+  echo "TLS policy digest changed. Review the policy and its fixtures before updating the pin." >&2
   exit 1
 fi
 
@@ -28,21 +25,5 @@ if [[ "$kit_base" != "$runtime_base" ]]; then
   exit 1
 fi
 
-# The guard scans origin/main of $T3_PQC_WORK/<repo>; point that at a clone of HEAD.
-repo="$tmp/work/nntune-ingest-companion"
-git clone -q --no-local --no-checkout "$root" "$repo"
-git -C "$repo" update-ref refs/remotes/origin/main "$(git -C "$root" rev-parse HEAD)"
-mkdir -p "$tmp/handoff/progress/optloop"
-echo '{"products": {"nntune-ingest-companion": {"repos": ["nntune-ingest-companion"]}}}' \
-  > "$tmp/handoff/progress/optloop/config.json"
-echo '{"products": {"nntune-ingest-companion": {"row": "PQC-KX"}}}' > "$tmp/handoff/pqc-tls-guard.json"
-
-# The guard exits 0 when a repo was not scanned, so require a clean scan explicitly.
-T3_PQC_HANDOFF="$tmp/handoff" T3_PQC_WORK="$tmp/work" python3 -I "$root/ci/t3-pqc-tls-guard" --no-fetch --json \
-  > "$tmp/report.json"
-python3 -I - "$tmp/report.json" <<'PY'
-import json, sys
-report = json.load(open(sys.argv[1]))["nntune-ingest-companion"]
-print(json.dumps(report))
-sys.exit(0 if report["status"] == "ok" and not report["findings"] and not report["gaps"] else 1)
-PY
+python3 -IS "$root/ci/check_tls_test.py"
+python3 -IS "$root/ci/check_tls.py"

@@ -252,4 +252,3 @@ ENV/**
 
 # ---- nntune-ingest-companion ----
 - `package-lock.json`
-- `ci/t3-pqc-tls-guard` (verbatim copy of the fleet guard)
