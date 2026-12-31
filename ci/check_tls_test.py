@@ -1,0 +1,48 @@
+import runpy
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+policy = runpy.run_path(str(Path(__file__).with_name("check_tls.py")))
+
+
+class PolicyTest(unittest.TestCase):
+    def test_lock(self):
+        lock = '[[package]]\nname = "rustls"\n'
+        check = policy["check_file"]
+        with self.assertRaises(ValueError):
+            check(Path("inner/Cargo.lock"), lock)
+        check(Path("Cargo.lock"), lock + 'dependencies = ["aws-lc-rs"]')
+        check(Path("Cargo.lock"), lock + '[[package]]\nname = "ml-kem"')
+
+    def test_providers_and_versions(self):
+        check = policy["check_file"]
+        for code in (
+            "rustls::crypto::ring::default_provider()",
+            "rustls_rustcrypto::provider()",
+            "rustls::builder().with_protocol_versions(&[&version::TLS12])",
+            "x.with_protocol_versions( &[ &rustls::version::TLS12, ])",
+        ):
+            with self.subTest(code), self.assertRaises(ValueError):
+                check(Path("src/lib.rs"), code)
+        check(
+            Path("src/lib.rs"),
+            "rustls::crypto::ring::default_provider(); use_hybrid(X25519MLKEM768)",
+        )
+
+    def test_incomplete_tree(self):
+        for tree, data in (
+            (b"", b""),
+            (b"100644 blob ab\ttests/pqc_tls_test.py\0", b""),
+            (b"120000 blob ab\ttests/pqc_tls_test.py\0", b"X25519MLKEM768"),
+        ):
+            with (
+                self.subTest(tree),
+                patch("subprocess.check_output", side_effect=[b"head", tree, data]),
+                self.assertRaises(ValueError),
+            ):
+                policy["check_commit"]()
+
+
+if __name__ == "__main__":
+    unittest.main()

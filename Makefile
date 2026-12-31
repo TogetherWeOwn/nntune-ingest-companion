@@ -35,7 +35,7 @@ lint:
 
 typecheck:
 	for f in worker/*.js public/*.js tests/*.js; do node --check "$$f" || exit 1; done
-	python3 -I -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' ci/*.py container/*.py kit/*.py scripts/*.py tests/*.py tests/fixture/*.py ci/t3-pqc-tls-guard
+	python3 -I -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' ci/*.py container/*.py kit/*.py scripts/*.py tests/*.py tests/fixture/*.py
 
 test:
 	node --test tests/worker.test.js
