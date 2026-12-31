@@ -31,6 +31,7 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(code), self.assertRaises(ValueError):
                 check(Path("src/lib.rs"), code)
         check(Path("src/lib.rs"), "fn main() {}")
+        check(Path("src/lib.rs"), "rustls::crypto::aws_lc_rs::default_provider()")
 
     def test_incomplete_tree(self):
         for tree, data in (
