@@ -503,6 +503,7 @@ def validate_album_directory(
     excluded: FrozenSet[Path] = frozenset(),
     *,
     check_totals: bool = False,
+    album_scope_checked: bool = False,
 ) -> Tuple[List[TrackReport], List[str]]:
     """Opt into folder totals only for standalone validation.
 
@@ -522,6 +523,8 @@ def validate_album_directory(
         for p in flacs
     ]
     album_errors: List[str] = []
+    if album_scope_checked:
+        return reports, album_errors
 
     has_disc = any(r.disc_no is not None for r in reports)
     omits_disc = any(r.disc is DiscState.ABSENT for r in reports)
@@ -627,12 +630,12 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
 
 
 def write_manifest(
-    path: Path, text: str, *, staging_dir: Optional[Path] = None
+    path: Path, text: str, *, staging_path: Optional[Path] = None
 ) -> None:
-    """Write path in one step, so that a stop never leaves part of a manifest there."""
-    partial = (staging_dir or path.parent) / f".{path.name}.{uuid.uuid4().hex}"
+    """Atomically replace the manifest, reusing a caller-owned staging file if given."""
+    partial = staging_path or path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        with partial.open("x", encoding="utf-8") as file:
+        with partial.open("w" if staging_path else "x", encoding="utf-8") as file:
             file.write(text)
         partial.replace(path)
     except BaseException:
@@ -667,6 +670,11 @@ def main() -> int:
         default=[],
         help="Skip this directory and its subdirectories",
     )
+    parser.add_argument(
+        "--album-scope-checked",
+        action="store_true",
+        help="Generate a subfolder manifest after validating the whole album",
+    )
     args = parser.parse_args()
 
     album_dir = args.album_dir.resolve()
@@ -677,8 +685,9 @@ def main() -> int:
     reports, album_errors = validate_album_directory(
         album_dir,
         fix_multivalue=args.fix_multivalue,
-        skip_audio_test=args.skip_audio_test,
-        check_totals=True,
+        skip_audio_test=args.skip_audio_test or args.album_scope_checked,
+        check_totals=not args.album_scope_checked,
+        album_scope_checked=args.album_scope_checked,
         excluded=frozenset(path.resolve() for path in args.exclude_dir),
     )
 

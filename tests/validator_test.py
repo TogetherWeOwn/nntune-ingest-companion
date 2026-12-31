@@ -4210,6 +4210,37 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
                 self.assertFalse(any(r.errors for r in reports))
                 self.assertEqual(not errors, valid, errors)
 
+    def test_imported_disc_subfolders_validate_totals_as_one_album(self):
+        album = self.album("imported")
+        self.write_track(album / "CD1", "01.flac", track="1/2", disc="1/2")
+        second = self.write_track(album / "CD2", "01.flac", track="1/2", disc="2/2")
+        work_dir = self.album("work")
+        metadata_validator = self.root / "metadata_validator.py"
+        metadata_validator.write_text(
+            "import runpy, sys\n"
+            "sys.argv.insert(1, '--skip-audio-test')\n"
+            f"runpy.run_path({str(validator)!r}, run_name='__main__')\n"
+        )
+        with (work_dir / "lock").open("w") as lock:
+            work = watch.Work(work_dir, album.parent, {}, lock)
+            self.assertEqual(
+                watch.validate_imported(work, Path("Album"), album, metadata_validator),
+                "",
+            )
+            staged = work_dir / "manifests" / "Album"
+            self.assertEqual(
+                sorted(
+                    path.parent.name for path in staged.rglob("nntune-manifest.json")
+                ),
+                ["CD1", "CD2"],
+            )
+            second.unlink()
+            self.assertIn(
+                "Declared disc totals [2] but found 1 discs",
+                watch.validate_imported(work, Path("Album"), album, metadata_validator),
+            )
+            self.assertFalse(list(staged.rglob("nntune-manifest.json")))
+
     def test_standalone_named_totals_and_shared_defaults(self):
         folder = self.album("named")
         path = self.write_track(

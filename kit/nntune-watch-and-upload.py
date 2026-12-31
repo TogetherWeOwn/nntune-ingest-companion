@@ -28,6 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_VALIDATOR = SCRIPT_DIR / "nntune-validate-flac.py"
 DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
+PUBLICATION_TEMP = ".publish-manifest.tmp"
 PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
@@ -198,6 +199,7 @@ def end_work(work: Work) -> None:
             delete_copy(folder / name)
         for marker in folder.glob("retry-*"):
             delete_copy(marker)
+    delete_copy(work.away / PUBLICATION_TEMP)
     with contextlib.suppress(OSError):  # Someone else put a file there.
         work.away.rmdir()
     (work.folder / RECORD).unlink()
@@ -923,7 +925,9 @@ def publish(work: Work, folder: Path, ready_dir: Path) -> None:
             dest = album / rel_dir / MANIFEST
             # Keep interrupted writes outside the album that will be published.
             validate_flac.write_manifest(
-                dest, json.dumps(manifest, indent=2) + "\n", staging_dir=work.away
+                dest,
+                json.dumps(manifest, indent=2) + "\n",
+                staging_path=work.away / PUBLICATION_TEMP,
             )
         step = {"folder": str(folder), "target": str(target.relative_to(ready_dir))}
         (work.folder / "move.json").write_text(json.dumps(step))
@@ -1291,7 +1295,16 @@ def validate_imported(
     staged_root = work.folder / "manifests" / folder
     tmp = work.folder / "manifest.tmp"
     errors: List[str] = []
-    for sub in sorted({track.parent for track in find_tracks(album)}):
+    subfolders = sorted({track.parent for track in find_tracks(album)})
+    validate_whole_album = subfolders != [album]
+    if validate_whole_album:
+        # Per-folder manifests are published separately, but totals describe the album.
+        tmp.unlink(missing_ok=True)
+        error = run_validator(album, validator_path, tmp, work.lock)
+        tmp.unlink(missing_ok=True)
+        if error:
+            errors.append(error)
+    for sub in subfolders if not errors else []:
         if (sub / MANIFEST).exists():
             continue
         staged = staged_root / sub.relative_to(album) / MANIFEST
@@ -1299,7 +1312,13 @@ def validate_imported(
             continue
         staged.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
-        error = run_validator(sub, validator_path, tmp, work.lock)
+        error = run_validator(
+            sub,
+            validator_path,
+            tmp,
+            work.lock,
+            album_scope_checked=validate_whole_album,
+        )
         if error:
             tmp.unlink(missing_ok=True)
             errors.append(error)
@@ -1417,8 +1436,12 @@ def run_validator(
     manifest_path: Optional[Path] = None,
     lock: Optional[IO[str]] = None,
     waiting: Iterable[Path] = (),
+    *,
+    album_scope_checked: bool = False,
 ) -> Optional[str]:
     command = [sys.executable, str(validator_path), "--fix-multivalue"]
+    if album_scope_checked:
+        command.append("--album-scope-checked")
     if manifest_path is not None:
         command += ["--manifest", str(manifest_path)]
     for folder in waiting:
