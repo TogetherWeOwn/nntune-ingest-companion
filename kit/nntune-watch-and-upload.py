@@ -653,14 +653,89 @@ def find_tracks(root: Path) -> List[Path]:
     )
 
 
-def unpublished(ready_dir: Path) -> List[Path]:
-    kept = originals(ready_dir)
-    return [
-        track
-        for track in find_tracks(ready_dir)
-        if (track.parent == ready_dir or not (track.parent / MANIFEST).exists())
-        and kept.isdisjoint(track.parents)
-    ]
+def same_disc_set(tracks: Iterable[Path]) -> bool:
+    """Require one album and a different explicit disc per child folder.
+
+    Gaps and missing tracks are for the validator to report on the whole set.
+    """
+    identity = None
+    discs: dict[Path, int] = {}
+    totals = set()
+    for path in tracks:
+        try:
+            _, raw = validate_flac.read_flac_metadata(path, include_totals=True)
+        except (OSError, ValueError):
+            return False
+        parsed = validate_flac.classify_fields(raw)
+        fields = parsed.values
+        artist = "ALBUMARTIST" if "ALBUMARTIST" in raw else "ARTIST"
+        if artist not in fields or "ALBUM" not in fields or "DISCNUMBER" not in fields:
+            return False
+        if parsed.rejected.intersection(
+            {"MUSICBRAINZ_ALBUMID", "DISCTOTAL", "TOTALDISCS"}
+        ):
+            return False
+        album = (
+            fields["ALBUM"],
+            fields[artist],
+            fields.get("MUSICBRAINZ_ALBUMID"),
+            fields.get("MUSICBRAINZ_ALBUMARTISTID"),
+            fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
+        )
+        if identity is not None and identity != album:
+            return False
+        identity = album
+        number = fields["DISCNUMBER"][0]
+        disc = validate_flac.parse_position(number)
+        if disc is None or discs.setdefault(path.parent, disc) != disc:
+            return False
+        denominator = number.partition("/")[2]
+        if denominator:
+            totals.add(int(denominator.lstrip("0")))
+        for key in ("DISCTOTAL", "TOTALDISCS"):
+            if key in fields:
+                value = fields[key][0]
+                total = validate_flac.parse_position(value)
+                if total is None or "/" in value:
+                    return False
+                totals.add(total)
+    if len(totals) > 1 or (totals and max(discs.values()) > min(totals)):
+        return False
+    return len(set(discs.values())) == len(discs)
+
+
+def ready_albums(root: Path, waiting: set[Path]) -> set[Path]:
+    """Promote sibling track folders only when the parent contains just those discs."""
+    skip = originals(root) | waiting
+    folders: dict[Path, list[Path]] = {}
+    for track in find_tracks(root):
+        if skip.isdisjoint(track.parents):
+            folders.setdefault(track.parent, []).append(track)
+
+    # Never fold other albums, originals or unfinished work into a recursive check.
+    blocked = {root, *folders}
+    for folder in skip:
+        blocked.update(folder.parents)
+    siblings: dict[Path, list[Path]] = {}
+    albums = set()
+    for folder in folders:
+        if folder == root:
+            albums.add(root)
+            continue
+        blocked.update(folder.parent.parents)
+        if (folder / MANIFEST).exists():
+            blocked.add(folder.parent)
+            continue
+        siblings.setdefault(folder.parent, []).append(folder)
+    for parent, children in siblings.items():
+        if parent not in blocked and len(children) > 1:
+            if (parent / MANIFEST).exists():
+                continue
+            if same_disc_set(p for child in children for p in folders[child]):
+                albums.add(parent)
+                continue
+        albums.update(children)
+    return albums
 
 
 def taken_album(work: Work) -> Path:
@@ -1477,8 +1552,7 @@ def invalid_albums(
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
-    albums = {track.parent for track in unpublished(root)}
-    for folder in sorted(albums):
+    for folder in sorted(ready_albums(root, waiting_set)):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue

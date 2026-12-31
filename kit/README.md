@@ -39,7 +39,7 @@ Invalid, conflicting or ambiguous totals fail validation and the watcher sends t
 With beets 2.15.0 and the shipped `beets-config.yaml`, this pipeline validates albums but does not match them to MusicBrainz yet. Tag each album in Picard first, then put it in `music/ready/`.
 
 ### 1. Tag the album in Picard
-Follow Option A in a folder outside `music/`. Put all FLAC files of the album directly in one folder. You do not need an AcoustID key in `beets-config.yaml`.
+Follow Option A in a folder outside `music/`. Put all FLAC files of the album directly in one folder, or use one subfolder per disc as described below. You do not need an AcoustID key in `beets-config.yaml`.
 
 ### 2. Run via Docker (recommended — bundles `beets`, `fpcalc`, `flac`, `metaflac`)
 ```bash
@@ -131,6 +131,10 @@ If beets imported the album before, it now goes to `music/needs-review/`. For an
 #### Albums that you put straight into `music/ready/`
 
 Put each album in its own folder. The watcher refuses loose FLAC files directly in `music/ready/` and leaves them in place. It reports them on every pass, even if `music/ready/nntune-manifest.json` exists. With `--once`, it exits with status 1.
+
+For a multi-disc album, you can put tracks in `Artist/Album/West/` and `Artist/Album/East/`, for example. Keep all tracks one level below the album folder. The watcher groups two or more such folders when every track has the same `ALBUM` and `ALBUMARTIST` (or `ARTIST` if absent), with consistent MusicBrainz release and album artist IDs where supplied. Each folder needs a distinct `DISCNUMBER` on all its tracks. Any disc totals must agree. Folder names and repeated track titles do not identify discs.
+
+The watcher waits for the whole set to settle and writes one manifest in the album folder. A missing disc or track detected by validation sends the whole folder to review. A lone disc folder or ambiguous siblings are checked separately. If two editions have identical album and artist tags and complementary disc numbers, the watcher cannot tell them apart without distinct release IDs. Keep each edition in its own album folder.
 
 The watcher checks each folder in `music/ready/`, whatever its name is. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
