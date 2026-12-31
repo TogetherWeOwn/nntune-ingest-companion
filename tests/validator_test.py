@@ -4262,6 +4262,81 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
             [("West/01.flac", 1, 1, "Track"), ("East/01.flac", 2, 1, "Track")],
         )
 
+    def test_ready_unreadable_disc_waits_then_joins_the_set(self):
+        album = self.album("ready/Artist/Set")
+        first = self.write_track(album / "West", "01.flac", disc="1/2")
+        second = self.write_track(album / "East", "01.flac", disc="2/2")
+        other = self.write_track(album.parent / "Other", "solo.flac", disc="1/1")
+        original, complete = first.read_bytes(), second.read_bytes()
+        second.write_bytes(complete[:12])
+        now = int(second.stat().st_ctime) + 60
+        os.utime(second, (now, now))
+        with mock.patch.object(watch.time, "time", return_value=now):
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(second.read_bytes(), complete[:12])
+        self.assertEqual(
+            list(album.parent.rglob(watch.MANIFEST)), [other.parent / watch.MANIFEST]
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+        second.write_bytes(complete)
+        os.utime(second, (now + 1, now + 1))
+        with mock.patch.object(watch.time, "time", return_value=now + 6):
+            self.assertEqual(self.ready_pass(5), 0)
+            manifest = album / watch.MANIFEST
+            saved = manifest.read_bytes()
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(list(album.rglob(watch.MANIFEST)), [manifest])
+        self.assertEqual(manifest.read_bytes(), saved)
+        self.assertEqual(
+            [(t["filename"], t["disc_number"]) for t in json.loads(saved)["tracks"]],
+            [("West/01.flac", 1), ("East/01.flac", 2)],
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+    def test_ready_complete_single_disc_does_not_wait_for_unknown_sibling(self):
+        artist = self.album("ready/Artist")
+        done = self.write_track(artist / "Done", "01.flac", disc="1/1")
+        copying = self.write_track(artist / "Copying", "01.flac")
+        copying.write_bytes(b"fLaC")
+        now = int(copying.stat().st_ctime) + 60
+        os.utime(copying, (now, now))
+        with mock.patch.object(watch.time, "time", return_value=now):
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(
+            list(artist.rglob(watch.MANIFEST)), [done.parent / watch.MANIFEST]
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+    def test_ready_repeated_disc_totals_compare_as_numbers(self):
+        for key in ("DISCTOTAL", "TOTALDISCS"):
+            with self.subTest(key=key):
+                album = self.album("ready/" + key)
+                self.write_track(
+                    album / "West", "01.flac", [f"{key}=2", f"{key}=02"], disc="1"
+                )
+                self.write_track(album / "East", "01.flac", disc="2/02")
+                self.assertEqual(self.ready_pass(), 0)
+                manifest = album / watch.MANIFEST
+                self.assertEqual(list(album.rglob(watch.MANIFEST)), [manifest])
+                self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
+
+    def test_conflicting_repeated_disc_totals_prevent_grouping_and_validation(self):
+        album = self.album("ready/Set")
+        first = self.write_track(
+            album / "West", "01.flac", ["DISCTOTAL=02", "DISCTOTAL=3"], disc="1"
+        )
+        second = self.write_track(album / "East", "01.flac", disc="2/2")
+        self.assertEqual(
+            watch.ready_albums(album.parent, set()), {first.parent, second.parent}
+        )
+        self.assertIn(
+            "Declared disc totals [2, 3]",
+            watch.run_validator(album, self.metadata_validator()),
+        )
+        self.assertFalse(list(album.rglob(watch.MANIFEST)))
+
     def test_ready_incomplete_disc_set_resumes_one_review_move(self):
         album = self.album("ready/Artist/Set")
         for disc in ("1", "2"):

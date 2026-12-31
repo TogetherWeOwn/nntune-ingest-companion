@@ -6,7 +6,7 @@ The validator preserves individual artist credits and MusicBrainz artist IDs, de
 
 Totals are optional. The standalone validator checks the denominator in `DISCNUMBER` and `TRACKNUMBER` (such as `1/2`), plus `DISCTOTAL`, `TOTALDISCS`, `TRACKTOTAL` and `TOTALTRACKS`. Disc totals must match the number of discs present. Track totals can match each disc separately, or every disc must declare the same album-wide count. For two discs with 2 and 3 tracks, use 2 and 3 respectively, or 5 on both. Number tracks from 1 on each disc either way.
 
-Invalid, conflicting or ambiguous totals fail validation and the watcher sends the album to review. Without totals, a missing last track or disc can go undetected. These folder checks do not change MusicBrainz release matching.
+Repeated totals such as `2` and `02` agree. Invalid, conflicting or ambiguous totals fail validation and the watcher sends the album to review. Without totals, a missing last track or disc can go undetected. These folder checks do not change MusicBrainz release matching.
 
 ---
 
@@ -134,7 +134,7 @@ Put each album in its own folder. The watcher refuses loose FLAC files directly 
 
 For a multi-disc album, you can put tracks in `Artist/Album/West/` and `Artist/Album/East/`, for example. Keep all tracks one level below the album folder. The watcher groups two or more such folders when every track has the same `ALBUM` and `ALBUMARTIST` (or `ARTIST` if absent), with consistent MusicBrainz release and album artist IDs where supplied. Each folder needs a distinct `DISCNUMBER` on all its tracks. Any disc totals must agree. Folder names and repeated track titles do not identify discs.
 
-The watcher waits for the whole set to settle and writes one manifest in the album folder. A missing disc or track detected by validation sends the whole folder to review. A lone disc folder or ambiguous siblings are checked separately. If two editions have identical album and artist tags and complementary disc numbers, the watcher cannot tell them apart without distinct release IDs. Keep each edition in its own album folder.
+The watcher waits for the whole set to settle, even if a disc being copied has unreadable tags, and writes one manifest in the album folder. A missing disc or track detected by validation sends the whole folder to review. A lone disc folder or ambiguous siblings are checked separately once copying stops. If two editions have identical album and artist tags and complementary disc numbers, the watcher cannot tell them apart without distinct release IDs. Keep each edition in its own album folder.
 
 The watcher checks each folder in `music/ready/`, whatever its name is. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
@@ -147,6 +147,8 @@ One-off validation + duplicate-tag repair on an already tagged album folder:
 ```bash
 python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
 ```
+
+Check the exit status. If a standalone recheck fails, any earlier manifest remains on disk and describes the last successful check. Remove it before asking the watcher to check the folder again.
 
 One pass of the watcher. First put the tagged folder in `music/ready/`, with an unused name and without an old manifest. Use a copy if you want to keep an untouched album:
 ```bash

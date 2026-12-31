@@ -442,6 +442,17 @@ def validate_track(
     return report
 
 
+def parse_total(raw: str) -> int | None:
+    value = raw.strip()
+    if (
+        "/" in value
+        or has_control_char(raw)
+        or len(value.encode("utf-8")) > MAX_TEXT_BYTES
+    ):
+        return None
+    return parse_position(value)
+
+
 def declared_totals(report: TrackReport, kind: str) -> set[int]:
     totals = set()
     suffix = report.clean_fields.get(kind + "NUMBER", "").partition("/")[2]
@@ -449,14 +460,8 @@ def declared_totals(report: TrackReport, kind: str) -> set[int]:
         totals.add(int(suffix.lstrip("0")))
     for key in (kind + "TOTAL", "TOTAL" + kind + "S"):
         for raw in report.total_fields.get(key, []):
-            value = raw.strip()
-            total = parse_position(value)
-            if (
-                total is None
-                or "/" in value
-                or has_control_char(raw)
-                or len(value.encode("utf-8")) > MAX_TEXT_BYTES
-            ):
+            total = parse_total(raw)
+            if total is None:
                 report.errors.append(f"Invalid {key}: {raw!r}")
             else:
                 totals.add(total)

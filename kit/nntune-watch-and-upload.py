@@ -656,6 +656,7 @@ def find_tracks(root: Path) -> List[Path]:
 def same_disc_set(tracks: Iterable[Path]) -> bool:
     """Require one album and a different explicit disc per child folder.
 
+    For one child, check whether it could belong to a larger set.
     Gaps and missing tracks are for the validator to report on the whole set.
     """
     identity = None
@@ -671,9 +672,7 @@ def same_disc_set(tracks: Iterable[Path]) -> bool:
         artist = "ALBUMARTIST" if "ALBUMARTIST" in raw else "ARTIST"
         if artist not in fields or "ALBUM" not in fields or "DISCNUMBER" not in fields:
             return False
-        if parsed.rejected.intersection(
-            {"MUSICBRAINZ_ALBUMID", "DISCTOTAL", "TOTALDISCS"}
-        ):
+        if "MUSICBRAINZ_ALBUMID" in parsed.rejected:
             return False
         album = (
             fields["ALBUM"],
@@ -692,19 +691,21 @@ def same_disc_set(tracks: Iterable[Path]) -> bool:
         denominator = number.partition("/")[2]
         if denominator:
             totals.add(int(denominator.lstrip("0")))
+        # Compare every declaration numerically, including repeated tags.
         for key in ("DISCTOTAL", "TOTALDISCS"):
-            if key in fields:
-                value = fields[key][0]
-                total = validate_flac.parse_position(value)
-                if total is None or "/" in value:
+            for value in raw.get(key, []):
+                total = validate_flac.parse_total(value)
+                if total is None:
                     return False
                 totals.add(total)
     if len(totals) > 1 or (totals and max(discs.values()) > min(totals)):
         return False
-    return len(set(discs.values())) == len(discs)
+    return totals != {1} and len(set(discs.values())) == len(discs)
 
 
-def ready_albums(root: Path, waiting: set[Path]) -> set[Path]:
+def ready_albums(
+    root: Path, waiting: set[Path], settle_seconds: float = 0
+) -> set[Path]:
     """Promote sibling track folders only when the parent contains just those discs."""
     skip = originals(root) | waiting
     folders: dict[Path, list[Path]] = {}
@@ -730,6 +731,21 @@ def ready_albums(root: Path, waiting: set[Path]) -> set[Path]:
     for parent, children in siblings.items():
         if parent not in blocked and len(children) > 1:
             if (parent / MANIFEST).exists():
+                continue
+            # A partial tag block cannot rule out a sibling disc. Only queue
+            # independent albums already quiet now. A copy that settles later
+            # in this pass needs fresh grouping before it can be validated.
+            if settle_seconds > 0 and not folder_is_settled(
+                parent, settle_seconds, ignore_partial_manifest=True
+            ):
+                albums.update(
+                    child
+                    for child in children
+                    if not same_disc_set(folders[child])
+                    and folder_is_settled(
+                        child, settle_seconds, ignore_partial_manifest=True
+                    )
+                )
                 continue
             if same_disc_set(p for child in children for p in folders[child]):
                 albums.add(parent)
@@ -1552,7 +1568,7 @@ def invalid_albums(
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
-    for folder in sorted(ready_albums(root, waiting_set)):
+    for folder in sorted(ready_albums(root, waiting_set, settle_seconds)):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue
