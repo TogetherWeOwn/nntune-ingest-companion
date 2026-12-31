@@ -518,9 +518,7 @@ def validate_album_directory(
         return [], [f"No .flac files found under {album_dir}"]
 
     reports = [
-        validate_track(
-            p, fix_multivalue, skip_audio_test, check_totals=check_totals
-        )
+        validate_track(p, fix_multivalue, skip_audio_test, check_totals=check_totals)
         for p in flacs
     ]
     album_errors: List[str] = []
