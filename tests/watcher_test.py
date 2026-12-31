@@ -174,6 +174,282 @@ if args[0] == "import":
 """
 
 
+class ReadyDiscTotalsTests(unittest.TestCase):
+    root = Path("ready")
+    album = root / "Set"
+    first = album / "East"
+    second = album / "West"
+
+    def ready(self, left, right, settle_seconds=0):
+        tags = {
+            "ALBUM": ["Set"],
+            "ARTIST": ["Artist"],
+            "TITLE": ["Track"],
+            "TRACKNUMBER": ["1"],
+        }
+        tracks = {
+            self.first / "track": tags | {"DISCNUMBER": ["1"]} | left,
+            self.second / "track": tags | {"DISCNUMBER": ["2"]} | right,
+        }
+
+        def metadata(path, *, include_totals):
+            self.assertTrue(include_totals)
+            return None, tracks[path]
+
+        with (
+            mock.patch.object(watch, "originals", return_value=set()),
+            mock.patch.object(watch, "find_tracks", return_value=list(tracks)),
+            mock.patch.object(Path, "exists", return_value=False),
+            mock.patch.object(watch.validate_flac, "read_flac_metadata", metadata),
+        ):
+            return watch.ready_albums(self.root, set(), settle_seconds)
+
+    def test_bad_totals_on_one_disc_keep_the_set_together_for_validation(self):
+        for bad in (
+            {"DISCTOTAL": ["2"], "TOTALDISCS": ["3"]},
+            {"TOTALDISCS": [""]},
+            {"DISCTOTAL": ["2", "bad"]},
+            {"TOTALDISCS": ["2", "03"]},
+            {"DISCTOTAL": ["2\t"]},
+        ):
+            for damaged, other in (("1", "2"), ("2", "1")):
+                broken = {"DISCNUMBER": [damaged], **bad}
+                plain = {"DISCNUMBER": [other]}
+                for left, right in ((broken, plain), (plain, broken)):
+                    with self.subTest(left=left, right=right):
+                        self.assertEqual(self.ready(left, right), {self.album})
+
+    def test_disc_two_cannot_be_a_single_disc_album(self):
+        self.assertEqual(self.ready({}, {"TOTALDISCS": ["1"]}), {self.album})
+
+    def test_independent_siblings_stay_separate(self):
+        for left, right in (
+            ({}, {"ALBUM": ["Other"], "TOTALDISCS": [""]}),
+            ({}, {"ARTIST": ["Other"], "DISCTOTAL": ["bad"]}),
+            (
+                {"MUSICBRAINZ_ALBUMID": ["11111111-aaaa-4444-8888-555555555555"]},
+                {"MUSICBRAINZ_ALBUMID": ["22222222-aaaa-4444-8888-555555555555"]},
+            ),
+            ({}, {"DISCNUMBER": ["1"]}),
+            ({"DISCNUMBER": ["1/2"]}, {"DISCNUMBER": ["3"]}),
+            ({"DISCTOTAL": ["3"]}, {"TOTALDISCS": ["2"]}),
+            ({"DISCTOTAL": ["02", "3"]}, {"DISCNUMBER": ["2/2"]}),
+            ({"DISCNUMBER": ["1/1"]}, {"TOTALDISCS": [""]}),
+            ({"TOTALDISCS": ["01"]}, {}),
+        ):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(self.ready(left, right), {self.first, self.second})
+
+    def test_wait_for_copy_unless_disc_is_a_complete_single(self):
+        with mock.patch.object(
+            watch, "folder_is_settled", side_effect=lambda p, *a, **kw: p == self.first
+        ):
+            self.assertEqual(self.ready({"DISCTOTAL": ["2", ""]}, {}, 5), set())
+            self.assertEqual(self.ready({"DISCNUMBER": ["1/1"]}, {}, 5), {self.first})
+        self.assertEqual(
+            self.ready({"DISCTOTAL": ["2", "02"]}, {"DISCNUMBER": ["2/2"]}),
+            {self.album},
+        )
+
+
+def scan_json(data, now=None, tags=None):
+    """Run one ready pass with JSON tags and the metadata-only validator."""
+    flac = watch.validate_flac
+
+    def read(path, **kwargs):
+        if tags and path in tags:
+            return 1000, tags[path]
+        return 1000, json.loads(path.read_text())
+
+    def validate(folder, validator, **kwargs):
+        with mock.patch.object(
+            sys, "argv", ["validate", "--skip-audio-test", str(folder)]
+        ):
+            if flac.main():
+                return "Invalid fixture"
+
+    with (
+        mock.patch.object(flac, "read_flac_metadata", read),
+        mock.patch.object(watch, "run_validator", validate),
+        mock.patch.object(watch.time, "time", return_value=now or time.time() + 60),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        return watch.process_once(
+            data / "inbox",
+            data / "ready",
+            data / "review",
+            None,
+            None,
+            skip_beets=True,
+            settle_seconds=5,
+        )
+
+
+class ReadySiblingTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.data = Path(scratch.name)
+        self.now = int(time.time()) + 60
+        self.artist = self.data / "ready/Artist"
+        self.album = self.artist / "Set"
+        self.first = self.track(self.album, 1)
+        self.second = self.track(self.album, 2)
+        self.healthy = self.artist / "Unrelated"
+        self.track(self.healthy, 1)
+        self.track(self.healthy, 2)
+
+    def track(self, album, disc):
+        path = album / str(disc) / "01.flac"
+        path.parent.mkdir(parents=True)
+        tags = {
+            "ALBUM": ["One"],
+            "ARTIST": ["Artist"],
+            "TITLE": ["Title"],
+            "DISCNUMBER": [str(disc)],
+            "TRACKNUMBER": ["1"],
+            "MUSICBRAINZ_ALBUMARTISTID": ["11111111-aaaa-4444-8888-555555555555"],
+        }
+        path.write_text(json.dumps(tags))
+        os.utime(path, (1, 1))
+        return path
+
+    def assert_deferred(self):
+        self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
+        self.assertEqual(list((self.data / "review").iterdir()), [])
+        manifest = self.healthy / watch.MANIFEST
+        self.assertEqual(list(self.healthy.rglob(watch.MANIFEST)), [manifest])
+        self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
+
+    def assert_recovers(self, discs=2):
+        manifest = self.album / watch.MANIFEST
+        saved = None
+        for _ in range(2):
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    (
+                        "import runpy, sys; from pathlib import Path; "
+                        "sys.exit(runpy.run_path(sys.argv[1])['scan_json'](Path(sys.argv[2])))"
+                    ),
+                    __file__,
+                    self.data,
+                ],
+                check=True,
+            )
+            self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [manifest])
+            if saved is not None:
+                self.assertEqual(manifest.stat().st_ino, saved.st_ino)
+                self.assertEqual(manifest.stat().st_mtime_ns, saved.st_mtime_ns)
+            saved = manifest.stat()
+            tracks = json.loads(manifest.read_text())["tracks"]
+            self.assertEqual(
+                [t["filename"] for t in tracks],
+                [f"{i}/01.flac" for i in range(1, discs + 1)],
+            )
+            self.assertFalse(list((self.data / "review").iterdir()))
+
+    def during_wait(self, change):
+        # Only the final quiet check includes this shared ancestor. Its future
+        # date forces a wait even though the tracks have old timestamps.
+        cover = self.artist / "cover.txt"
+        cover.touch()
+        os.utime(cover, (self.now + 100, self.now + 100))
+        tags = {}
+        changes = mock.Mock(side_effect=change)
+
+        def finish(seconds):
+            if not changes.called:
+                changes(tags)
+
+        with mock.patch.object(watch.time, "sleep", finish):
+            status = scan_json(self.data, self.now, tags)
+        changes.assert_called_once()
+        self.assert_deferred()
+        self.assertEqual(status, 0)
+        os.utime(cover, (1, 1))
+        self.assert_recovers()
+
+    def test_unreadable_sibling_finishes_during_first_child_wait(self):
+        complete = self.second.read_text()
+        self.second.write_text("")
+        os.utime(self.second, (1, 1))
+
+        def finish(tags):
+            self.second.write_text(complete)
+            os.utime(self.second, (1, 1))
+
+        self.during_wait(finish)
+
+    def check_identity_change(self, key, value, both=False):
+        # Change only what the parser reports, so even the file stats agree
+        # across the wait. The next processes see the original coherent set.
+        def change(tags):
+            for path in (self.first, self.second) if both else (self.second,):
+                tags[path] = json.loads(path.read_text())
+                tags[path][key] = [value]
+
+        self.during_wait(change)
+
+    def test_album_changes_during_final_wait(self):
+        self.check_identity_change("ALBUM", "Two")
+
+    def test_album_artist_id_changes_during_final_wait(self):
+        self.check_identity_change(
+            "MUSICBRAINZ_ALBUMARTISTID", "22222222-aaaa-4444-8888-555555555555"
+        )
+
+    def test_discs_still_agree_but_identify_a_different_album(self):
+        self.check_identity_change("ALBUM", "Two", both=True)
+
+    def before_final_check(self, target, change):
+        settled = watch.folder_is_settled
+
+        def finish(folder, *args, **kwargs):
+            if folder == target and kwargs.get("shared_parents"):
+                change()
+            return settled(folder, *args, **kwargs)
+
+        with mock.patch.object(watch, "folder_is_settled", finish):
+            status = scan_json(self.data, self.now)
+        self.assert_deferred()
+        self.assertEqual(status, 0)
+
+    def test_unreadable_child_finishes_beside_a_recent_disc(self):
+        complete = self.first.read_text()
+        self.first.write_text("")
+        os.utime(self.first, (1, 1))
+        os.utime(self.second, (self.now, self.now))
+
+        def finish():
+            self.first.write_text(complete)
+            os.utime(self.first, (1, 1))
+
+        self.before_final_check(self.first.parent, finish)
+        self.assertEqual(self.first.read_text(), complete)
+        os.utime(self.second, (1, 1))
+        self.assert_recovers()
+
+    def test_another_disc_arrives_before_the_final_check(self):
+        self.before_final_check(self.album, lambda: self.track(self.album, 3))
+        self.assert_recovers(3)
+
+    def test_interrupted_copy_waits_for_a_fresh_scan(self):
+        complete = self.second.read_text()
+        self.second.write_text("{")
+        os.utime(self.second, (self.now, self.now))
+        self.assertEqual(scan_json(self.data, self.now), 0)
+        self.assert_deferred()
+        self.assertEqual(self.second.read_text(), "{")
+        self.second.write_text(complete)
+        os.utime(self.second, (1, 1))
+        self.assert_recovers()
+
+
 class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
     changes = {
         "os.mkdir",

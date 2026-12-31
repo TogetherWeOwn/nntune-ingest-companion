@@ -653,7 +653,14 @@ def find_tracks(root: Path) -> List[Path]:
     )
 
 
-def same_disc_set(tracks: Iterable[Path]) -> bool:
+@dataclass
+class DiscSet:
+    identity: tuple
+    discs: dict[Path, int]
+    totals: dict[int, set[int | None]]
+
+
+def disc_set(tracks: Iterable[Path]) -> DiscSet | None:
     """Require one album and a different explicit disc per child folder.
 
     For one child, check whether it could belong to a larger set.
@@ -661,19 +668,19 @@ def same_disc_set(tracks: Iterable[Path]) -> bool:
     """
     identity = None
     discs: dict[Path, int] = {}
-    totals = set()
+    totals: dict[int, set[int | None]] = {}
     for path in tracks:
         try:
             _, raw = validate_flac.read_flac_metadata(path, include_totals=True)
         except (OSError, ValueError):
-            return False
+            return None
         parsed = validate_flac.classify_fields(raw)
         fields = parsed.values
         artist = "ALBUMARTIST" if "ALBUMARTIST" in raw else "ARTIST"
         if artist not in fields or "ALBUM" not in fields or "DISCNUMBER" not in fields:
-            return False
+            return None
         if "MUSICBRAINZ_ALBUMID" in parsed.rejected:
-            return False
+            return None
         album = (
             fields["ALBUM"],
             fields[artist],
@@ -682,29 +689,69 @@ def same_disc_set(tracks: Iterable[Path]) -> bool:
             fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
         )
         if identity is not None and identity != album:
-            return False
+            return None
         identity = album
         number = fields["DISCNUMBER"][0]
         disc = validate_flac.parse_position(number)
         if disc is None or discs.setdefault(path.parent, disc) != disc:
-            return False
+            return None
+        declared = totals.setdefault(disc, set())
         denominator = number.partition("/")[2]
         if denominator:
-            totals.add(int(denominator.lstrip("0")))
+            declared.add(int(denominator.lstrip("0")))
         # Compare every declaration numerically, including repeated tags.
         for key in ("DISCTOTAL", "TOTALDISCS"):
             for value in raw.get(key, []):
-                total = validate_flac.parse_total(value)
-                if total is None:
-                    return False
-                totals.add(total)
-    if len(totals) > 1 or (totals and max(discs.values()) > min(totals)):
-        return False
-    return totals != {1} and len(set(discs.values())) == len(discs)
+                declared.add(validate_flac.parse_total(value))
+    if (
+        identity is None
+        or len(set(discs.values())) != len(discs)
+        or totals.get(1) == {1}
+    ):
+        return None
+
+    # A consistent total can rule out a higher-numbered sibling. A broken
+    # declaration on just one disc belongs in whole-album validation.
+    highest = max(discs.values(), default=0)
+    claims = []
+    for disc, values in totals.items():
+        if len(values) == 1:
+            (total,) = values
+            if total is not None and disc <= total < highest:
+                return None
+        if numbers := values - {None}:
+            claims.append(numbers)
+    # Different numeric totals across discs can indicate separate editions.
+    if len(claims) >= 2 and len(set.union(*claims)) != 1:
+        return None
+    return DiscSet(identity, discs, totals)
+
+
+def same_disc_set(tracks: Iterable[Path]) -> bool:
+    return disc_set(tracks) is not None
+
+
+@dataclass
+class SiblingCheck:
+    folder: Path
+    tracks: list[Path]
+    group: DiscSet | None
+
+    def unchanged(self) -> bool:
+        # The final quiet check can see a different, already quiet copy. A
+        # child check also sees no changes at all in the other disc folders.
+        return (
+            find_tracks(self.folder) == self.tracks
+            and disc_set(self.tracks) == self.group
+        )
 
 
 def ready_albums(
-    root: Path, waiting: set[Path], settle_seconds: float = 0
+    root: Path,
+    waiting: set[Path],
+    settle_seconds: float = 0,
+    *,
+    checks: dict[Path, SiblingCheck] | None = None,
 ) -> set[Path]:
     """Promote sibling track folders only when the parent contains just those discs."""
     skip = originals(root) | waiting
@@ -729,28 +776,41 @@ def ready_albums(
             continue
         siblings.setdefault(folder.parent, []).append(folder)
     for parent, children in siblings.items():
-        if parent not in blocked and len(children) > 1:
-            if (parent / MANIFEST).exists():
-                continue
-            # A partial tag block cannot rule out a sibling disc. Only queue
-            # independent albums already quiet now. A copy that settles later
-            # in this pass needs fresh grouping before it can be validated.
-            if settle_seconds > 0 and not folder_is_settled(
-                parent, settle_seconds, ignore_partial_manifest=True
-            ):
-                albums.update(
-                    child
-                    for child in children
-                    if not same_disc_set(folders[child])
-                    and folder_is_settled(
-                        child, settle_seconds, ignore_partial_manifest=True
-                    )
-                )
-                continue
-            if same_disc_set(p for child in children for p in folders[child]):
-                albums.add(parent)
-                continue
-        albums.update(children)
+        if parent in blocked or len(children) < 2:
+            albums.update(children)
+            continue
+        if (parent / MANIFEST).exists():
+            continue
+
+        quiet = settle_seconds <= 0 or folder_is_settled(
+            parent, settle_seconds, ignore_partial_manifest=True
+        )
+        tracks = sorted(p for child in children for p in folders[child])
+        group = disc_set(tracks) if quiet else None
+        siblings_check = SiblingCheck(parent, tracks, group)
+        if group:
+            albums.add(parent)
+            if checks is not None:
+                checks[parent] = siblings_check
+            continue
+
+        # A partial tag block cannot rule out a sibling disc. A possible disc
+        # depends on the whole set, but a quiet independent album can proceed
+        # as long as it still looks independent after the final wait.
+        for child in children:
+            if same_disc_set(folders[child]):
+                if not quiet:
+                    continue
+                check = siblings_check
+            else:
+                if not quiet and not folder_is_settled(
+                    child, settle_seconds, ignore_partial_manifest=True
+                ):
+                    continue
+                check = SiblingCheck(child, folders[child], None)
+            albums.add(child)
+            if checks is not None:
+                checks[child] = check
     return albums
 
 
@@ -1568,7 +1628,9 @@ def invalid_albums(
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
-    for folder in sorted(ready_albums(root, waiting_set, settle_seconds)):
+    checks: dict[Path, SiblingCheck] = {}
+    albums = ready_albums(root, waiting_set, settle_seconds, checks=checks)
+    for folder in sorted(albums):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue
@@ -1587,6 +1649,10 @@ def invalid_albums(
             shared_parents=tuple(p for p in folder.parents if root in p.parents),
         ):
             deferred.add(folder)  # Nested tracks wait with their album.
+            continue
+        check = checks.get(folder)
+        if check and not check.unchanged():
+            deferred.add(check.folder)
             continue
         error = run_validator(folder, validator_path, waiting=skip)
         if error:
