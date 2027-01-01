@@ -340,7 +340,9 @@ class ReadyFlacRaceTests(unittest.TestCase):
             f"runpy.run_path({str(watch.DEFAULT_VALIDATOR)!r}, run_name='__main__')\n"
         )
 
-    def track(self, disc, *, incoming=False, total=None, release=None):
+    def track(
+        self, disc, *, incoming=False, total=None, release=None, album_artist=None
+    ):
         parent = self.data if incoming else self.album
         path = parent / str(disc) / "01.flac"
         path.parent.mkdir(parents=True)
@@ -350,6 +352,8 @@ class ReadyFlacRaceTests(unittest.TestCase):
             tags.append(f"DISCTOTAL={total}".encode())
         if release:
             tags.append(f"MUSICBRAINZ_ALBUMID={release}".encode())
+        if album_artist:
+            tags.append(f"MUSICBRAINZ_ALBUMARTISTID={album_artist}".encode())
         path.write_bytes(metadata_flac(*tags))
         return path
 
@@ -435,6 +439,12 @@ class ReadyFlacRaceTests(unittest.TestCase):
         self.assertEqual(scan_flac(self.data), 0)
         self.assert_published(2)
 
+    def test_album_artist_id_on_only_one_disc_publishes_one_manifest(self):
+        self.track(1, total=2)
+        self.track(2, total=2, album_artist="11111111-aaaa-4444-8888-555555555555")
+        self.assertEqual(scan_flac(self.data), 0)
+        self.assert_published(2)
+
     def test_disc_at_review_rename(self):
         self.check_review_rename(False)
 
@@ -482,6 +492,68 @@ class ReadyFlacRaceTests(unittest.TestCase):
         self.assertEqual(list(self.ready.iterdir()), [self.album])
         self.assertFalse((self.album / watch.REASON).exists())
         self.assertEqual(status, 0)
+        self.assert_recovers(3)
+
+    def test_late_absolute_link_with_reused_album_path(self):
+        self.check_late_absolute_link(False)
+
+    def test_late_absolute_link_with_reused_album_path_across_mounts(self):
+        self.check_late_absolute_link(True)
+
+    def test_late_absolute_link_with_reused_album_path_after_restart(self):
+        self.check_late_absolute_link(True, interrupt=True)
+
+    def check_late_absolute_link(self, separate_mounts, interrupt=False):
+        self.track(1, total=3)
+        self.track(2, total=3)
+        late = self.track(3, incoming=True, total=3)
+        recording = late.with_suffix(".recording")
+        late.rename(recording)
+        contents = recording.read_bytes()
+        late_link = self.album / late.relative_to(self.data)
+        late_recording = late_link.with_suffix(".recording")
+        late.symlink_to(late_recording)
+        # A replacement may have a file at the link's absolute target, or omit it.
+        replacement = late_recording.with_stem("new") if interrupt else late_recording
+        rename = Path.rename
+
+        def move(source, target):
+            if (
+                separate_mounts
+                and source.is_relative_to(self.ready)
+                and target.is_relative_to(self.review)
+            ):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if target == self.review / "Set":
+                replacement.parent.mkdir(parents=True)
+                replacement.write_bytes(b"replacement drop")
+                os.rename(late.parent, late.parent.name, dst_dir_fd=directory)
+                if interrupt:
+                    rename(source, target)
+                    raise InterruptedError
+            return rename(source, target)
+
+        directory = os.open(self.album, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch.object(Path, "rename", move):
+                if interrupt:
+                    with self.assertRaises(InterruptedError):
+                        scan_flac(self.data)
+                else:
+                    self.assertEqual(scan_flac(self.data), 0)
+        finally:
+            os.close(directory)
+        if interrupt:
+            self.assertEqual(scan_flac(self.data), 0)
+
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(replacement.read_bytes(), b"replacement drop")
+        [restored] = self.ready.glob("Set-*")
+        link = restored / late_link.relative_to(self.album)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.read_bytes(), contents)
+        self.assertEqual(link.resolve(), link.with_suffix(".recording"))
+        self.album = restored
         self.assert_recovers(3)
 
     def test_returning_disc_defers_child_manifest_during_validation(self):

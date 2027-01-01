@@ -622,7 +622,6 @@ def finish_move(work: Work) -> bool | None:
     if (os.path.lexists(taken) or os.path.lexists(album)) and guard.exists():
         # A stop before the take can leave a partly written guard.
         checked = json.loads(guard.read_text())
-    beside = source.with_name(work.folder.name)
     if os.path.lexists(taken) and not os.path.lexists(album):
         if checked is not None and track_snapshot(taken, source=source) != checked:
             # The rename can take a disc that arrived after validation.
@@ -634,7 +633,9 @@ def finish_move(work: Work) -> bool | None:
         original, old, copy = taken, source, work.folder / "copy"
         if taken.is_symlink():  # Work on the album must not change what it leads to.
             original = old = (source.parent / os.readlink(taken)).resolve()
-        keep_links(taken, source, beside, work.away / "link")
+        keep_links(
+            taken, source, source.with_name(work.folder.name), work.away / "link"
+        )
         check_writable(taken, *why)  # Someone can make it read-only after a stop.
         if not any(entry.is_symlink() for entry in entries(taken)):
             try:
@@ -654,11 +655,14 @@ def finish_move(work: Work) -> bool | None:
         check_writable_folders(taken, (source.parent,), *why)
     if checked is not None:
         original = taken if os.path.lexists(taken) else album
+        # Rewritten links are relative to the album or its original parent.
+        # Resolve against source so absolute links added after that rewrite
+        # still reach the taken album, even if a new drop occupies source.
 
         def restore_changed_album():
             check_writable_folders(original, (source.parent,), *why)
             target = free_path(source)
-            keep_links(original, beside, target, original.parent / "link")
+            keep_links(original, source, target, original.parent / "link")
             if original == taken:
                 delete_copy(copied)
             original.rename(target)
@@ -666,7 +670,7 @@ def finish_move(work: Work) -> bool | None:
 
         # A completed copy may already have its original set aside after a stop.
         recheck = original != copied and original.exists()
-        if recheck and track_snapshot(original, source=beside) != checked:
+        if recheck and track_snapshot(original, source=source) != checked:
             restore_changed_album()
             return None
         if album.exists():
@@ -681,7 +685,7 @@ def finish_move(work: Work) -> bool | None:
             )
             album.rename(destination)
             moved = taken if original == taken else destination
-            if recheck and track_snapshot(moved, source=beside) != checked:
+            if recheck and track_snapshot(moved, source=source) != checked:
                 destination.rename(album)
                 pending.unlink()
                 restore_changed_album()
@@ -813,6 +817,7 @@ def disc_set(
     """
     identity = None
     release_ids = set()
+    album_artist_ids = set()
     discs: dict[Path, int] = {}
     totals: dict[int, set[int | None]] = {}
     for path in tracks:
@@ -830,10 +835,13 @@ def disc_set(
             release_ids.add(release[0])
             if len(release_ids) > 1:
                 return None
+        if artists := fields.get("MUSICBRAINZ_ALBUMARTISTID"):
+            album_artist_ids.add(tuple(artists))
+            if len(album_artist_ids) > 1:
+                return None
         album = (
             fields["ALBUM"],
             fields[artist],
-            fields.get("MUSICBRAINZ_ALBUMARTISTID"),
             fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
         )
         if identity is not None and identity != album:

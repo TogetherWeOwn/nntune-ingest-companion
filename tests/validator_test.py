@@ -4059,6 +4059,28 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
+    def test_album_artist_id_on_only_one_disc_validates(self):
+        album = self.album("optional-album-artist-id")
+        artist_id = "11111111-aaaa-4444-8888-555555555555"
+        tag = "MUSICBRAINZ_ALBUMARTISTID"
+        self.write_track(
+            album / "East",
+            "01.flac",
+            ["ALBUMARTIST=Alice", f"{tag}={artist_id}"],
+            disc="1",
+        )
+        self.write_track(album / "West", "01.flac", ["ALBUMARTIST=Alice"], disc="2")
+
+        result = subprocess.run(
+            [sys.executable, str(validator), "--skip-audio-test", str(album)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = json.loads((album / watch.MANIFEST).read_text())["tracks"]
+        self.assertEqual(first["multi_value_tags"][tag], [artist_id])
+        self.assertNotIn(tag, second["multi_value_tags"])
+
     def test_invalid_utf8_track_fails_alone_without_false_album_numbering_errors(self):
         mixed = self.album("mixed-comment-utf8")
         self.write_track(mixed, "01.flac", track="1/2", disc="1/2")

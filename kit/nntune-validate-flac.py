@@ -518,16 +518,22 @@ def validate_grouped_artists(
 
     # Match disc_set using the full normalized credits going into the manifest.
     identity = None
+    album_artist_ids = set()
     for tracks in by_disc.values():
         for track in tracks:
             fields = track.multi_value_fields
             artist = "ALBUMARTIST" if "ALBUMARTIST" in track.raw_fields else "ARTIST"
             credit = (
                 fields.get(artist),
-                fields.get("MUSICBRAINZ_ALBUMARTISTID"),
                 fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
             )
-            if artist not in fields or (identity is not None and credit != identity):
+            if artists := fields.get("MUSICBRAINZ_ALBUMARTISTID"):
+                album_artist_ids.add(tuple(artists))
+            if (
+                artist not in fields
+                or (identity is not None and credit != identity)
+                or len(album_artist_ids) > 1
+            ):
                 return [
                     f"Inconsistent artist credits or IDs in disc folders: {track.path.relative_to(album_dir)}"
                 ]
