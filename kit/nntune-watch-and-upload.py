@@ -32,6 +32,7 @@ DEFAULT_BEETS_CONFIG = SCRIPT_DIR / "beets-config.yaml"
 MANIFEST = "nntune-manifest.json"
 PUBLICATION_TEMP = ".publish-manifest.tmp"
 PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
+REVIEW_TRACKS = "review-tracks.json"
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
 MODE = "mode.json"
@@ -193,6 +194,7 @@ def end_work(work: Work) -> None:
         "loose",
         "move.json",
         "library.json",
+        REVIEW_TRACKS,
     )
     for name in (*names, "library.db", "files.json", "manifests", "manifest.tmp"):
         delete_copy(work.folder / name)
@@ -579,12 +581,20 @@ def copy_album(album: Path, source: Path, copy: Path, disk: Path) -> bool:
     return all(same_entry(path, copy / path.relative_to(source)) for path in listed)
 
 
-def finish_move(work: Work) -> bool:
-    """Carry on from any step. The folder has the album once it has all of it."""
+def finish_move(work: Work) -> bool | None:
+    """Carry on from any step. Return None if grouped validation must run again."""
     source = Path(os.path.normpath(work.folder.parent / work.record["source"]))
     taken, album = work.away / "album", work.folder / "album"
     why = work.record["name"], work.record["reason"]
     if os.path.lexists(taken) and not os.path.lexists(album):
+        guard = work.folder / REVIEW_TRACKS
+        if guard.exists():
+            if track_snapshot(taken, source=source) != json.loads(guard.read_text()):
+                # The rename can take a disc that arrived after validation.
+                taken.rename(free_path(source))
+                end_work(work)
+                return None
+            guard.unlink()
         original, old, copy = taken, source, work.folder / "copy"
         if taken.is_symlink():  # Work on the album must not change what it leads to.
             original = old = (source.parent / os.readlink(taken)).resolve()
@@ -630,8 +640,10 @@ def move_to_needs_review(
     reason: str,
     name: str = "",
     old: Optional[Path] = None,
-) -> bool:
-    """Return True on success. A changed album goes back to its old path."""
+    *,
+    checked_tracks: TrackSnapshot | None = None,
+) -> bool | None:
+    """Return True on success, or None if grouped validation must run again."""
     name, old = name or src.name, old or src
     check_writable(src, name, reason)
     check_links(src, old, MOVE)
@@ -641,19 +653,60 @@ def move_to_needs_review(
         "reason": reason.strip() + "\n",
     }
     with start_work(MOVE, needs_review_dir, src.parent, record) as work:
+        if checked_tracks is not None:
+            if track_snapshot(src) != checked_tracks:
+                end_work(work)
+                return None
+            # Keep the check with the move so it also runs after a restart.
+            (work.folder / REVIEW_TRACKS).write_text(json.dumps(checked_tracks))
         # From here on, whatever is at the old path is a new album.
         src.rename(work.away / "album")
-        if finish_move(work):
+        reviewed = finish_move(work)
+        if reviewed:
             print(f"[REVIEW] Moved {name} -> {needs_review_dir} ({reason})")
-            return True
-        print(f"[REVIEW] {name} changed during the move. Trying again.")
-        return False
+        elif reviewed is False:
+            print(f"[REVIEW] {name} changed during the move. Trying again.")
+        return reviewed
 
 
 def find_tracks(root: Path) -> List[Path]:
     return sorted(
         p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
     )
+
+
+TrackSnapshot = dict[str, list[int]]
+
+
+def track_snapshot(folder: Path, *, source: Path | None = None) -> TrackSnapshot | None:
+    """Record track paths and file stats, preserving link targets after a take."""
+    tracks = {}
+    if source is not None:
+        source = source.parent.resolve() / source.name
+    try:
+        for path in folder.rglob("*"):
+            if path.suffix.lower() != ".flac":
+                continue
+            name = path.relative_to(folder)
+            target = path
+            if source is not None and path.is_symlink():
+                target = target_of(os.readlink(path), name, source, folder)
+                if target is None:
+                    continue
+                if target.is_relative_to(source):
+                    target = folder / target.relative_to(source)
+            if target.is_file():
+                info = target.stat()
+                tracks[str(name)] = [
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                ]
+    except FileNotFoundError:
+        return None
+    return tracks
 
 
 @dataclass
@@ -759,26 +812,14 @@ class SiblingCheck:
 
 
 class GroupedCheck(SiblingCheck):
-    def snapshot(self) -> dict[Path, tuple[int, int, int, int, int]] | None:
-        tracks = {}
-        try:
-            for path in find_tracks(self.folder):
-                info = path.stat()
-                tracks[path] = (
-                    info.st_dev,
-                    info.st_ino,
-                    info.st_size,
-                    info.st_mtime_ns,
-                    info.st_ctime_ns,
-                )
-        except FileNotFoundError:
-            return None
-        return tracks
+    def snapshot(self) -> TrackSnapshot | None:
+        return track_snapshot(self.folder)
 
-    def validate(self, validator: Path, waiting: Collection[Path]) -> str | None:
+    def validate(
+        self, validator: Path, waiting: Collection[Path], before: TrackSnapshot
+    ) -> str | None:
         """Return None if the disc set needs another pass, or the validation error."""
-        before = self.snapshot()
-        if before is None or not self.unchanged():
+        if not self.unchanged():
             return None
 
         # A validator scans the folder again. Keep its result private until
@@ -790,8 +831,19 @@ class GroupedCheck(SiblingCheck):
                 return None
             if error:
                 return error
-            partial.replace(self.folder / MANIFEST)
-            return ""
+            manifest = self.folder / MANIFEST
+            published = partial.stat()
+            confirmed = False
+            try:
+                partial.replace(manifest)
+                # A disc can arrive between the last check and the rename.
+                confirmed = self.snapshot() == before
+            finally:
+                if not confirmed:
+                    with contextlib.suppress(FileNotFoundError):
+                        if os.path.samestat(published, manifest.stat()):
+                            manifest.unlink()
+            return "" if confirmed else None
         finally:
             partial.unlink(missing_ok=True)
 
@@ -1755,7 +1807,7 @@ def invalid_albums(
     settle_seconds: float = 0,
     *,
     moved: Collection[Path] = (),
-) -> Iterator[Tuple[Path, str]]:
+) -> Iterator[tuple[Path, str, TrackSnapshot | None]]:
     """Validate each folder that has no manifest yet. List the ones that fail, and why.
 
     The caller records completed review moves in moved between iterations.
@@ -1777,7 +1829,7 @@ def invalid_albums(
             continue
         if folder == root:
             # ready/ holds albums; loose tracks here must not be validated as one.
-            yield folder, "loose files are not in an album folder"
+            yield folder, "loose files are not in an album folder", None
             continue
         # Validation reads a whole album. A shared parent only contributes its own files.
         if not folder_is_settled(
@@ -1790,8 +1842,14 @@ def invalid_albums(
             deferred.add(folder)  # Nested tracks wait with their album.
             continue
         check = checks.get(folder)
+        checked_tracks = None
         if isinstance(check, GroupedCheck):
-            error = check.validate(validator_path, skip)
+            checked_tracks = check.snapshot()
+            error = (
+                check.validate(validator_path, skip, checked_tracks)
+                if checked_tracks is not None
+                else None
+            )
             if error is None:
                 deferred.add(folder)
                 continue
@@ -1801,7 +1859,7 @@ def invalid_albums(
         else:
             error = run_validator(folder, validator_path, waiting=skip)
         if error:
-            yield folder, error
+            yield folder, error, checked_tracks
 
 
 def process_once(
@@ -1896,23 +1954,29 @@ def process_once(
     unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
     moved: set[Path] = set()
-    for album_dir, err in invalid_albums(
+    for album_dir, err, checked_tracks in invalid_albums(
         ready_dir, validator_path, waiting, settle_seconds, moved=moved
     ):
-        failures += 1
         if album_dir == ready_dir:
+            failures += 1
             # This folder holds the other albums, and under Docker it is a mount.
             print(f"[REVIEW] Put the loose files in {ready_dir} in a folder ({err})")
         elif has_pending_ready_work_under(
             ready_dir, needs_review_dir, inbox_dir, album_dir
         ):
+            failures += 1
             print(f"[WAIT] {album_dir} waits for unfinished work inside it.")
             waiting.add(album_dir)
         else:
             with waits():
-                if move_to_needs_review(album_dir, needs_review_dir, err):
+                reviewed = move_to_needs_review(
+                    album_dir, needs_review_dir, err, checked_tracks=checked_tracks
+                )
+                if reviewed:
                     moved.add(album_dir)
-                continue
+                if reviewed is not None:
+                    failures += 1
+                    continue
             # If the album is still in ready, its subfolders must wait too.
             waiting.add(album_dir)
 

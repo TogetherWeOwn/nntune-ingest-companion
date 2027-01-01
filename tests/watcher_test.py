@@ -372,7 +372,7 @@ class ReadySiblingTests(unittest.TestCase):
         self.track(self.healthy, 1)
         self.track(self.healthy, 2)
 
-    def track(self, album, disc):
+    def track(self, album, disc, **fields):
         path = album / str(disc) / "01.flac"
         path.parent.mkdir(parents=True)
         tags = {
@@ -382,6 +382,7 @@ class ReadySiblingTests(unittest.TestCase):
             "DISCNUMBER": [str(disc)],
             "TRACKNUMBER": ["1"],
             "MUSICBRAINZ_ALBUMARTISTID": ["11111111-aaaa-4444-8888-555555555555"],
+            **fields,
         }
         path.write_text(json.dumps(tags))
         os.utime(path, (1, 1))
@@ -687,6 +688,48 @@ class ReadySiblingTests(unittest.TestCase):
         with mock.patch.object(watch.validate_flac, "validate_album_directory", scan):
             self.assertEqual(scan_json(self.data, self.now), 0)
         self.assert_deferred()
+        self.assert_recovers(3)
+
+    def test_grouped_disc_arrives_at_manifest_publication(self):
+        replace = Path.replace
+        arrive = mock.Mock(side_effect=lambda: self.track(self.album, 3))
+
+        def publish(partial, target):
+            if target == self.album / watch.MANIFEST:
+                arrive()
+            return replace(partial, target)
+
+        with mock.patch.object(Path, "replace", publish):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+        arrive.assert_called_once()
+        self.assert_deferred()
+        self.assert_recovers(3)
+
+    def test_grouped_disc_arrives_at_review_move(self):
+        for path in (self.first, self.second):
+            tags = json.loads(path.read_text()) | {"DISCTOTAL": ["3"]}
+            path.write_text(json.dumps(tags))
+            os.utime(path, (1, 1))
+        rename = Path.rename
+        arrive = mock.Mock(
+            side_effect=lambda: self.track(self.album, 3, DISCTOTAL=["3"])
+        )
+
+        def take(source, target):
+            if source == self.album:
+                arrive()
+            return rename(source, target)
+
+        errors = io.StringIO()
+        with (
+            mock.patch.object(Path, "rename", take),
+            contextlib.redirect_stderr(errors),
+        ):
+            status = scan_json(self.data, self.now)
+        arrive.assert_called_once()
+        self.assertIn("Declared disc totals [3] but found 2 discs", errors.getvalue())
+        self.assert_deferred()
+        self.assertEqual(status, 0)
         self.assert_recovers(3)
 
     def test_grouped_disc_changes_before_validator_failure(self):
