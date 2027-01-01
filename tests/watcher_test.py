@@ -673,6 +673,90 @@ class ReadySiblingTests(unittest.TestCase):
         self.assert_recovers()
 
 
+class ReadyAlbumSchedulingTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.data = Path(scratch.name)
+        self.now = int(time.time()) + 60
+        self.parent = self.data / "ready/Artist/Set"
+        self.first = self.track("A", "Pair", 1)
+        self.second = self.track("B", "Pair", 2)
+        self.independent = self.track("Z", "Solo", 1)
+
+    def track(self, name, album, disc):
+        folder = self.parent / name
+        folder.mkdir(parents=True)
+        track = folder / "01.flac"
+        track.write_text(
+            json.dumps(
+                {
+                    "ALBUM": [album],
+                    "ARTIST": ["Artist"],
+                    "TITLE": ["Title"],
+                    "DISCNUMBER": [str(disc)],
+                    "TRACKNUMBER": ["1"],
+                }
+            )
+        )
+        os.utime(track, (1, 1))
+        return folder
+
+    def scan_with_returning_disc(self, first, returning, album):
+        away = self.data / "returning"
+        returning.rename(away)
+        track = away / "01.flac"
+        tags = json.loads(track.read_text())
+        tags["ALBUM"] = [album]
+        track.write_text(json.dumps(tags))
+        os.utime(track, (1, 1))
+        settled = watch.folder_is_settled
+        restore = mock.Mock(side_effect=lambda: away.rename(returning))
+
+        def settle(folder, *args, **kwargs):
+            if folder == first and kwargs.get("shared_parents"):
+                restore()
+            return settled(folder, *args, **kwargs)
+
+        with mock.patch.object(watch, "folder_is_settled", settle):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+        restore.assert_called_once()
+
+    def assert_manifests(self, expected):
+        self.assertEqual(set(self.parent.rglob(watch.MANIFEST)), set(expected))
+        self.assertEqual(list((self.data / "review").iterdir()), [])
+
+    def assert_converges(self, published, discs):
+        # The prepared album leaves ready/ before the watcher groups the discs.
+        published.rename(self.data / "prepared")
+        self.assertEqual(scan_json(self.data, self.now), 0)
+        manifest = self.parent / watch.MANIFEST
+        self.assert_manifests([manifest])
+        tracks = json.loads(manifest.read_text())["tracks"]
+        self.assertEqual([track["filename"] for track in tracks], discs)
+
+    def test_returning_disc_does_not_starve_later_album(self):
+        manifest = self.independent / watch.MANIFEST
+        for scan in range(3):
+            with self.subTest(scan=scan):
+                self.scan_with_returning_disc(self.first, self.second, "Pair")
+                self.assert_manifests([manifest])
+        self.assert_converges(self.independent, ["A/01.flac", "B/01.flac"])
+
+    def test_later_album_waits_for_its_returning_disc(self):
+        self.scan_with_returning_disc(self.first, self.second, "Solo")
+        self.assert_manifests([self.first / watch.MANIFEST])
+        self.assert_converges(self.first, ["Z/01.flac", "B/01.flac"])
+
+    def test_copy_in_progress_does_not_starve_independent_album(self):
+        track = self.second / "01.flac"
+        os.utime(track, (self.now, self.now))
+        self.assertEqual(scan_json(self.data, self.now), 0)
+        self.assert_manifests([self.independent / watch.MANIFEST])
+        os.utime(track, (1, 1))
+        self.assert_converges(self.independent, ["A/01.flac", "B/01.flac"])
+
+
 class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
     changes = {
         "os.mkdir",
@@ -1104,6 +1188,65 @@ class OfflineWatcherReviewRecoveryTests(unittest.TestCase):
                         manifest["tracks"][0]["content_sha256"],
                         hashlib.sha256(original).hexdigest(),
                     )
+
+    def test_resume_import_with_changed_staged_track_paths_goes_to_review(self):
+        original = {"01.flac": b"VALID:one", "02.flac": b"VALID:two"}
+        target = self.ready / "Artist/Album"
+
+        def stop_before_publish(event, args):
+            if event == "os.rename" and Path(args[1]) == target:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        for change, removed, added in (
+            ("removed", "02.flac", None),
+            ("added", None, "03.flac"),
+            ("renamed", "02.flac", "03.flac"),
+        ):
+            with self.subTest(change=change):
+                self.empty()
+                self.put({self.inbox / "Album" / k: v for k, v in original.items()})
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        sys.addaudithook(stop_before_publish)
+                        self.run_pass(beet_mode="match")
+                    finally:
+                        os._exit(1)
+                self.assertEqual(
+                    os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL
+                )
+                self.assertFalse(target.exists())
+                [staged] = self.ready.glob(".nntune-import-*/imported/Artist/Album")
+                self.assertTrue((staged / watch.MANIFEST).is_file())
+                current = original.copy()
+                content = b"VALID:three"
+                if removed:
+                    content = current.pop(removed)
+                    (staged / removed).unlink()
+                if added:
+                    current[added] = content
+                    self.put({staged / added: content})
+
+                status, output = self.run_pass(beet_mode="match")
+                with contextlib.closing(sqlite3.connect(self.library)) as db:
+                    paths = db.execute(
+                        "SELECT path FROM items ORDER BY path"
+                    ).fetchall()
+                    albums = db.execute("SELECT album FROM albums").fetchall()
+                manifest_tracks = [
+                    t["filename"]
+                    for _, m in self.ready_manifests()
+                    for t in m["tracks"]
+                ]
+                self.assertEqual((manifest_tracks, paths, albums), ([], [], []))
+                self.assertEqual(status, 1, output)
+                self.assertEqual(self.review_albums(), [("Album", current, True)])
+                note = self.review / "Album/.nntune-reason.txt"
+                self.assertIn("no longer match the beets library", note.read_text())
+                self.assertFalse(list(self.review.rglob(watch.MANIFEST)))
+                [source] = watch.originals(self.inbox)
+                self.assertEqual(self.files_in(source), original)
+                self.assertEqual(self.run_pass(beet_mode="match"), (0, ""))
 
     def test_imported_multidisc_validation_failure_never_exposes_partial_manifest(self):
         album1 = {"CD1/01.flac": b"VALID:album1:cd1", "CD2/01.flac": b"BAD:album1:cd2"}
