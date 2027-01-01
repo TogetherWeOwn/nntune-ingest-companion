@@ -618,6 +618,76 @@ class ReadyFlacRaceTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
 
+    def test_sibling_pending_recovery_disk_full_keeps_other_disc_out_of_review(self):
+        healthy = self.track(1).parent
+        self.album = self.ready / "A"
+        tracks = [self.track(1), self.track(2)]
+        pending = (self.album / "1") / watch.READY_PUBLICATION
+        pending.touch()
+        unlink = Path.unlink
+
+        def fail_unlink(path, *args, **kwargs):
+            if path == pending:
+                raise OSError(errno.ENOSPC, "ready volume is full")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "unlink", fail_unlink),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.assertEqual(scan_flac(self.data), 1)
+        self.assertIn("[WAIT]", stdout.getvalue())
+        self.assertTrue((healthy / watch.MANIFEST).is_file())
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(sorted(self.album.rglob("*.flac")), tracks)
+        self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
+
+        self.assertEqual(scan_flac(self.data), 0)
+        self.assertFalse(pending.exists())
+        self.assertEqual(
+            json.loads((self.album / watch.MANIFEST).read_text())["track_count"], 2
+        )
+
+    def test_validator_manifest_write_disk_full_waits_and_keeps_processing(self):
+        healthy = self.track(1).parent
+        self.album = self.ready / "A"
+        tracks = [self.track(1), self.track(2)]
+        shim = self.data / "validator-enospc.py"
+        shim.write_text(
+            "import errno, runpy, sys\n"
+            "from pathlib import Path\n"
+            "orig_write_text = Path.write_text\n"
+            "def fail_text(self, *a, **kw):\n"
+            f"    if {str(self.album)!r} in str(self):\n"
+            "        raise OSError(errno.ENOSPC, 'ready volume is full')\n"
+            "    return orig_write_text(self, *a, **kw)\n"
+            "Path.write_text = fail_text\n"
+            "sys.argv.insert(1, '--skip-audio-test')\n"
+            f"runpy.run_path({str(watch.DEFAULT_VALIDATOR)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            rc = watch.process_once(
+                self.data / "inbox",
+                self.ready,
+                self.review,
+                watch.DEFAULT_BEETS_CONFIG,
+                shim,
+                skip_beets=True,
+                settle_seconds=0,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("[WAIT]", stdout.getvalue())
+        self.assertTrue((healthy / watch.MANIFEST).is_file())
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(sorted(self.album.rglob("*.flac")), tracks)
+        self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
+
+        self.assertEqual(scan_flac(self.data), 0)
+        self.assertEqual(
+            json.loads((self.album / watch.MANIFEST).read_text())["track_count"], 2
+        )
+
     def test_in_place_track_edits_defer_ready_manifest(self):
         validate, replace, stat = watch.run_validator, Path.replace, Path.stat
         cases = (

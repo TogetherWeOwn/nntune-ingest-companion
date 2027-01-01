@@ -1943,6 +1943,9 @@ def run_validator(
         errors="backslashreplace",
         pass_fds=held,
     )
+    if proc.returncode == 75:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise OSError(errno.ENOSPC, detail or "No space left on device")
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return f"NNTune validation failed:\n{detail}"
@@ -1973,7 +1976,12 @@ def invalid_albums(
             with waits():
                 recover_ready_publication(pending)
                 continue
-            deferred.add(pending.parent)
+            target = (
+                pending.parent.parent
+                if pending.parent != root and pending.parent.parent != root
+                else pending.parent
+            )
+            deferred.add(target)
     checks: dict[Path, TrackCheck | SiblingCheck | ChildCheck] = {}
     albums = ready_albums(root, waiting_set | deferred, settle_seconds, checks=checks)
     # A review move can remove a failed sibling before the parent's final check.

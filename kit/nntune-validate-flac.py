@@ -6,6 +6,7 @@ positional sequence checks (`workers/ingest/src/matching/admin_policy.rs`).
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from typing import Dict, FrozenSet, List, Optional, Tuple, Union
 MAX_TAG_PREFIX_BYTES = 8 * 1024 * 1024
 MAX_BLOCKS_AND_COMMENTS = 4096
 MAX_TEXT_BYTES = 4096
+TEMPFAIL_EXIT = 75
 
 NNTUNE_FIELDS = (
     "TITLE",
@@ -754,10 +756,16 @@ def main() -> int:
 
     manifest_path = args.manifest or (album_dir / "nntune-manifest.json")
     manifest = json.dumps(build_manifest(album_dir, reports), indent=2) + "\n"
-    if args.manifest:
-        manifest_path.write_text(manifest, encoding="utf-8")
-    else:
-        write_manifest(manifest_path, manifest)
+    try:
+        if args.manifest:
+            manifest_path.write_text(manifest, encoding="utf-8")
+        else:
+            write_manifest(manifest_path, manifest)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            print(f"[WAIT] {manifest_path}: {exc}", file=sys.stderr)
+            return TEMPFAIL_EXIT
+        raise
     print(f"[OK] {len(reports)} FLAC tracks validated for NNTune -> {manifest_path}")
     return 0
 
