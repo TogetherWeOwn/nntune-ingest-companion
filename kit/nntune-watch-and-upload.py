@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -757,6 +758,44 @@ class SiblingCheck:
         return {p: disc_tags(p) for p in find_tracks(self.folder)} == expected
 
 
+class GroupedCheck(SiblingCheck):
+    def snapshot(self) -> dict[Path, tuple[int, int, int, int, int]] | None:
+        tracks = {}
+        try:
+            for path in find_tracks(self.folder):
+                info = path.stat()
+                tracks[path] = (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+        except FileNotFoundError:
+            return None
+        return tracks
+
+    def validate(self, validator: Path, waiting: Collection[Path]) -> str | None:
+        """Return None if the disc set needs another pass, or the validation error."""
+        before = self.snapshot()
+        if before is None or not self.unchanged():
+            return None
+
+        # A validator scans the folder again. Keep its result private until
+        # the watcher confirms it still describes the same files.
+        partial = self.folder / f".{MANIFEST}.{uuid.uuid4().hex}"
+        try:
+            error = run_validator(self.folder, validator, partial, waiting=waiting)
+            if self.snapshot() != before:
+                return None
+            if error:
+                return error
+            partial.replace(self.folder / MANIFEST)
+            return ""
+        finally:
+            partial.unlink(missing_ok=True)
+
+
 @dataclass
 class ChildCheck:
     folder: Path
@@ -769,8 +808,11 @@ class ChildCheck:
             children.setdefault(path.parent, {})[path] = raw
         own = children.pop(self.folder, {})
         related = own.copy()
-        if disc_set(own, own):
-            for sibling in children.values():
+        can_group = disc_set(own, own)
+        for folder, sibling in children.items():
+            if folder == self.folder.parent or self.folder in folder.parents:
+                related.update(sibling)
+            elif can_group:
                 pair = own | sibling
                 if None in sibling.values() or disc_set(pair, pair):
                     related.update(sibling)
@@ -833,12 +875,15 @@ def ready_albums(
             continue
         published_children = published.get(parent, set())
         if len(children) == 1 and not published_children:
-            # The child's quiet check cannot see a sibling that returns during
-            # the wait. Only membership matters until there are discs to group.
+            # Recheck for a related sibling that might return during the wait.
             (child,) = children
             albums.add(child)
             if checks is not None:
-                checks[child] = TrackCheck(parent, folders[child])
+                own = {p: disc_tags(p) for p in folders[child]}
+                if None in own.values():
+                    checks[child] = TrackCheck(parent, folders[child])
+                else:
+                    checks[child] = ChildCheck(child, own, set())
             continue
 
         quiet = settle_seconds <= 0 or folder_is_settled(
@@ -863,7 +908,7 @@ def ready_albums(
             if not unreadable or checks is not None:
                 albums.add(parent)
             if checks is not None:
-                checks[parent] = SiblingCheck(parent, readable)
+                checks[parent] = GroupedCheck(parent, readable)
                 for child in unreadable:
                     checks[child] = siblings_check
             continue
@@ -1745,10 +1790,16 @@ def invalid_albums(
             deferred.add(folder)  # Nested tracks wait with their album.
             continue
         check = checks.get(folder)
-        if check and not check.unchanged(moved):
+        if isinstance(check, GroupedCheck):
+            error = check.validate(validator_path, skip)
+            if error is None:
+                deferred.add(folder)
+                continue
+        elif check and not check.unchanged(moved):
             deferred.add(folder)
             continue
-        error = run_validator(folder, validator_path, waiting=skip)
+        else:
+            error = run_validator(folder, validator_path, waiting=skip)
         if error:
             yield folder, error
 

@@ -261,10 +261,11 @@ def scan_json(data, now=None, tags=None):
             return 1000, tags[path]
         return 1000, json.loads(path.read_text())
 
-    def validate(folder, validator, **kwargs):
-        with mock.patch.object(
-            sys, "argv", ["validate", "--skip-audio-test", str(folder)]
-        ):
+    def validate(folder, validator, manifest_path=None, **kwargs):
+        argv = ["validate", "--skip-audio-test", str(folder)]
+        if manifest_path is not None:
+            argv += ["--manifest", str(manifest_path)]
+        with mock.patch.object(sys, "argv", argv):
             if flac.main():
                 return "Invalid fixture"
 
@@ -661,6 +662,50 @@ class ReadySiblingTests(unittest.TestCase):
         self.before_final_check(self.album, lambda: self.track(self.album, 3))
         self.assert_recovers(3)
 
+    def test_grouped_disc_arrives_before_validator_scan(self):
+        validate = watch.validate_flac.validate_album_directory
+
+        def scan(folder, *args, **kwargs):
+            if folder == self.album:
+                self.track(self.album, 3)
+            return validate(folder, *args, **kwargs)
+
+        with mock.patch.object(watch.validate_flac, "validate_album_directory", scan):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+        self.assert_deferred()
+        self.assert_recovers(3)
+
+    def test_grouped_disc_arrives_after_validator_scan(self):
+        validate = watch.validate_flac.validate_album_directory
+
+        def scan(folder, *args, **kwargs):
+            result = validate(folder, *args, **kwargs)
+            if folder == self.album:
+                self.track(self.album, 3)
+            return result
+
+        with mock.patch.object(watch.validate_flac, "validate_album_directory", scan):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+        self.assert_deferred()
+        self.assert_recovers(3)
+
+    def test_grouped_disc_changes_before_validator_failure(self):
+        validate = watch.validate_flac.validate_album_directory
+        complete = self.second.read_bytes()
+
+        def scan(folder, *args, **kwargs):
+            if folder == self.album:
+                self.second.write_bytes(b"{")
+            return validate(folder, *args, **kwargs)
+
+        with mock.patch.object(watch.validate_flac, "validate_album_directory", scan):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+        self.assert_deferred()
+        self.assertEqual(self.second.read_bytes(), b"{")
+        self.second.write_bytes(complete)
+        os.utime(self.second, (1, 1))
+        self.assert_recovers()
+
     def test_interrupted_copy_waits_for_a_fresh_scan(self):
         complete = self.second.read_text()
         self.second.write_text("{")
@@ -747,6 +792,16 @@ class ReadyAlbumSchedulingTests(unittest.TestCase):
         self.scan_with_returning_disc(self.first, self.second, "Solo")
         self.assert_manifests([self.first / watch.MANIFEST])
         self.assert_converges(self.first, ["Z/01.flac", "B/01.flac"])
+
+    def test_unrelated_arrival_does_not_delay_lone_single_disc(self):
+        self.first.rename(self.data / "away")
+        track = self.independent / "01.flac"
+        tags = json.loads(track.read_text())
+        tags["DISCNUMBER"] = ["1/1"]
+        track.write_text(json.dumps(tags))
+        os.utime(track, (1, 1))
+        self.scan_with_returning_disc(self.independent, self.second, "Pair")
+        self.assert_manifests([self.independent / watch.MANIFEST])
 
     def test_copy_in_progress_does_not_starve_independent_album(self):
         track = self.second / "01.flac"
