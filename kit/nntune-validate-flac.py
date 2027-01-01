@@ -36,6 +36,7 @@ NNTUNE_FIELDS = (
     "DISCNUMBER",
     "TRACKNUMBER",
 )
+TOTAL_FIELDS = ("TRACKTOTAL", "TOTALTRACKS", "DISCTOTAL", "TOTALDISCS")
 MBID_FIELDS = {
     "MUSICBRAINZ_ARTISTID",
     "MUSICBRAINZ_ALBUMARTISTID",
@@ -79,6 +80,7 @@ class TrackReport:
     disc: Union[int, DiscState] = DiscState.UNREADABLE
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    total_fields: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def disc_no(self) -> Optional[int]:
@@ -129,7 +131,9 @@ def utf8(raw: bytes) -> str:
         raise ValueError("Tags are not valid UTF-8, so they can't be read") from None
 
 
-def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
+def parse_vorbis_comments(
+    body: bytes, *, include_totals: bool = False
+) -> Dict[str, List[str]]:
     """Decode a FLAC VORBIS_COMMENT block strictly like NNTune's comments()."""
     pos = 0
     if len(body) < 8:
@@ -149,6 +153,8 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
 
     found: Dict[str, List[str]] = {}
     field_lookup = {name: name for name in NNTUNE_FIELDS}
+    if include_totals:
+        field_lookup.update((name, name) for name in TOTAL_FIELDS)
     for _ in range(count):
         if pos + 4 > len(body):
             raise ValueError("Truncated comment length")
@@ -173,11 +179,11 @@ def parse_vorbis_comments(body: bytes) -> Dict[str, List[str]]:
 
 
 def read_flac_metadata(
-    path: Path, *, require_comments: bool = True
+    path: Path, *, require_comments: bool = True, include_totals: bool = False
 ) -> Tuple[Optional[int], Dict[str, List[str]]]:
     with path.open("rb") as fh:
         prefix = fh.read(MAX_TAG_PREFIX_BYTES)
-    duration, fields, _ = _parse_prefix(prefix, require_comments)
+    duration, fields, _ = _parse_prefix(prefix, require_comments, include_totals)
     return duration, fields
 
 
@@ -193,7 +199,7 @@ def audio_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _parse_prefix(prefix: bytes, require_comments: bool):
+def _parse_prefix(prefix: bytes, require_comments: bool, include_totals: bool = False):
     if len(prefix) < 4 or prefix[:4] != b"fLaC":
         raise ValueError("Not a valid FLAC file (missing fLaC header)")
 
@@ -235,7 +241,7 @@ def _parse_prefix(prefix: bytes, require_comments: bool):
                 raise ValueError(
                     "Multiple VORBIS_COMMENT blocks present (NNTune refuses)"
                 )
-            fields = parse_vorbis_comments(body)
+            fields = parse_vorbis_comments(body, include_totals=include_totals)
             seen_comments = True
 
         if is_last:
@@ -332,7 +338,11 @@ def deduplicate_tags(
 
 
 def validate_track(
-    path: Path, fix_multivalue: bool, skip_audio_test: bool
+    path: Path,
+    fix_multivalue: bool,
+    skip_audio_test: bool,
+    *,
+    check_totals: bool = False,
 ) -> TrackReport:
     sha256, size = compute_sha256_and_size(path)
     report = TrackReport(
@@ -345,8 +355,19 @@ def validate_track(
             report.errors.append(audio_err)
             return report
 
+    def read_tags():
+        if not check_totals:
+            return read_flac_metadata(path)
+        # Keep standalone declarations out of repairs and manifest tags.
+        duration, raw = read_flac_metadata(path, include_totals=True)
+        fields = raw.copy()
+        report.total_fields = {
+            key: fields.pop(key) for key in TOTAL_FIELDS if key in fields
+        }
+        return duration, fields
+
     try:
-        duration_ms, raw_fields = read_flac_metadata(path)
+        duration_ms, raw_fields = read_tags()
     except ValueError as exc:
         report.errors.append(str(exc))
         return report
@@ -359,7 +380,7 @@ def validate_track(
             if repaired:
                 report.warnings.append(f"Deduplicated tag(s): {', '.join(repaired)}")
                 report.content_sha256, report.file_bytes = compute_sha256_and_size(path)
-                duration_ms, raw_fields = read_flac_metadata(path)
+                duration_ms, raw_fields = read_tags()
                 parsed = classify_fields(raw_fields)
                 report.errors.extend(parsed.errors)
         except (subprocess.CalledProcessError, OSError, ValueError) as exc:
@@ -421,12 +442,112 @@ def validate_track(
     return report
 
 
+def parse_total(raw: str) -> int | None:
+    value = raw.strip()
+    if (
+        "/" in value
+        or has_control_char(raw)
+        or len(value.encode("utf-8")) > MAX_TEXT_BYTES
+    ):
+        return None
+    return parse_position(value)
+
+
+def declared_totals(report: TrackReport, kind: str) -> set[int]:
+    totals = set()
+    suffix = report.clean_fields.get(kind + "NUMBER", "").partition("/")[2]
+    if suffix:  # Position and denominator already validated together.
+        totals.add(int(suffix.lstrip("0")))
+    for key in (kind + "TOTAL", "TOTAL" + kind + "S"):
+        for raw in report.total_fields.get(key, []):
+            total = parse_total(raw)
+            if total is None:
+                report.errors.append(f"Invalid {key}: {raw!r}")
+            else:
+                totals.add(total)
+    return totals
+
+
+def validate_totals(by_disc: Dict[int, List[TrackReport]]) -> List[str]:
+    errors = []
+    album_size = sum(len(tracks) for tracks in by_disc.values())
+    disc_totals = set()
+    album_scope = set()
+    for disc, tracks in by_disc.items():
+        totals = set()
+        for track in tracks:
+            disc_totals.update(declared_totals(track, "DISC"))
+            totals.update(declared_totals(track, "TRACK"))
+        if not totals or totals == {len(tracks)}:
+            continue
+        if totals == {album_size}:
+            album_scope.add(disc)
+        else:
+            errors.append(
+                f"Disc {disc} declares track totals {sorted(totals)} "
+                f"but has {len(tracks)} tracks ({album_size} in album)"
+            )
+
+    if disc_totals and disc_totals != {len(by_disc)}:
+        errors.append(
+            f"Declared disc totals {sorted(disc_totals)} but found {len(by_disc)} discs"
+        )
+    # A missing tail on one disc can coincidentally look like an album total.
+    if album_scope and len(album_scope) != len(by_disc):
+        errors.append(
+            f"Ambiguous track totals: album count {album_size} declared only "
+            f"on discs {sorted(album_scope)}"
+        )
+    return errors
+
+
+def validate_grouped_artists(
+    album_dir: Path, by_disc: dict[int, list[TrackReport]]
+) -> list[str]:
+    # Limit the check to the watcher's layout of one distinct disc per child.
+    if len(by_disc) < 2:
+        return []
+    folders = set()
+    for tracks in by_disc.values():
+        folder = tracks[0].path.parent
+        if folder.parent != album_dir or folder in folders:
+            return []
+        if any(track.path.parent != folder for track in tracks):
+            return []
+        folders.add(folder)
+
+    # Match disc_set using the full normalized credits going into the manifest.
+    identity = None
+    for tracks in by_disc.values():
+        for track in tracks:
+            fields = track.multi_value_fields
+            artist = "ALBUMARTIST" if "ALBUMARTIST" in track.raw_fields else "ARTIST"
+            credit = (
+                fields.get(artist),
+                fields.get("MUSICBRAINZ_ALBUMARTISTID"),
+                fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
+            )
+            if artist not in fields or (identity is not None and credit != identity):
+                return [
+                    f"Inconsistent artist credits or IDs in disc folders: {track.path.relative_to(album_dir)}"
+                ]
+            identity = credit
+    return []
+
+
 def validate_album_directory(
     album_dir: Path,
     fix_multivalue: bool,
     skip_audio_test: bool,
     excluded: FrozenSet[Path] = frozenset(),
+    *,
+    check_totals: bool = False,
+    album_scope_checked: bool = False,
 ) -> Tuple[List[TrackReport], List[str]]:
+    """Opt into folder totals and grouped artist checks for standalone validation.
+
+    Shared callers use their own release-aware policy for source declarations.
+    """
     flacs = sorted(
         p
         for p in album_dir.rglob("*")
@@ -437,12 +558,12 @@ def validate_album_directory(
         return [], [f"No .flac files found under {album_dir}"]
 
     reports = [
-        validate_track(
-            p, fix_multivalue=fix_multivalue, skip_audio_test=skip_audio_test
-        )
+        validate_track(p, fix_multivalue, skip_audio_test, check_totals=check_totals)
         for p in flacs
     ]
     album_errors: List[str] = []
+    if album_scope_checked:
+        return reports, album_errors
 
     has_disc = any(r.disc_no is not None for r in reports)
     omits_disc = any(r.disc is DiscState.ABSENT for r in reports)
@@ -486,6 +607,10 @@ def validate_album_directory(
                 album_errors.append(
                     f"Disc {disc} track numbers must be contiguous 1..{len(tracks)} with no gaps/duplicates; found {nums}"
                 )
+
+        if check_totals:
+            album_errors.extend(validate_totals(by_disc))
+            album_errors.extend(validate_grouped_artists(album_dir, by_disc))
 
     return reports, album_errors
 
@@ -544,11 +669,13 @@ def build_manifest(album_dir: Path, reports: List[TrackReport]) -> Dict[str, obj
     }
 
 
-def write_manifest(path: Path, text: str) -> None:
-    """Write path in one step, so that a stop never leaves part of a manifest there."""
-    partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+def write_manifest(
+    path: Path, text: str, *, staging_path: Optional[Path] = None
+) -> None:
+    """Atomically replace the manifest, reusing a caller-owned staging file if given."""
+    partial = staging_path or path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        with partial.open("x", encoding="utf-8") as file:
+        with partial.open("w" if staging_path else "x", encoding="utf-8") as file:
             file.write(text)
         partial.replace(path)
     except BaseException:
@@ -583,6 +710,11 @@ def main() -> int:
         default=[],
         help="Skip this directory and its subdirectories",
     )
+    parser.add_argument(
+        "--album-scope-checked",
+        action="store_true",
+        help="Generate a subfolder manifest after validating the whole album",
+    )
     args = parser.parse_args()
 
     album_dir = args.album_dir.resolve()
@@ -593,7 +725,9 @@ def main() -> int:
     reports, album_errors = validate_album_directory(
         album_dir,
         fix_multivalue=args.fix_multivalue,
-        skip_audio_test=args.skip_audio_test,
+        skip_audio_test=args.skip_audio_test or args.album_scope_checked,
+        check_totals=not args.album_scope_checked,
+        album_scope_checked=args.album_scope_checked,
         excluded=frozenset(path.resolve() for path in args.exclude_dir),
     )
 

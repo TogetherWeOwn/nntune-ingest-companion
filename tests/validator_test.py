@@ -3883,6 +3883,117 @@ class ValidatorTests(unittest.TestCase):
             self.assertIsNone(flac.parse_position(value))
 
 
+class GroupedArtistValidatorTests(unittest.TestCase):
+    first = "11111111-aaaa-4444-8888-555555555555"
+    second = "22222222-aaaa-4444-8888-555555555555"
+    other = "33333333-aaaa-4444-8888-555555555555"
+
+    def make_album(self, *, flat=False, **credits):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.album = Path(scratch.name).resolve() / "Set"
+        self.tags = {}
+        for disc in ("1", "2"):
+            path = (
+                self.album / f"{disc}.flac" if flat else self.album / disc / "01.flac"
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("plain fixture " + disc)
+            self.tags[path] = {
+                "ALBUM": ["Set"],
+                "TITLE": ["Title"],
+                "ARTIST": ["Alice", "Bob"],
+                "DISCNUMBER": [disc],
+                "TRACKNUMBER": ["1"],
+                **credits,
+            }
+        return tuple(self.tags)
+
+    def read(self, path, *, include_totals):
+        return 1000, self.tags[path]
+
+    def validate(self, *, valid=True):
+        with (
+            mock.patch.object(
+                flac, "read_flac_metadata", side_effect=self.read
+            ) as read,
+            mock.patch.object(
+                sys, "argv", [str(validator), "--skip-audio-test", str(self.album)]
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            status = flac.main()
+        self.assertCountEqual([c.args[0] for c in read.call_args_list], self.tags)
+        manifest = self.album / watch.MANIFEST
+        self.assertEqual(
+            (status, manifest.exists()), (0 if valid else 1, valid), stderr.getvalue()
+        )
+        if valid:
+            return json.loads(manifest.read_text())["tracks"]
+        self.assertIn("artist", stderr.getvalue().lower())
+
+    def test_artist_changes_after_final_sibling_check(self):
+        ids = [self.first, self.second]
+        names = ["Alice", "Bob"]
+        for key, original, changed, explicit in (
+            ("MUSICBRAINZ_ALBUMARTISTID", ids, [self.first, self.other], True),
+            ("MUSICBRAINZ_ALBUMARTISTID", ids, [self.first], False),
+            ("MUSICBRAINZ_ARTISTID", ids, [self.first, self.other], False),
+            ("ALBUMARTIST", names, ["Alice", "Carol"], True),
+            ("ARTIST", names, ["Alice", "Carol"], False),
+        ):
+            with self.subTest(key=key, changed=changed):
+                credits = {"ALBUMARTIST": names} if explicit else {}
+                credits[key] = original
+                _, right = self.make_album(**credits)
+                checks = {}
+                mtime = right.stat().st_mtime_ns
+                with mock.patch.object(
+                    watch.validate_flac, "read_flac_metadata", self.read
+                ):
+                    self.assertEqual(
+                        watch.ready_albums(self.album.parent, set(), checks=checks),
+                        {self.album},
+                    )
+                    self.assertTrue(checks[self.album].unchanged())
+                self.tags[right][key] = changed
+                self.validate(valid=False)
+                self.assertEqual(right.stat().st_mtime_ns, mtime)
+
+    def test_matching_fallback_artist_ids(self):
+        ids = [self.first, self.second]
+        self.make_album(MUSICBRAINZ_ARTISTID=ids)
+        for track in self.validate():
+            self.assertEqual(track["multi_value_tags"]["MUSICBRAINZ_ARTISTID"], ids)
+
+    def test_compilation_preserves_multi_artist_credits_and_track_ids(self):
+        a, b = self.make_album(ALBUMARTIST=["Alice", "Bob"])
+        self.tags[a]["MUSICBRAINZ_ARTISTID"] = [self.first]
+        self.tags[a]["MUSICBRAINZ_ALBUMARTISTID"] = [self.first, self.second]
+        self.tags[b]["ARTIST"] = ["Carol"]
+        self.tags[b]["MUSICBRAINZ_ARTISTID"] = [self.second]
+        self.tags[b]["MUSICBRAINZ_ALBUMARTISTID"] = [
+            self.first.upper(),
+            self.second,
+            self.second,
+        ]
+        left, right = self.validate()
+        self.assertEqual(left["multi_value_tags"]["ARTIST"], ["Alice", "Bob"])
+        self.assertEqual(
+            right["multi_value_tags"]["MUSICBRAINZ_ALBUMARTISTID"],
+            [self.first, self.second],
+        )
+        self.assertEqual(right["tags"]["MUSICBRAINZ_ARTISTID"], self.second)
+
+    def test_flat_album_allows_different_track_artists_without_albumartist(self):
+        a, b = self.make_album(flat=True)
+        self.tags[a]["MUSICBRAINZ_ARTISTID"] = [self.first]
+        self.tags[b]["ARTIST"] = ["Carol"]
+        self.tags[b]["MUSICBRAINZ_ARTISTID"] = [self.second]
+        self.assertEqual(len(self.validate()), 2)
+
+
 class SyntheticMetadataValidatorTests(unittest.TestCase):
     mb_album_one = "11111111-aaaa-4444-8888-555555555555"
     mb_album_two = "22222222-aaaa-4444-8888-555555555555"
@@ -4188,6 +4299,306 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
             next(r for r in reports if r.path == third).errors,
             ["Conflicting values for singular tag 'DISCNUMBER'"],
         )
+
+    def test_standalone_track_total_scope(self):
+        for first, second, valid in (
+            ("1/2", "1/1", True),
+            ("1/3", "1/3", True),
+            ("1/2", "1", True),
+            ("1/3", "1", False),
+            ("1/2", "1/3", False),
+            ("1/4", "1/4", False),
+            ("1/1", "1/1", False),
+        ):
+            with self.subTest(first=first, second=second):
+                folder = self.album("scope")
+                self.write_track(folder, "a.flac", track=first, disc="1/2")
+                self.write_track(folder, "b.flac", track="2", disc="1")
+                self.write_track(folder, "c.flac", track=second, disc="2")
+                reports, errors = flac.validate_album_directory(
+                    folder, False, True, check_totals=True
+                )
+                self.assertFalse(any(r.errors for r in reports))
+                self.assertEqual(not errors, valid, errors)
+
+    def metadata_validator(self):
+        metadata_validator = self.root / "metadata_validator.py"
+        metadata_validator.write_text(
+            "import runpy, sys\n"
+            "sys.argv.insert(1, '--skip-audio-test')\n"
+            f"runpy.run_path({str(validator)!r}, run_name='__main__')\n"
+        )
+        return metadata_validator
+
+    def ready_pass(self, settle_seconds=0):
+        return watch.process_once(
+            self.root / "inbox",
+            self.root / "ready",
+            self.root / "review",
+            self.root / "unused",
+            self.metadata_validator(),
+            skip_beets=True,
+            settle_seconds=settle_seconds,
+        )
+
+    def test_ready_discs_wait_together_and_publish_repeated_titles_once(self):
+        album = self.album("ready/Artist/Set")
+        self.write_track(album / "West", "01.flac", track="1/2", disc="01/02")
+        last = self.write_track(
+            album / "East", "01.flac", ["TOTALDISCS=2"], track="1/2", disc="2"
+        )
+        now = int(last.stat().st_mtime) + 60
+        os.utime(last, (now, now))
+        with (
+            mock.patch.object(
+                watch, "folder_is_settled", wraps=watch.folder_is_settled
+            ) as settle,
+            mock.patch.object(watch, "run_validator", wraps=watch.run_validator) as run,
+        ):
+            with mock.patch.object(watch.time, "time", return_value=now):
+                self.assertEqual(self.ready_pass(5), 0)
+            run.assert_not_called()
+            self.assertEqual(self.ready_pass(), 0)
+            self.assertEqual(self.ready_pass(), 0)
+            self.assertEqual([c.args[0] for c in settle.call_args_list], [album, album])
+            self.assertEqual([c.args[0] for c in run.call_args_list], [album])
+        manifest = album / watch.MANIFEST
+        self.assertEqual(list(album.rglob(watch.MANIFEST)), [manifest])
+        tracks = json.loads(manifest.read_text())["tracks"]
+        self.assertEqual(
+            [
+                (t["filename"], t["disc_number"], t["track_number"], t["tags"]["TITLE"])
+                for t in tracks
+            ],
+            [("West/01.flac", 1, 1, "Track"), ("East/01.flac", 2, 1, "Track")],
+        )
+
+    def test_ready_unreadable_disc_waits_then_joins_the_set(self):
+        album = self.album("ready/Artist/Set")
+        first = self.write_track(album / "West", "01.flac", disc="1/2")
+        second = self.write_track(album / "East", "01.flac", disc="2/2")
+        other = self.write_track(album.parent / "Other", "solo.flac", disc="1/1")
+        original, complete = first.read_bytes(), second.read_bytes()
+        second.write_bytes(complete[:12])
+        now = int(second.stat().st_ctime) + 60
+        os.utime(second, (now, now))
+        with mock.patch.object(watch.time, "time", return_value=now):
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(second.read_bytes(), complete[:12])
+        self.assertEqual(
+            list(album.parent.rglob(watch.MANIFEST)), [other.parent / watch.MANIFEST]
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+        second.write_bytes(complete)
+        os.utime(second, (now + 1, now + 1))
+        with mock.patch.object(watch.time, "time", return_value=now + 6):
+            self.assertEqual(self.ready_pass(5), 0)
+            manifest = album / watch.MANIFEST
+            saved = manifest.read_bytes()
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(list(album.rglob(watch.MANIFEST)), [manifest])
+        self.assertEqual(manifest.read_bytes(), saved)
+        self.assertEqual(
+            [(t["filename"], t["disc_number"]) for t in json.loads(saved)["tracks"]],
+            [("West/01.flac", 1), ("East/01.flac", 2)],
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+    def test_ready_complete_single_disc_does_not_wait_for_unknown_sibling(self):
+        artist = self.album("ready/Artist")
+        done = self.write_track(artist / "Done", "01.flac", disc="1/1")
+        copying = self.write_track(artist / "Copying", "01.flac")
+        copying.write_bytes(b"fLaC")
+        now = int(copying.stat().st_ctime) + 60
+        os.utime(copying, (now, now))
+        with mock.patch.object(watch.time, "time", return_value=now):
+            self.assertEqual(self.ready_pass(5), 0)
+        self.assertEqual(
+            list(artist.rglob(watch.MANIFEST)), [done.parent / watch.MANIFEST]
+        )
+        self.assertFalse(list((self.root / "review").iterdir()))
+
+    def test_ready_repeated_disc_totals_compare_as_numbers(self):
+        for key in ("DISCTOTAL", "TOTALDISCS"):
+            with self.subTest(key=key):
+                album = self.album("ready/" + key)
+                self.write_track(
+                    album / "West", "01.flac", [f"{key}=2", f"{key}=02"], disc="1"
+                )
+                self.write_track(album / "East", "01.flac", disc="2/02")
+                self.assertEqual(self.ready_pass(), 0)
+                manifest = album / watch.MANIFEST
+                self.assertEqual(list(album.rglob(watch.MANIFEST)), [manifest])
+                self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
+
+    def test_conflicting_repeated_disc_totals_prevent_grouping_and_validation(self):
+        album = self.album("ready/Set")
+        first = self.write_track(
+            album / "West", "01.flac", ["DISCTOTAL=02", "DISCTOTAL=3"], disc="1"
+        )
+        second = self.write_track(album / "East", "01.flac", disc="2/2")
+        self.assertEqual(
+            watch.ready_albums(album.parent, set()), {first.parent, second.parent}
+        )
+        self.assertIn(
+            "Declared disc totals [2, 3]",
+            watch.run_validator(album, self.metadata_validator()),
+        )
+        self.assertFalse(list(album.rglob(watch.MANIFEST)))
+
+    def test_ready_incomplete_disc_set_resumes_one_review_move(self):
+        album = self.album("ready/Artist/Set")
+        for disc in ("1", "2"):
+            self.write_track(album / disc, "01.flac", disc=disc + "/3")
+        (album / "cover.jpg").touch()
+        with (
+            mock.patch.object(watch, "finish_move", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            self.ready_pass()
+        with mock.patch.object(
+            watch, "run_validator", wraps=watch.run_validator
+        ) as run:
+            self.assertEqual(self.ready_pass(), 0)
+            self.assertEqual(self.ready_pass(), 0)
+            run.assert_not_called()
+        review = self.root / "review" / "Set"
+        self.assertEqual(list(review.parent.iterdir()), [review])
+        self.assertTrue((review / "cover.jpg").exists())
+        self.assertEqual(len(list(review.rglob("*.flac"))), 2)
+        self.assertIn(
+            "Declared disc totals [3] but found 2 discs",
+            (review / watch.REASON).read_text(),
+        )
+        self.assertFalse(list(self.root.rglob(watch.MANIFEST)))
+
+    def test_ready_flat_album_and_independent_siblings(self):
+        artist = self.album("ready/Artist")
+        for disc in ("1/2", "2/2"):
+            self.write_track(artist / "Flat", disc[0] + ".flac", disc=disc)
+        for disc in ("1", "2"):
+            name = "CD" + disc
+            self.write_track(artist / name, "01.flac", disc="1")
+            self.write_track(artist / "Set" / name, "01.flac", disc=disc)
+        self.assertEqual(self.ready_pass(), 0)
+        self.assertEqual(
+            {p.parent for p in artist.rglob(watch.MANIFEST)},
+            {artist / name for name in ("Flat", "CD1", "CD2", "Set")},
+        )
+
+    def test_ready_ambiguous_disc_folders_stay_independent(self):
+        artist = self.album("ready/Artist")
+        first, second = artist / "CD1", artist / "CD2"
+        for key, left, right in (
+            ("ALBUM", "One", "Two"),
+            ("ARTIST", "Alice", "Bob"),
+            ("ALBUMARTIST", "A", "B"),
+            ("MUSICBRAINZ_ALBUMID", self.mb_album_one, self.mb_album_two),
+            ("DISCTOTAL", "3", "2"),
+            ("DISCNUMBER", "1", "1"),
+            ("DISCNUMBER", "1", "0"),
+        ):
+            with self.subTest(key=key, right=right):
+                for folder, number, value in ((first, "1", left), (second, "2", right)):
+                    tags = {"ALBUM": "Test", "ARTIST": "Alice", "DISCNUMBER": number}
+                    tags[key] = value
+                    comments = ["TITLE=Track", "TRACKNUMBER=1"]
+                    comments.extend(f"{k}={v}" for k, v in tags.items())
+                    self.write_track(
+                        folder, "01.flac", comments, include_defaults=False
+                    )
+                self.assertEqual(
+                    watch.ready_albums(artist.parent, set()), {first, second}
+                )
+
+    def test_ready_disc_set_cannot_absorb_another_album(self):
+        parent = self.album("ready/Artist")
+        first, second = parent / "A", parent / "B"
+        self.write_track(first, "01.flac", disc="1")
+        self.write_track(second, "01.flac", disc="2")
+        other = parent / "Other" / "Album"
+        self.write_track(other, "01.flac")
+        self.assertEqual(
+            watch.ready_albums(parent.parent, set()), {first, second, other}
+        )
+        (other / watch.MANIFEST).touch()
+        self.assertEqual(watch.ready_albums(parent.parent, set()), {first, second})
+
+    def test_imported_disc_subfolders_validate_totals_as_one_album(self):
+        album = self.album("imported")
+        self.write_track(album / "CD1", "01.flac", track="1/2", disc="1/2")
+        second = self.write_track(album / "CD2", "01.flac", track="1/2", disc="2/2")
+        work_dir = self.album("work")
+        metadata_validator = self.metadata_validator()
+        with (work_dir / "lock").open("w") as lock:
+            work = watch.Work(work_dir, album.parent, {}, lock)
+            self.assertEqual(
+                watch.validate_imported(work, Path("Album"), album, metadata_validator),
+                "",
+            )
+            staged = work_dir / "manifests" / "Album"
+            self.assertEqual(
+                sorted(
+                    path.parent.name for path in staged.rglob("nntune-manifest.json")
+                ),
+                ["CD1", "CD2"],
+            )
+            second.unlink()
+            self.assertIn(
+                "Declared disc totals [2] but found 1 discs",
+                watch.validate_imported(work, Path("Album"), album, metadata_validator),
+            )
+            self.assertFalse(list(staged.rglob("nntune-manifest.json")))
+
+    def test_standalone_named_totals_and_shared_defaults(self):
+        folder = self.album("named")
+        path = self.write_track(
+            folder,
+            "a.flac",
+            ["tracktotal=02", "TRACKTOTAL=2", "totaldiscs=2"],
+            track="1/2",
+            disc="1/2",
+        )
+        self.write_track(folder, "b.flac", ["TOTALTRACKS=2", "DISCTOTAL=2"], disc="2")
+        _, fields = flac.read_flac_metadata(path)
+        self.assertTrue(set(fields).isdisjoint(flac.TOTAL_FIELDS))
+        reports, errors = flac.validate_album_directory(
+            folder, True, True, check_totals=True
+        )
+        self.assertEqual(errors, [])
+        for report in reports:
+            self.assertEqual(report.errors, [])
+            self.assertTrue(set(report.clean_fields).isdisjoint(flac.TOTAL_FIELDS))
+
+    def test_standalone_rejects_bad_totals_before_manifest(self):
+        folder = self.album("invalid")
+        invalid = ("", "0", "1/1", "１", "1\t", "2147483648")
+        for track, disc, extra in (
+            ("1/2", None, []),
+            ("1", "1/2", []),
+            ("1", None, ["TOTALDISCS=2"]),
+            ("1/1", "1", ["TRACKTOTAL=2"]),
+            ("1", "1/1", ["DISCTOTAL=2"]),
+            ("1", None, ["TOTALTRACKS=1", "TRACKTOTAL=2"]),
+            ("1", None, ["TRACKTOTAL=1", "TRACKTOTAL=2"]),
+            *(("1", None, [f"TRACKTOTAL={v}"]) for v in invalid),
+        ):
+            with self.subTest(track=track, disc=disc, extra=extra):
+                self.write_track(folder, "a.flac", extra, track=track, disc=disc)
+                reports, errors = flac.validate_album_directory(folder, False, True)
+                self.assertEqual((reports[0].errors, errors), ([], []))
+                with (
+                    mock.patch.object(
+                        sys, "argv", [str(validator), "--skip-audio-test", str(folder)]
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    self.assertEqual(flac.main(), 1)
+                self.assertIn("[FAIL]", stderr.getvalue())
+                self.assertFalse((folder / "nntune-manifest.json").exists())
 
     def test_failed_tag_deduplication_causes_no_false_album_numbering_errors(self):
         folder = self.album("dedup-failure")
