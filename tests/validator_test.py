@@ -4597,15 +4597,25 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
     def test_standalone_rejects_bad_totals_before_manifest(self):
         folder = self.album("invalid")
         invalid = ("", "0", "1/1", "１", "1\t", "2147483648")
-        for track, disc, extra in (
-            ("1/2", None, []),
-            ("1", "1/2", []),
-            ("1", None, ["TOTALDISCS=2"]),
-            ("1/1", "1", ["TRACKTOTAL=2"]),
-            ("1", "1/1", ["DISCTOTAL=2"]),
-            ("1", None, ["TOTALTRACKS=1", "TRACKTOTAL=2"]),
-            ("1", None, ["TRACKTOTAL=1", "TRACKTOTAL=2"]),
-            *(("1", None, [f"TRACKTOTAL={v}"]) for v in invalid),
+        disc_error = "Declared disc totals [2] but found 1 discs"
+        conflicting_track = "Disc 1 declares track totals [1, 2] but has 1 tracks"
+        for track, disc, extra, message in (
+            ("1/2", None, [], "Disc 1 declares track totals [2] but has 1 tracks"),
+            ("1", "1/2", [], disc_error),
+            ("1", None, ["TOTALDISCS=2"], disc_error),
+            ("1/1", "1", ["TRACKTOTAL=2"], conflicting_track),
+            (
+                "1",
+                "1/1",
+                ["DISCTOTAL=2"],
+                "Declared disc totals [1, 2] but found 1 discs",
+            ),
+            ("1", None, ["TOTALTRACKS=1", "TRACKTOTAL=2"], conflicting_track),
+            ("1", None, ["TRACKTOTAL=1", "TRACKTOTAL=2"], conflicting_track),
+            *(
+                ("1", None, [f"TRACKTOTAL={v}"], f"Invalid TRACKTOTAL: {v!r}")
+                for v in invalid
+            ),
         ):
             with self.subTest(track=track, disc=disc, extra=extra):
                 self.write_track(folder, "a.flac", extra, track=track, disc=disc)
@@ -4619,7 +4629,7 @@ class SyntheticMetadataValidatorTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as stderr,
                 ):
                     self.assertEqual(flac.main(), 1)
-                self.assertIn("[FAIL]", stderr.getvalue())
+                self.assertIn(message, stderr.getvalue())
                 self.assertFalse((folder / "nntune-manifest.json").exists())
 
     def test_failed_tag_deduplication_causes_no_false_album_numbering_errors(self):

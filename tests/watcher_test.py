@@ -573,6 +573,128 @@ class ReadyFlacRaceTests(unittest.TestCase):
         self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
         self.assert_recovers(2)
 
+    def test_ready_disk_full_waits_and_keeps_processing(self):
+        healthy = self.track(1).parent
+        self.album = self.ready / "A"
+        tracks = [self.track(1), self.track(2)]
+        manifest = self.album / watch.MANIFEST
+        pending = self.album / watch.READY_PUBLICATION
+        replace, unlink = Path.replace, Path.unlink
+
+        def publish(partial, target):
+            if target == manifest:
+                raise OSError(errno.ENOSPC, "ready volume is full")
+            return replace(partial, target)
+
+        def recover(path, *args, **kwargs):
+            if path == pending:
+                raise OSError(errno.ENOSPC, "ready volume is full")
+            return unlink(path, *args, **kwargs)
+
+        for operation, method, fail in (
+            ("publication", "replace", publish),
+            ("recovery", "unlink", recover),
+        ):
+            with self.subTest(operation=operation):
+                if operation == "recovery":
+                    pending.touch()
+                    (healthy / watch.MANIFEST).unlink(missing_ok=True)
+                with (
+                    mock.patch.object(Path, method, fail),
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                ):
+                    self.assertEqual(scan_flac(self.data), 1)
+                self.assertIn("[WAIT]", stdout.getvalue())
+                self.assertIn("disk is full", stdout.getvalue())
+                self.assertTrue((healthy / watch.MANIFEST).is_file())
+                self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
+                self.assertEqual(
+                    list(self.album.glob(f".{watch.MANIFEST}.*")),
+                    [pending] if operation == "recovery" else [],
+                )
+                self.assertEqual(sorted(self.album.rglob("*.flac")), tracks)
+                self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(scan_flac(self.data), 0)
+        self.assertFalse(pending.exists())
+        self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
+
+    def test_in_place_track_edits_defer_ready_manifest(self):
+        validate, replace, stat = watch.run_validator, Path.replace, Path.stat
+        cases = (
+            (False, "validation", b"frame-A", b"frame-B"),
+            (False, "validation", b"TITLE=", b"title="),
+            (True, "publication", b"frame-A", b"frame-B"),
+            (True, "temporary", b"frame-A", b"frame-B"),
+        )
+        for case, (grouped, stage, before, after) in enumerate(cases, start=1):
+            with self.subTest(grouped=grouped, stage=stage, edit=before):
+                self.album = self.ready / f"Set-{case}"
+                track = self.track(1)
+                with track.open("ab") as recording:
+                    recording.write(b"frame-A")
+                if grouped:
+                    self.track(2)
+                folder = self.album if grouped else track.parent
+                manifest = folder / watch.MANIFEST
+                original_stat = track.stat()
+                original_tags = watch.disc_tags(track)
+
+                def edit(old=before, new=after):
+                    data = track.read_bytes()
+                    self.assertIn(old, data)
+                    with track.open("r+b") as recording:
+                        recording.seek(data.index(old))
+                        recording.write(new)
+                    os.utime(
+                        track, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns)
+                    )
+
+                def run(album, *args, **kwargs):
+                    if album == folder and stage == "temporary":
+                        edit()
+                        try:
+                            return validate(album, *args, **kwargs)
+                        finally:
+                            edit(after, before)
+                    result = validate(album, *args, **kwargs)
+                    if album == folder and stage == "validation":
+                        edit()
+                    return result
+
+                def publish(partial, target):
+                    result = replace(partial, target)
+                    if target == manifest and stage == "publication":
+                        edit()
+                    return result
+
+                def cached_stat(path, *args, **kwargs):
+                    # Model a ready mount that still reports cached file stats.
+                    return (
+                        original_stat if path == track else stat(path, *args, **kwargs)
+                    )
+
+                with (
+                    mock.patch.object(watch, "run_validator", run),
+                    mock.patch.object(Path, "replace", publish),
+                    mock.patch.object(Path, "stat", cached_stat),
+                ):
+                    self.assertEqual(scan_flac(self.data), 0)
+                current = track.stat()
+                self.assertEqual(current.st_ino, original_stat.st_ino)
+                self.assertEqual(current.st_size, original_stat.st_size)
+                self.assertEqual(current.st_mtime_ns, original_stat.st_mtime_ns)
+                self.assertEqual(watch.disc_tags(track), original_tags)
+                self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [])
+                self.assertEqual(list(self.review.iterdir()), [])
+                self.assertEqual(scan_flac(self.data), 0)
+                records = json.loads(manifest.read_text())["tracks"]
+                self.assertEqual(len(records), 2 if grouped else 1)
+                for record in records:
+                    contents = (folder / record["filename"]).read_bytes()
+                    self.assertEqual(
+                        record["content_sha256"], hashlib.sha256(contents).hexdigest()
+                    )
+
 
 class ReadyReviewMoveTests(unittest.TestCase):
     def setUp(self):
@@ -611,7 +733,7 @@ class ReadyReviewMoveTests(unittest.TestCase):
                     {p.parent.name for p in self.data.rglob(watch.MANIFEST)}, {"M", "Z"}
                 )
 
-    def change_during_review(self, change):
+    def change_during_review(self, change, *, grouped=False):
         self.track("Z")
         finish = watch.finish_move
 
@@ -623,10 +745,35 @@ class ReadyReviewMoveTests(unittest.TestCase):
         with mock.patch.object(watch, "finish_move", move):
             self.reject("A0")
         self.assertFalse((self.artist / "M" / watch.MANIFEST).exists())
+        self.assertFalse((self.artist / watch.MANIFEST).exists())
+        expected = (
+            ["M/01.flac", "N/01.flac", "Z/01.flac"]
+            if grouped
+            else ["M/01.flac", "Z/01.flac"]
+        )
+        self.assertEqual(
+            sorted(
+                str(path.relative_to(self.artist))
+                for path in self.artist.rglob("*.flac")
+            ),
+            expected,
+        )
+        if grouped:
+            independent = self.artist / "Z"
+            self.assertTrue((independent / watch.MANIFEST).is_file())
+            # The prepared album leaves ready before the discs can group.
+            independent.rename(self.data / "prepared")
+        self.assertEqual(scan_json(self.data), 0)
+        album = self.artist if grouped else self.artist / "M"
+        tracks = json.loads((album / watch.MANIFEST).read_text())["tracks"]
+        self.assertEqual(
+            [(track["filename"], track["disc_number"]) for track in tracks],
+            [("M/01.flac", 1), ("N/01.flac", 2)] if grouped else [("01.flac", 1)],
+        )
 
     def test_review_move_does_not_hide_an_arriving_disc(self):
         self.change_during_review(
-            lambda: self.track("N", ALBUM=["M"], DISCNUMBER=["2"])
+            lambda: self.track("N", ALBUM=["M"], DISCNUMBER=["2"]), grouped=True
         )
 
     def test_review_move_does_not_hide_a_changed_album(self):

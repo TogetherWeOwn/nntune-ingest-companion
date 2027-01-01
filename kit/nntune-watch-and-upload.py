@@ -757,11 +757,16 @@ def find_tracks(root: Path, excluded: AbstractSet[Path] = frozenset()) -> List[P
     )
 
 
-TrackSnapshot = dict[str, list[int]]
+TrackSnapshot = dict[str, list[int | str]]
+
+
+def track_stats(target: Path) -> list[int]:
+    info = target.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
 def track_snapshot(folder: Path, *, source: Path | None = None) -> TrackSnapshot | None:
-    """Record track paths and file stats, preserving link targets after a take."""
+    """Record track stats and content, preserving link targets after a take."""
     tracks = {}
     excluded = originals(folder)
     if source is not None:
@@ -779,15 +784,12 @@ def track_snapshot(folder: Path, *, source: Path | None = None) -> TrackSnapshot
                 if target.is_relative_to(source):
                     target = folder / target.relative_to(source)
             if target.is_file():
-                info = target.stat()
-                tracks[str(name)] = [
-                    info.st_dev,
-                    info.st_ino,
-                    info.st_size,
-                    info.st_mtime_ns,
-                    info.st_ctime_ns,
-                ]
-    except FileNotFoundError:
+                before = track_stats(target)
+                digest = digest_of(target)
+                if track_stats(target) != before:
+                    return None
+                tracks[str(name)] = [*before, digest]
+    except (FileNotFoundError, PermissionError):
         return None
     return tracks
 
@@ -904,8 +906,7 @@ class SiblingCheck:
 
 
 class GroupedCheck(SiblingCheck):
-    def snapshot(self) -> TrackSnapshot | None:
-        return track_snapshot(self.folder)
+    """The sibling folders form one album."""
 
 
 def manifest_identity(path: Path) -> list[int]:
@@ -966,6 +967,7 @@ def validate_ready_discs(
     folder: Path,
     validator: Path,
     waiting: Collection[Path],
+    checked_tracks: TrackSnapshot,
     unchanged: Callable[[], bool],
 ) -> str | None:
     """Return None when the disc set needs another pass, or the validation error."""
@@ -976,6 +978,13 @@ def validate_ready_discs(
             return None
         if error:
             return error
+        # The validator may have read different bytes even if the files now
+        # match the snapshot again.
+        tracks = json.loads(partial.read_text(encoding="utf-8"))["tracks"]
+        if {t["filename"]: t["content_sha256"] for t in tracks} != {
+            name: state[-1] for name, state in checked_tracks.items()
+        }:
+            return None
         return "" if publish_ready_manifest(partial, unchanged) else None
     finally:
         partial.unlink(missing_ok=True)
@@ -1003,7 +1012,12 @@ class ChildCheck:
                     related.update(sibling)
         return related
 
-    def unchanged(self, moved: Collection[Path] = ()) -> bool:
+    def unchanged(
+        self,
+        moved: Collection[Path] = (),
+        *,
+        checked_tracks: TrackSnapshot | None = None,
+    ) -> bool:
         expected = {p: raw for p, raw in self.tags.items() if p.parent not in moved}
         published = {p for p in self.published if (p / MANIFEST).exists()}
         # Removing a sibling can leave a complete set for the next scan.
@@ -1020,7 +1034,9 @@ class ChildCheck:
             for p in find_tracks(parent, originals(parent))
             if p.parent not in published
         }
-        return self.related_tags(current) == self.related_tags(expected)
+        return self.related_tags(current) == self.related_tags(expected) and (
+            checked_tracks is None or track_snapshot(self.folder) == checked_tracks
+        )
 
 
 def ready_albums(
@@ -1939,6 +1955,7 @@ def invalid_albums(
     waiting: Iterable[Path] = (),
     settle_seconds: float = 0,
     *,
+    waits: Callable[[], contextlib.AbstractContextManager[None]],
     moved: Collection[Path] = (),
 ) -> Iterator[tuple[Path, str, TrackSnapshot | None]]:
     """Validate each folder that has no manifest yet. List the ones that fail, and why.
@@ -1950,12 +1967,15 @@ def invalid_albums(
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     excluded = waiting_set | originals(root)
+    deferred: Set[Path] = set()
     for pending in root.rglob(READY_PUBLICATION):
         if excluded.isdisjoint(pending.parents):
-            recover_ready_publication(pending)
-    deferred: Set[Path] = set()
+            with waits():
+                recover_ready_publication(pending)
+                continue
+            deferred.add(pending.parent)
     checks: dict[Path, TrackCheck | SiblingCheck | ChildCheck] = {}
-    albums = ready_albums(root, waiting_set, settle_seconds, checks=checks)
+    albums = ready_albums(root, waiting_set | deferred, settle_seconds, checks=checks)
     # A review move can remove a failed sibling before the parent's final check.
     after_review = {c.folder for p, c in checks.items() if p != c.folder}
     for folder in sorted(albums, key=lambda p: (p in after_review, p)):
@@ -1982,26 +2002,33 @@ def invalid_albums(
             continue
         check = checks.get(folder)
         grouped = isinstance(check, GroupedCheck)
-        checked_tracks = check.snapshot() if grouped else None
-        if (grouped and checked_tracks is None) or (
-            check and not check.unchanged(moved)
-        ):
-            deferred.add(folder)
-            continue
-        if grouped:
-            error = validate_ready_discs(
-                folder, validator_path, skip, lambda: check.snapshot() == checked_tracks
-            )
-        elif isinstance(check, ChildCheck):
-            error = validate_ready_discs(
-                folder, validator_path, skip, lambda: check.unchanged(moved)
-            )
-        else:
-            error = run_validator(folder, validator_path, waiting=skip) or ""
+        guarded = grouped or isinstance(check, ChildCheck)
+        checked_tracks = None
+        error = None
+        with waits():
+            if guarded:
+                checked_tracks = track_snapshot(folder)
+            if (guarded and checked_tracks is None) or (
+                check and not check.unchanged(moved)
+            ):
+                deferred.add(folder)
+                continue
+            if checked_tracks is not None:
+
+                def unchanged() -> bool:
+                    if isinstance(check, ChildCheck):
+                        return check.unchanged(moved, checked_tracks=checked_tracks)
+                    return track_snapshot(folder) == checked_tracks
+
+                error = validate_ready_discs(
+                    folder, validator_path, skip, checked_tracks, unchanged
+                )
+            else:
+                error = run_validator(folder, validator_path, waiting=skip) or ""
         if error is None:
             deferred.add(folder)
         elif error:
-            yield folder, error, checked_tracks
+            yield folder, error, checked_tracks if grouped else None
 
 
 def process_once(
@@ -2097,7 +2124,7 @@ def process_once(
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
     moved: set[Path] = set()
     for album_dir, err, checked_tracks in invalid_albums(
-        ready_dir, validator_path, waiting, settle_seconds, moved=moved
+        ready_dir, validator_path, waiting, settle_seconds, waits=waits, moved=moved
     ):
         if album_dir == ready_dir:
             failures += 1
