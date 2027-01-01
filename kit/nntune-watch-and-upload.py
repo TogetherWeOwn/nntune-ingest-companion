@@ -43,6 +43,7 @@ MANIFEST = "nntune-manifest.json"
 PUBLICATION_TEMP = ".publish-manifest.tmp"
 PARTIAL_MANIFEST = re.compile(rf"\.{re.escape(MANIFEST)}\.[0-9a-f]{{32}}")
 READY_PUBLICATION = f".{MANIFEST}.pending"
+REVIEW_PUBLICATION = "review-pending.json"
 REVIEW_TRACKS = "review-tracks.json"
 REASON = ".nntune-reason.txt"
 RECORD = "record.json"
@@ -207,6 +208,7 @@ def end_work(work: Work) -> None:
         "move.json",
         "library.json",
         REVIEW_TRACKS,
+        REVIEW_PUBLICATION,
     )
     for name in (*names, "library.db", "files.json", "manifests", "manifest.tmp"):
         delete_copy(work.folder / name)
@@ -602,6 +604,18 @@ def finish_move(work: Work) -> bool | None:
     # A staged copy has its own inodes. Keep it distinguishable from a rename
     # so a restart after setting the original aside can finish the move.
     copied = work.folder / "review-copy"
+    pending = work.folder / REVIEW_PUBLICATION
+    reason = work.folder / "reason"
+    if pending.exists() and not (album.exists() or copied.exists()):
+        # A stop after the rename must not bypass the last check or start a
+        # second copy. Only take back the directory we staged.
+        name, staged, device, inode = json.loads(pending.read_text())
+        destination = work.folder.parent / name
+        if reason.exists() and destination.exists():
+            info = destination.lstat()
+            if (info.st_dev, info.st_ino) == (device, inode):
+                destination.rename(work.folder / staged)
+        pending.unlink()
     if os.path.lexists(copied):
         album = copied
     checked = None
@@ -640,17 +654,39 @@ def finish_move(work: Work) -> bool | None:
         check_writable_folders(taken, (source.parent,), *why)
     if checked is not None:
         original = taken if os.path.lexists(taken) else album
-        if original != copied and original.exists():
-            if track_snapshot(original, source=beside) != checked:
-                # An open directory can still receive tracks after the take.
-                check_writable_folders(original, (source.parent,), *why)
-                target = free_path(source)
-                keep_links(original, beside, target, original.parent / "link")
-                if original == taken:
-                    delete_copy(copied)
-                original.rename(target)
-                end_work(work)
+
+        def restore_changed_album():
+            check_writable_folders(original, (source.parent,), *why)
+            target = free_path(source)
+            keep_links(original, beside, target, original.parent / "link")
+            if original == taken:
+                delete_copy(copied)
+            original.rename(target)
+            end_work(work)
+
+        # A completed copy may already have its original set aside after a stop.
+        recheck = original != copied and original.exists()
+        if recheck and track_snapshot(original, source=beside) != checked:
+            restore_changed_album()
+            return None
+        if album.exists():
+            # A writer with an open directory descriptor can add a disc inside
+            # rename(). Commit the review by installing the reason only after
+            # rechecking the original, which stays available even on EXDEV.
+            destination = free_path(work.folder.parent / work.record["name"])
+            reason.write_text(work.record["reason"], encoding="utf-8")
+            info = album.stat()
+            pending.write_text(
+                json.dumps([destination.name, album.name, info.st_dev, info.st_ino])
+            )
+            album.rename(destination)
+            moved = taken if original == taken else destination
+            if recheck and track_snapshot(moved, source=beside) != checked:
+                destination.rename(album)
+                pending.unlink()
+                restore_changed_album()
                 return None
+            album = destination
     if os.path.lexists(album) and os.path.lexists(taken):
         set_aside(taken, work.record["name"], source.parent)
     if os.path.lexists(taken):  # Someone was still writing in it.
@@ -659,13 +695,15 @@ def finish_move(work: Work) -> bool | None:
         end_work(work)
         return False
     if album.is_dir():
-        reason, note = work.folder / "reason", album / REASON
-        reason.write_text(work.record["reason"], encoding="utf-8")
+        note = album / REASON
+        if checked is None:
+            reason.write_text(work.record["reason"], encoding="utf-8")
         if os.path.lexists(note) and not same_entry(reason, note):
             note.rename(free_path(note))
         if not os.path.lexists(note):
             shutil.move(str(reason), str(note))
-    album.rename(free_path(work.folder.parent / work.record["name"]))
+    if checked is None:
+        album.rename(free_path(work.folder.parent / work.record["name"]))
     end_work(work)
     return True
 
@@ -774,6 +812,7 @@ def disc_set(
     Gaps and missing tracks are for the validator to report on the whole set.
     """
     identity = None
+    release_ids = set()
     discs: dict[Path, int] = {}
     totals: dict[int, set[int | None]] = {}
     for path in tracks:
@@ -787,10 +826,13 @@ def disc_set(
             return None
         if "MUSICBRAINZ_ALBUMID" in parsed.rejected:
             return None
+        if release := fields.get("MUSICBRAINZ_ALBUMID"):
+            release_ids.add(release[0])
+            if len(release_ids) > 1:
+                return None
         album = (
             fields["ALBUM"],
             fields[artist],
-            fields.get("MUSICBRAINZ_ALBUMID"),
             fields.get("MUSICBRAINZ_ALBUMARTISTID"),
             fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
         )

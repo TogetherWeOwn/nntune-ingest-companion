@@ -340,7 +340,7 @@ class ReadyFlacRaceTests(unittest.TestCase):
             f"runpy.run_path({str(watch.DEFAULT_VALIDATOR)!r}, run_name='__main__')\n"
         )
 
-    def track(self, disc, *, incoming=False, total=None):
+    def track(self, disc, *, incoming=False, total=None, release=None):
         parent = self.data if incoming else self.album
         path = parent / str(disc) / "01.flac"
         path.parent.mkdir(parents=True)
@@ -348,6 +348,8 @@ class ReadyFlacRaceTests(unittest.TestCase):
         tags += [f"TITLE=Disc {disc}".encode(), f"DISCNUMBER={disc}".encode()]
         if total is not None:
             tags.append(f"DISCTOTAL={total}".encode())
+        if release:
+            tags.append(f"MUSICBRAINZ_ALBUMID={release}".encode())
         path.write_bytes(metadata_flac(*tags))
         return path
 
@@ -424,6 +426,61 @@ class ReadyFlacRaceTests(unittest.TestCase):
             os.close(directory)
         self.assertFalse(staged.exists())
         self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(status, 0)
+        self.assert_recovers(3)
+
+    def test_release_id_on_only_one_disc_publishes_one_manifest(self):
+        self.track(1, total=2)
+        self.track(2, total=2, release="11111111-aaaa-4444-8888-555555555555")
+        self.assertEqual(scan_flac(self.data), 0)
+        self.assert_published(2)
+
+    def test_disc_at_review_rename(self):
+        self.check_review_rename(False)
+
+    def test_disc_at_review_rename_across_mounts(self):
+        self.check_review_rename(True)
+
+    def test_restart_after_cross_device_review_rename(self):
+        self.check_review_rename(True, interrupt=True)
+
+    def check_review_rename(self, separate_mounts, interrupt=False):
+        self.track(1, total=3)
+        self.track(2, total=3)
+        staged = self.track(3, incoming=True, total=3).parent
+        rename = Path.rename
+
+        def move(source, target):
+            if (
+                separate_mounts
+                and source.is_relative_to(self.ready)
+                and target.is_relative_to(self.review)
+            ):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if target == self.review / "Set":
+                os.rename(staged, "3", dst_dir_fd=directory)
+                if interrupt:
+                    rename(source, target)
+                    raise InterruptedError
+            return rename(source, target)
+
+        directory = os.open(self.album, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch.object(Path, "rename", move):
+                if interrupt:
+                    with self.assertRaises(InterruptedError):
+                        scan_flac(self.data)
+                    self.assertFalse((self.review / "Set" / watch.REASON).exists())
+                else:
+                    status = scan_flac(self.data)
+        finally:
+            os.close(directory)
+        if interrupt:
+            status = scan_flac(self.data)
+        self.assertFalse(staged.exists())
+        self.assertEqual(list(self.review.iterdir()), [])
+        self.assertEqual(list(self.ready.iterdir()), [self.album])
+        self.assertFalse((self.album / watch.REASON).exists())
         self.assertEqual(status, 0)
         self.assert_recovers(3)
 
