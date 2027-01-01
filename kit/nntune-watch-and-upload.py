@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, IO, Iterable, Iterator, List, Optional
@@ -628,8 +629,8 @@ def move_to_needs_review(
     reason: str,
     name: str = "",
     old: Optional[Path] = None,
-) -> None:
-    """Move an album. If it changes meanwhile, it goes back to its old path."""
+) -> bool:
+    """Return True on success. A changed album goes back to its old path."""
     name, old = name or src.name, old or src
     check_writable(src, name, reason)
     check_links(src, old, MOVE)
@@ -643,8 +644,9 @@ def move_to_needs_review(
         src.rename(work.away / "album")
         if finish_move(work):
             print(f"[REVIEW] Moved {name} -> {needs_review_dir} ({reason})")
-        else:
-            print(f"[REVIEW] {name} changed during the move. Trying again.")
+            return True
+        print(f"[REVIEW] {name} changed during the move. Trying again.")
+        return False
 
 
 def find_tracks(root: Path) -> List[Path]:
@@ -660,7 +662,17 @@ class DiscSet:
     totals: dict[int, set[int | None]]
 
 
-def disc_set(tracks: Iterable[Path]) -> DiscSet | None:
+def disc_tags(path: Path) -> dict | None:
+    try:
+        _, raw = validate_flac.read_flac_metadata(path, include_totals=True)
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
+def disc_set(
+    tracks: Iterable[Path], tags: dict[Path, dict | None] | None = None
+) -> DiscSet | None:
     """Require one album and a different explicit disc per child folder.
 
     For one child, check whether it could belong to a larger set.
@@ -670,9 +682,8 @@ def disc_set(tracks: Iterable[Path]) -> DiscSet | None:
     discs: dict[Path, int] = {}
     totals: dict[int, set[int | None]] = {}
     for path in tracks:
-        try:
-            _, raw = validate_flac.read_flac_metadata(path, include_totals=True)
-        except (OSError, ValueError):
+        raw = disc_tags(path) if tags is None else tags[path]
+        if raw is None:
             return None
         parsed = validate_flac.classify_fields(raw)
         fields = parsed.values
@@ -727,23 +738,33 @@ def disc_set(tracks: Iterable[Path]) -> DiscSet | None:
     return DiscSet(identity, discs, totals)
 
 
-def same_disc_set(tracks: Iterable[Path]) -> bool:
-    return disc_set(tracks) is not None
+@dataclass
+class TrackCheck:
+    folder: Path
+    tracks: list[Path]
+
+    def unchanged(self, moved: Collection[Path] = ()) -> bool:
+        return find_tracks(self.folder) == self.tracks
 
 
 @dataclass
 class SiblingCheck:
     folder: Path
-    tracks: list[Path]
-    group: DiscSet | None
+    tags: dict[Path, dict | None]
 
-    def unchanged(self) -> bool:
-        # The final quiet check can see a different, already quiet copy. A
-        # child check also sees no changes at all in the other disc folders.
-        return (
-            find_tracks(self.folder) == self.tracks
-            and disc_set(self.tracks) == self.group
-        )
+    def unchanged(self, moved: Collection[Path] = ()) -> bool:
+        # A third unreadable sibling can mask a new pair: the aggregate
+        # disc_set is None both before and after the final wait.
+        expected = {p: raw for p, raw in self.tags.items() if p.parent not in moved}
+        # A review move can reveal a group. Let the next scan validate
+        # those discs together instead of publishing them individually.
+        if (
+            expected != self.tags
+            and len({p.parent for p in expected}) > 1
+            and disc_set(expected, expected)
+        ):
+            return False
+        return {p: disc_tags(p) for p in find_tracks(self.folder)} == expected
 
 
 def ready_albums(
@@ -751,7 +772,7 @@ def ready_albums(
     waiting: set[Path],
     settle_seconds: float = 0,
     *,
-    checks: dict[Path, SiblingCheck] | None = None,
+    checks: dict[Path, TrackCheck | SiblingCheck] | None = None,
 ) -> set[Path]:
     """Promote sibling track folders only when the parent contains just those discs."""
     skip = originals(root) | waiting
@@ -776,29 +797,44 @@ def ready_albums(
             continue
         siblings.setdefault(folder.parent, []).append(folder)
     for parent, children in siblings.items():
-        if parent in blocked or len(children) < 2:
+        if parent in blocked:
             albums.update(children)
             continue
         if (parent / MANIFEST).exists():
+            continue
+        if len(children) == 1:
+            # The child's quiet check cannot see a sibling that returns during
+            # the wait. Only membership matters until there are discs to group.
+            (child,) = children
+            albums.add(child)
+            if checks is not None:
+                checks[child] = TrackCheck(parent, folders[child])
             continue
 
         quiet = settle_seconds <= 0 or folder_is_settled(
             parent, settle_seconds, ignore_partial_manifest=True
         )
-        tracks = sorted(p for child in children for p in folders[child])
-        group = disc_set(tracks) if quiet else None
-        siblings_check = SiblingCheck(parent, tracks, group)
-        if group:
-            albums.add(parent)
+        tags = {p: disc_tags(p) for child in children for p in folders[child]}
+        siblings_check = SiblingCheck(parent, tags)
+        unreadable = {p.parent for p, raw in tags.items() if raw is None}
+        readable = {p: raw for p, raw in tags.items() if p.parent not in unreadable}
+        if quiet and len(children) - len(unreadable) >= 2 and disc_set(readable, tags):
+            # Check unreadable children separately. The parent is safe to
+            # validate only if exactly the readable set remains after review.
+            albums.update(unreadable)
+            if not unreadable or checks is not None:
+                albums.add(parent)
             if checks is not None:
-                checks[parent] = siblings_check
+                checks[parent] = SiblingCheck(parent, readable)
+                for child in unreadable:
+                    checks[child] = siblings_check
             continue
 
         # A partial tag block cannot rule out a sibling disc. A possible disc
         # depends on the whole set, but a quiet independent album can proceed
         # as long as it still looks independent after the final wait.
         for child in children:
-            if same_disc_set(folders[child]):
+            if disc_set(folders[child], tags) or (quiet and child in unreadable):
                 if not quiet:
                     continue
                 check = siblings_check
@@ -807,7 +843,7 @@ def ready_albums(
                     child, settle_seconds, ignore_partial_manifest=True
                 ):
                     continue
-                check = SiblingCheck(child, folders[child], None)
+                check = SiblingCheck(child, {p: tags[p] for p in folders[child]})
             albums.add(child)
             if checks is not None:
                 checks[child] = check
@@ -1619,18 +1655,23 @@ def invalid_albums(
     validator_path: Path,
     waiting: Iterable[Path] = (),
     settle_seconds: float = 0,
+    *,
+    moved: Collection[Path] = (),
 ) -> Iterator[Tuple[Path, str]]:
     """Validate each folder that has no manifest yet. List the ones that fail, and why.
 
+    The caller records completed review moves in moved between iterations.
     Skip the folders in waiting. An album or a copy in those belongs to unfinished work.
     Skip a folder that someone is still writing too. A manifest of the first tracks would
     stay, because the watcher does not look at an album again once it has one.
     """
     waiting_set = waiting if isinstance(waiting, set) else set(waiting)
     deferred: Set[Path] = set()
-    checks: dict[Path, SiblingCheck] = {}
+    checks: dict[Path, TrackCheck | SiblingCheck] = {}
     albums = ready_albums(root, waiting_set, settle_seconds, checks=checks)
-    for folder in sorted(albums):
+    # A review move can remove a failed sibling before the parent's final check.
+    after_review = {c.folder for p, c in checks.items() if p != c.folder}
+    for folder in sorted(albums, key=lambda p: (p in after_review, p)):
         skip = waiting_set | deferred
         if not {folder, *folder.parents}.isdisjoint(skip):
             continue
@@ -1651,7 +1692,7 @@ def invalid_albums(
             deferred.add(folder)  # Nested tracks wait with their album.
             continue
         check = checks.get(folder)
-        if check and not check.unchanged():
+        if check and not check.unchanged(moved):
             deferred.add(check.folder)
             continue
         error = run_validator(folder, validator_path, waiting=skip)
@@ -1750,8 +1791,9 @@ def process_once(
 
     unfinished = ((needs_review_dir, MOVE), (inbox_dir, IMPORT))
     waiting = {w.away for place in unfinished for w in unfinished_work(*place)}
+    moved: set[Path] = set()
     for album_dir, err in invalid_albums(
-        ready_dir, validator_path, waiting, settle_seconds
+        ready_dir, validator_path, waiting, settle_seconds, moved=moved
     ):
         failures += 1
         if album_dir == ready_dir:
@@ -1764,7 +1806,8 @@ def process_once(
             waiting.add(album_dir)
         else:
             with waits():
-                move_to_needs_review(album_dir, needs_review_dir, err)
+                if move_to_needs_review(album_dir, needs_review_dir, err):
+                    moved.add(album_dir)
                 continue
             # If the album is still in ready, its subfolders must wait too.
             waiting.add(album_dir)

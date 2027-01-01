@@ -3883,6 +3883,117 @@ class ValidatorTests(unittest.TestCase):
             self.assertIsNone(flac.parse_position(value))
 
 
+class GroupedArtistValidatorTests(unittest.TestCase):
+    first = "11111111-aaaa-4444-8888-555555555555"
+    second = "22222222-aaaa-4444-8888-555555555555"
+    other = "33333333-aaaa-4444-8888-555555555555"
+
+    def make_album(self, *, flat=False, **credits):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.album = Path(scratch.name).resolve() / "Set"
+        self.tags = {}
+        for disc in ("1", "2"):
+            path = (
+                self.album / f"{disc}.flac" if flat else self.album / disc / "01.flac"
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("plain fixture " + disc)
+            self.tags[path] = {
+                "ALBUM": ["Set"],
+                "TITLE": ["Title"],
+                "ARTIST": ["Alice", "Bob"],
+                "DISCNUMBER": [disc],
+                "TRACKNUMBER": ["1"],
+                **credits,
+            }
+        return tuple(self.tags)
+
+    def read(self, path, *, include_totals):
+        return 1000, self.tags[path]
+
+    def validate(self, *, valid=True):
+        with (
+            mock.patch.object(
+                flac, "read_flac_metadata", side_effect=self.read
+            ) as read,
+            mock.patch.object(
+                sys, "argv", [str(validator), "--skip-audio-test", str(self.album)]
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            status = flac.main()
+        self.assertCountEqual([c.args[0] for c in read.call_args_list], self.tags)
+        manifest = self.album / watch.MANIFEST
+        self.assertEqual(
+            (status, manifest.exists()), (0 if valid else 1, valid), stderr.getvalue()
+        )
+        if valid:
+            return json.loads(manifest.read_text())["tracks"]
+        self.assertIn("artist", stderr.getvalue().lower())
+
+    def test_artist_changes_after_final_sibling_check(self):
+        ids = [self.first, self.second]
+        names = ["Alice", "Bob"]
+        for key, original, changed, explicit in (
+            ("MUSICBRAINZ_ALBUMARTISTID", ids, [self.first, self.other], True),
+            ("MUSICBRAINZ_ALBUMARTISTID", ids, [self.first], False),
+            ("MUSICBRAINZ_ARTISTID", ids, [self.first, self.other], False),
+            ("ALBUMARTIST", names, ["Alice", "Carol"], True),
+            ("ARTIST", names, ["Alice", "Carol"], False),
+        ):
+            with self.subTest(key=key, changed=changed):
+                credits = {"ALBUMARTIST": names} if explicit else {}
+                credits[key] = original
+                _, right = self.make_album(**credits)
+                checks = {}
+                mtime = right.stat().st_mtime_ns
+                with mock.patch.object(
+                    watch.validate_flac, "read_flac_metadata", self.read
+                ):
+                    self.assertEqual(
+                        watch.ready_albums(self.album.parent, set(), checks=checks),
+                        {self.album},
+                    )
+                    self.assertTrue(checks[self.album].unchanged())
+                self.tags[right][key] = changed
+                self.validate(valid=False)
+                self.assertEqual(right.stat().st_mtime_ns, mtime)
+
+    def test_matching_fallback_artist_ids(self):
+        ids = [self.first, self.second]
+        self.make_album(MUSICBRAINZ_ARTISTID=ids)
+        for track in self.validate():
+            self.assertEqual(track["multi_value_tags"]["MUSICBRAINZ_ARTISTID"], ids)
+
+    def test_compilation_preserves_multi_artist_credits_and_track_ids(self):
+        a, b = self.make_album(ALBUMARTIST=["Alice", "Bob"])
+        self.tags[a]["MUSICBRAINZ_ARTISTID"] = [self.first]
+        self.tags[a]["MUSICBRAINZ_ALBUMARTISTID"] = [self.first, self.second]
+        self.tags[b]["ARTIST"] = ["Carol"]
+        self.tags[b]["MUSICBRAINZ_ARTISTID"] = [self.second]
+        self.tags[b]["MUSICBRAINZ_ALBUMARTISTID"] = [
+            self.first.upper(),
+            self.second,
+            self.second,
+        ]
+        left, right = self.validate()
+        self.assertEqual(left["multi_value_tags"]["ARTIST"], ["Alice", "Bob"])
+        self.assertEqual(
+            right["multi_value_tags"]["MUSICBRAINZ_ALBUMARTISTID"],
+            [self.first, self.second],
+        )
+        self.assertEqual(right["tags"]["MUSICBRAINZ_ARTISTID"], self.second)
+
+    def test_flat_album_allows_different_track_artists_without_albumartist(self):
+        a, b = self.make_album(flat=True)
+        self.tags[a]["MUSICBRAINZ_ARTISTID"] = [self.first]
+        self.tags[b]["ARTIST"] = ["Carol"]
+        self.tags[b]["MUSICBRAINZ_ARTISTID"] = [self.second]
+        self.assertEqual(len(self.validate()), 2)
+
+
 class SyntheticMetadataValidatorTests(unittest.TestCase):
     mb_album_one = "11111111-aaaa-4444-8888-555555555555"
     mb_album_two = "22222222-aaaa-4444-8888-555555555555"

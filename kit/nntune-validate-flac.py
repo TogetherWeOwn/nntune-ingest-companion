@@ -501,6 +501,40 @@ def validate_totals(by_disc: Dict[int, List[TrackReport]]) -> List[str]:
     return errors
 
 
+def validate_grouped_artists(
+    album_dir: Path, by_disc: dict[int, list[TrackReport]]
+) -> list[str]:
+    # Limit the check to the watcher's layout of one distinct disc per child.
+    if len(by_disc) < 2:
+        return []
+    folders = set()
+    for tracks in by_disc.values():
+        folder = tracks[0].path.parent
+        if folder.parent != album_dir or folder in folders:
+            return []
+        if any(track.path.parent != folder for track in tracks):
+            return []
+        folders.add(folder)
+
+    # Match disc_set using the full normalized credits going into the manifest.
+    identity = None
+    for tracks in by_disc.values():
+        for track in tracks:
+            fields = track.multi_value_fields
+            artist = "ALBUMARTIST" if "ALBUMARTIST" in track.raw_fields else "ARTIST"
+            credit = (
+                fields.get(artist),
+                fields.get("MUSICBRAINZ_ALBUMARTISTID"),
+                fields.get("MUSICBRAINZ_ARTISTID") if artist == "ARTIST" else None,
+            )
+            if artist not in fields or (identity is not None and credit != identity):
+                return [
+                    f"Inconsistent artist credits or IDs in disc folders: {track.path.relative_to(album_dir)}"
+                ]
+            identity = credit
+    return []
+
+
 def validate_album_directory(
     album_dir: Path,
     fix_multivalue: bool,
@@ -510,7 +544,7 @@ def validate_album_directory(
     check_totals: bool = False,
     album_scope_checked: bool = False,
 ) -> Tuple[List[TrackReport], List[str]]:
-    """Opt into folder totals only for standalone validation.
+    """Opt into folder totals and grouped artist checks for standalone validation.
 
     Shared callers use their own release-aware policy for source declarations.
     """
@@ -576,6 +610,7 @@ def validate_album_directory(
 
         if check_totals:
             album_errors.extend(validate_totals(by_disc))
+            album_errors.extend(validate_grouped_artists(album_dir, by_disc))
 
     return reports, album_errors
 

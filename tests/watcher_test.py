@@ -285,6 +285,78 @@ def scan_json(data, now=None, tags=None):
         )
 
 
+class ReadyReviewMoveTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.data = Path(scratch.name)
+        self.artist = self.data / "ready/Artist"
+        self.track("M")
+
+    def track(self, name, **tags):
+        folder = self.artist / name
+        folder.mkdir(parents=True, exist_ok=True)
+        fields = {
+            "ALBUM": [name],
+            "ARTIST": ["Artist"],
+            "TITLE": ["Title"],
+            "DISCNUMBER": ["1"],
+            "TRACKNUMBER": ["1"],
+        }
+        (folder / "01.flac").write_text(json.dumps(fields | tags))
+
+    def reject(self, name):
+        self.track(name, DISCTOTAL=["2"], TOTALDISCS=["3"])
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(scan_json(self.data), 1)
+        self.assertIn("Declared disc totals [2, 3]", errors.getvalue())
+        self.assertTrue((self.data / "review" / name / watch.REASON).is_file())
+        self.assertFalse((self.artist / name).exists())
+
+    def test_repeated_review_moves_do_not_starve_independent_albums(self):
+        self.track("Z")
+        for cycle in range(5):
+            with self.subTest(cycle=cycle):
+                self.reject(f"A{cycle}")
+                self.assertEqual(
+                    {p.parent.name for p in self.data.rglob(watch.MANIFEST)}, {"M", "Z"}
+                )
+
+    def change_during_review(self, change):
+        self.track("Z")
+        finish = watch.finish_move
+
+        def move(work):
+            moved = finish(work)
+            change()
+            return moved
+
+        with mock.patch.object(watch, "finish_move", move):
+            self.reject("A0")
+        self.assertFalse((self.artist / "M" / watch.MANIFEST).exists())
+
+    def test_review_move_does_not_hide_an_arriving_disc(self):
+        self.change_during_review(
+            lambda: self.track("N", ALBUM=["M"], DISCNUMBER=["2"])
+        )
+
+    def test_review_move_does_not_hide_a_changed_album(self):
+        self.change_during_review(lambda: self.track("M", ALBUM=["Other"]))
+
+    def test_review_move_leaves_one_independent_album(self):
+        self.reject("A0")
+        self.assertTrue((self.artist / "M" / watch.MANIFEST).is_file())
+
+    def test_review_move_exposes_a_disc_set_for_the_next_scan(self):
+        self.track("Z", ALBUM=["M"], DISCNUMBER=["2"])
+        self.reject("A0")
+        self.assertFalse(list(self.artist.rglob(watch.MANIFEST)))
+        self.assertEqual(scan_json(self.data), 0)
+        self.assertEqual(
+            list(self.artist.rglob(watch.MANIFEST)), [self.artist / watch.MANIFEST]
+        )
+
+
 class ReadySiblingTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -321,26 +393,31 @@ class ReadySiblingTests(unittest.TestCase):
         self.assertEqual(list(self.healthy.rglob(watch.MANIFEST)), [manifest])
         self.assertEqual(json.loads(manifest.read_text())["track_count"], 2)
 
-    def assert_recovers(self, discs=2):
+    def scan_in_new_process(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                (
+                    "import runpy, sys; from pathlib import Path; "
+                    "scan = runpy.run_path(sys.argv[1])['scan_json']; "
+                    "sys.exit(scan(Path(sys.argv[2]), int(sys.argv[3])))"
+                ),
+                __file__,
+                self.data,
+                str(self.now),
+            ],
+            check=True,
+        )
+
+    def assert_recovers(self, discs=2, reviewed=()):
         manifest = self.album / watch.MANIFEST
-        saved = None
+        saved = manifest.stat() if manifest.exists() else None
         for _ in range(2):
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-c",
-                    (
-                        "import runpy, sys; from pathlib import Path; "
-                        "sys.exit(runpy.run_path(sys.argv[1])['scan_json'](Path(sys.argv[2])))"
-                    ),
-                    __file__,
-                    self.data,
-                ],
-                check=True,
-            )
+            self.scan_in_new_process()
             self.assertEqual(list(self.album.rglob(watch.MANIFEST)), [manifest])
             if saved is not None:
                 self.assertEqual(manifest.stat().st_ino, saved.st_ino)
@@ -351,9 +428,9 @@ class ReadySiblingTests(unittest.TestCase):
                 [t["filename"] for t in tracks],
                 [f"{i}/01.flac" for i in range(1, discs + 1)],
             )
-            self.assertFalse(list((self.data / "review").iterdir()))
+            self.assertEqual(sorted((self.data / "review").iterdir()), list(reviewed))
 
-    def during_wait(self, change):
+    def scan_during_wait(self, change):
         # Only the final quiet check includes this shared ancestor. Its future
         # date forces a wait even though the tracks have old timestamps.
         cover = self.artist / "cover.txt"
@@ -366,13 +443,76 @@ class ReadySiblingTests(unittest.TestCase):
             if not changes.called:
                 changes(tags)
 
-        with mock.patch.object(watch.time, "sleep", finish):
-            status = scan_json(self.data, self.now, tags)
+        try:
+            with mock.patch.object(watch.time, "sleep", finish):
+                status = scan_json(self.data, self.now, tags)
+        finally:
+            os.utime(cover, (1, 1))
         changes.assert_called_once()
         self.assert_deferred()
         self.assertEqual(status, 0)
-        os.utime(cover, (1, 1))
+
+    def during_wait(self, change, discs=2):
+        self.scan_during_wait(change)
+        self.assert_recovers(discs)
+
+    def check_returning_discs(self, discs, declared):
+        tracks = [self.first, self.second]
+        if discs == 3:
+            tracks.append(self.track(self.data, 3))
+        if declared:
+            for path in tracks:
+                tags = json.loads(path.read_text())
+                tags["DISCTOTAL"] = [str(discs)]
+                path.write_text(json.dumps(tags))
+
+        # Stop the first watcher with both discs present and the copy in progress.
+        os.utime(self.second, (self.now, self.now))
+        self.scan_in_new_process()
+        self.assert_deferred()
+        os.utime(self.second, (1, 1))
+        self.second.parent.rename(self.data / "2")
+
+        def finish(tags):
+            for disc in range(2, discs + 1):
+                (self.data / str(disc)).rename(self.album / str(disc))
+
+        self.during_wait(finish, discs)
+
+    def test_second_disc_returns_during_lone_child_wait(self):
+        self.check_returning_discs(2, False)
+
+    def test_declared_second_disc_returns_during_lone_child_wait(self):
+        self.check_returning_discs(2, True)
+
+    def test_second_and_third_discs_arrive_during_lone_child_wait(self):
+        self.check_returning_discs(3, False)
+
+    def test_declared_second_and_third_discs_arrive_during_lone_child_wait(self):
+        self.check_returning_discs(3, True)
+
+    def test_published_parent_still_covers_a_lone_child(self):
+        self.assertEqual(scan_json(self.data, self.now), 0)
+        manifest = self.album / watch.MANIFEST
+        published = manifest.read_bytes()
+        self.second.parent.rename(self.data / "away")
+        self.assertEqual(watch.ready_albums(self.data / "ready", set()), set())
+        self.assertEqual(scan_json(self.data, self.now), 0)
         self.assert_recovers()
+        self.assertEqual(manifest.read_bytes(), published)
+
+    def test_lone_album_and_direct_children_can_publish(self):
+        self.second.parent.rename(self.data / "away")
+        root = self.data / "ready"
+        (root / watch.MANIFEST).touch()
+        left = self.track(root, 1)
+        right = self.track(root, 2)
+        right.write_text(left.read_text())
+        self.assertEqual(scan_json(self.data, self.now), 0)
+        for path in (self.first, left, right):
+            self.assertTrue((path.parent / watch.MANIFEST).is_file())
+        self.assertFalse((self.album / watch.MANIFEST).exists())
+        self.assertFalse(list((self.data / "review").iterdir()))
 
     def test_unreadable_sibling_finishes_during_first_child_wait(self):
         complete = self.second.read_text()
@@ -384,6 +524,89 @@ class ReadySiblingTests(unittest.TestCase):
             os.utime(self.second, (1, 1))
 
         self.during_wait(finish)
+
+    def unfinished(self, path):
+        complete = path.read_bytes()
+        path.write_bytes(b"{")
+        os.utime(path, (1, 1))
+
+        def finish(tags):
+            before = path.stat().st_mtime_ns
+            path.write_bytes(complete)
+            os.utime(path, (1, 1))
+            self.assertEqual(path.stat().st_mtime_ns, before)
+
+        return finish
+
+    def test_unreadable_third_cannot_hide_second_finishing_during_wait(self):
+        self.unfinished(self.track(self.album, 3))
+        self.scan_during_wait(self.unfinished(self.second))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(scan_json(self.data, self.now), 1)
+        self.assertTrue((self.album / watch.MANIFEST).is_file())
+        reviewed = self.data / "review/3"
+        self.assertEqual((reviewed / "01.flac").read_bytes(), b"{")
+        self.assertTrue((reviewed / watch.REASON).is_file())
+        self.assert_recovers(reviewed=[reviewed])
+
+    def test_unreadable_third_cannot_hide_second_changing_identity(self):
+        finish = self.unfinished(self.track(self.album, 3))
+
+        def change(tags):
+            tags[self.second] = json.loads(self.second.read_text()) | {"ALBUM": ["Two"]}
+
+        self.scan_during_wait(change)
+        finish({})
+        self.assert_recovers(3)
+
+    def test_third_finishes_during_pair_wait(self):
+        self.scan_during_wait(self.unfinished(self.track(self.album, 3)))
+        self.assert_recovers(3)
+
+    def test_unrelated_second_disc_beside_unreadable_third_stays_separate(self):
+        third = self.track(self.album, 3)
+        self.unfinished(third)
+        tags = json.loads(self.second.read_text()) | {"ALBUM": ["Other"]}
+        self.second.write_text(json.dumps(tags))
+        with mock.patch.object(
+            watch.validate_flac,
+            "read_flac_metadata",
+            lambda path, **kw: (1000, json.loads(path.read_text())),
+        ):
+            albums = watch.ready_albums(self.data / "ready", set(), checks={})
+        self.assertEqual(
+            albums, {self.first.parent, self.second.parent, third.parent, self.healthy}
+        )
+
+    def test_interrupted_scan_rediscovers_all_three_discs(self):
+        finish_second = self.unfinished(self.second)
+        finish_third = self.unfinished(self.track(self.album, 3))
+
+        def interrupt(tags):
+            finish_second(tags)
+            raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            self.scan_during_wait(interrupt)
+        self.assertFalse(list(self.artist.rglob(watch.MANIFEST)))
+        self.assertFalse(list((self.data / "review").iterdir()))
+        finish_third({})
+        self.assert_recovers(3)
+
+    def test_pair_survives_interrupted_review_of_unreadable_third(self):
+        self.unfinished(self.track(self.album, 3))
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            mock.patch.object(watch, "finish_move", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            scan_json(self.data, self.now)
+        self.assertFalse(list(self.album.rglob(watch.MANIFEST)))
+        self.assertTrue(self.first.is_file())
+        self.assertTrue(self.second.is_file())
+        reviewed = self.data / "review/3"
+        self.assert_recovers(reviewed=[reviewed])
+        self.assertEqual((reviewed / "01.flac").read_bytes(), b"{")
 
     def check_identity_change(self, key, value, both=False):
         # Change only what the parser reports, so even the file stats agree

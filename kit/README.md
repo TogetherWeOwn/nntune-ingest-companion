@@ -65,7 +65,7 @@ Then, for each album:
 
 An album that fails goes to `music/needs-review/`, and `.nntune-reason.txt` in its folder says why. If you find neither file, the watcher may still be checking the album.
 
-To fix the album, use the untouched one from step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. Fix the album in Picard and repeat the steps with a new folder name. With Docker, the folder that you moved also stays in `music/ready/` as a hidden [original](#originals). Its repeated tags can be repaired already.
+To fix the album, use the untouched one you saved outside `music/` in step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. If you cannot read that copy and did not save an untouched album, copy the hidden [original](#originals) from `music/ready/.nntune-original-k3v9x2ab-Artist - Album` to a place outside `music/`. Use the eight characters for your drop in place of `k3v9x2ab`. The watcher may already have repaired repeated tags in this original. Fix the album in Picard and repeat the steps with a new folder name.
 
 #### When the watcher takes an album
 
@@ -84,7 +84,7 @@ Do not rely on this folder for matching yet. In tests with beets 2.15.0 and the 
 - **An AcoustID key does not fix it.** AcoustID can identify the audio, but beets needs its `musicbrainz` plugin to find the album, and the shipped `plugins:` list does not have it. `.nntune-reason.txt` still names a missing key as a possible cause.
 - **Adding the plugin is not enough.** `chroma` then counts as a second metadata source. In the tests, beets added a penalty for that, and some albums whose tags all matched scored over the limit of 0.10 and went to review.
 - **beets adds no artwork.** It reads the `sources:` line of `fetchart` as one unknown name and does not load `fetchart`. Picard can embed the cover instead (Option A, step 4).
-- **Repeated titles** need tags that show where each track belongs, because beets can swap two tracks with one title. If `DISCNUMBER`, `TRACKNUMBER` or `MUSICBRAINZ_TRACKID` in your files disagree with beets, or also fit another of those tracks, the album goes to `music/needs-review/` as you dropped it. Files with identical audio can trade places with each other, but each of those places needs its own file with tags that fit. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
+- **Repeated titles** can lead to review only when tracks on the same edition share a title but have different audio. The watcher compares titles before and after import, ignoring case. The `DISCNUMBER`, `TRACKNUMBER` and `MUSICBRAINZ_TRACKID` tags you supply must fit the place beets chose and rule out every other place with that title and different audio. Files with identical audio can trade places with each other, but each of those places needs its own file with tags that fit. If the check fails, the album goes to `music/needs-review/` as you dropped it. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 
