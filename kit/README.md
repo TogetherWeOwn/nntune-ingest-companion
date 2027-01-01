@@ -1,8 +1,12 @@
 # NNTune Music Ingest Kit (Picard + beets + Drop-Folder Pipeline)
 
-Everything here matches NNTune's exact FLAC parser and album-matching rules so your music imports cleanly on the first try.
+Use the standalone validator to check a tagged album folder before import.
 
 The validator preserves individual artist credits and MusicBrainz artist IDs, deduplicates identical values, and rejects conflicting singular tags. It checks the 8 MiB metadata prefix and requires contiguous disc numbers and track numbers starting at 1. The manifest keeps the first valid artist value in `tags` for existing consumers and all valid values in `multi_value_tags`.
+
+Totals are optional. The standalone validator checks the denominator in `DISCNUMBER` and `TRACKNUMBER` (such as `1/2`), plus `DISCTOTAL`, `TOTALDISCS`, `TRACKTOTAL` and `TOTALTRACKS`. Disc totals must match the number of discs present. Track totals can match each disc separately, or every disc must declare the same album-wide count. For two discs with 2 and 3 tracks, use 2 and 3 respectively, or 5 on both. Number tracks from 1 on each disc either way.
+
+Repeated totals such as `2` and `02` agree. Invalid, conflicting or ambiguous totals fail validation and the watcher sends the album to review. Without totals, a missing last track or disc can go undetected. These folder checks do not change MusicBrainz release matching.
 
 ---
 
@@ -35,7 +39,7 @@ The validator preserves individual artist credits and MusicBrainz artist IDs, de
 With beets 2.15.0 and the shipped `beets-config.yaml`, this pipeline validates albums but does not match them to MusicBrainz yet. Tag each album in Picard first, then put it in `music/ready/`.
 
 ### 1. Tag the album in Picard
-Follow Option A in a folder outside `music/`. Put all FLAC files of the album directly in one folder. You do not need an AcoustID key in `beets-config.yaml`.
+Follow Option A in a folder outside `music/`. Put all FLAC files of the album directly in one folder, or use one subfolder per disc as described below. You do not need an AcoustID key in `beets-config.yaml`.
 
 ### 2. Run via Docker (recommended — bundles `beets`, `fpcalc`, `flac`, `metaflac`)
 ```bash
@@ -57,11 +61,11 @@ Then, for each album:
    ```bash
    cat "music/ready/Artist - Album/nntune-manifest.json"
    ```
-   The watcher writes this file only when the album passes every check. Compare its `track_count` with the album, because the watcher does not notice when the last tracks are missing.
+   The watcher writes this file only when the album passes every check. Compare its `track_count` with the album, because missing last tracks can pass validation when the tags do not declare totals.
 
 An album that fails goes to `music/needs-review/`, and `.nntune-reason.txt` in its folder says why. If you find neither file, the watcher may still be checking the album.
 
-To fix the album, use the untouched one from step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. Fix the album in Picard and repeat the steps with a new folder name. With Docker, the folder that you moved also stays in `music/ready/` as a hidden [original](#originals). Its repeated tags can be repaired already.
+To fix the album, use the untouched one you saved outside `music/` in step 1, or copy the failed folder to a place outside `music/`. With Docker on Linux, files in `music/needs-review/` belong to root, so Picard cannot save them there. If you cannot read that copy and did not save an untouched album, copy the hidden [original](#originals) from `music/ready/.nntune-original-k3v9x2ab-Artist - Album` to a place outside `music/`. Use the eight characters for your drop in place of `k3v9x2ab`. The watcher may already have repaired repeated tags in this original. Fix the album in Picard and repeat the steps with a new folder name.
 
 #### When the watcher takes an album
 
@@ -80,7 +84,7 @@ Do not rely on this folder for matching yet. In tests with beets 2.15.0 and the 
 - **An AcoustID key does not fix it.** AcoustID can identify the audio, but beets needs its `musicbrainz` plugin to find the album, and the shipped `plugins:` list does not have it. `.nntune-reason.txt` still names a missing key as a possible cause.
 - **Adding the plugin is not enough.** `chroma` then counts as a second metadata source. In the tests, beets added a penalty for that, and some albums whose tags all matched scored over the limit of 0.10 and went to review.
 - **beets adds no artwork.** It reads the `sources:` line of `fetchart` as one unknown name and does not load `fetchart`. Picard can embed the cover instead (Option A, step 4).
-- **Repeated titles** need tags that show where each track belongs, because beets can swap two tracks with one title. If `DISCNUMBER`, `TRACKNUMBER` or `MUSICBRAINZ_TRACKID` in your files disagree with beets, or also fit another of those tracks, the album goes to `music/needs-review/` as you dropped it. Files with identical audio can trade places with each other, but each of those places needs its own file with tags that fit. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
+- **Repeated titles** can lead to review only when tracks on the same edition share a title but have different audio. The watcher compares titles before and after import, ignoring case. The `DISCNUMBER`, `TRACKNUMBER` and `MUSICBRAINZ_TRACKID` tags you supply must fit the place beets chose and rule out every other place with that title and different audio. Files with identical audio can trade places with each other, but each of those places needs its own file with tags that fit. If the check fails, the album goes to `music/needs-review/` as you dropped it. Correct the tags, rename the folder and drop it again. beets skips a folder name that it imported before.
 
 During an import, the album waits in a hidden folder in `music/inbox/`, and beets works on a copy of it and of its library. An album appears in `music/ready/` and in your beets library only when it is complete and valid. If beets skips a track, everything that it did not import goes to `music/needs-review/`.
 
@@ -128,6 +132,12 @@ If beets imported the album before, it now goes to `music/needs-review/`. For an
 
 Put each album in its own folder. The watcher refuses loose FLAC files directly in `music/ready/` and leaves them in place. It reports them on every pass, even if `music/ready/nntune-manifest.json` exists. With `--once`, it exits with status 1.
 
+For a multi-disc album, you can put tracks in `Artist/Album/West/` and `Artist/Album/East/`, for example. Keep all tracks one level below the album folder. The watcher groups two or more such folders when every track has the same `ALBUM` and `ALBUMARTIST` (or `ARTIST` if absent), with consistent MusicBrainz release and album artist IDs where supplied. Each folder needs a distinct `DISCNUMBER` on all its tracks. Folder names and repeated track titles do not identify discs.
+
+The watcher waits for the whole set to settle, even if a disc being copied has unreadable tags. It writes one manifest in the album folder if validation passes. If validation detects a missing track, a missing disc or an invalid total, the whole set goes to review. For example, if disc 1 omits the total and disc 2 declares both `DISCTOTAL=2` and `TOTALDISCS=3`, neither disc gets a manifest. A blank or malformed total on disc 2 has the same result.
+
+The watcher checks a lone disc folder on its own. A consistent single-disc declaration such as `DISCNUMBER=1/1` lets a settled album proceed even while a sibling is copying. The watcher checks ambiguous siblings separately, for example when different discs declare conflicting numeric totals or disc 3 appears beside disc 1 of 2. Keep each edition in its own album folder. Without distinct release IDs, editions with identical album and artist tags and complementary disc numbers can look like one set.
+
 The watcher checks each folder in `music/ready/`, whatever its name is. A folder that already has a manifest is not checked again, so do not add tracks to it later. Before the other checks, it repairs repeated tags in the files themselves, so an album that fails a check can already have repaired tags. If you need an unchanged original, use `music/inbox/`. If a track is a link, the repair replaces the link with a file, and the file that the link led to stays as it is.
 
 An album that fails goes to `music/needs-review/`. With Docker, that is a copy, and the original is set aside beside its old place. Without Docker, an album without links is moved itself, and no original is left. The same is true for an album from `music/inbox/` that goes to review as a whole.
@@ -139,6 +149,8 @@ One-off validation + duplicate-tag repair on an already tagged album folder:
 ```bash
 python3 nntune-validate-flac.py --fix-multivalue "/path/to/Artist - Album"
 ```
+
+Check the exit status. If a standalone recheck fails, any earlier manifest remains on disk and describes the last successful check. Remove it before asking the watcher to check the folder again.
 
 One pass of the watcher. First put the tagged folder in `music/ready/`, with an unused name and without an old manifest. Use a copy if you want to keep an untouched album:
 ```bash
