@@ -265,6 +265,9 @@ def scan_json(data, now=None, tags=None):
         argv = ["validate", "--skip-audio-test", str(folder)]
         if manifest_path is not None:
             argv += ["--manifest", str(manifest_path)]
+        for excluded in kwargs.get("waiting", ()):
+            if folder in excluded.parents:
+                argv += ["--exclude-dir", str(excluded)]
         with mock.patch.object(sys, "argv", argv):
             if flac.main():
                 return "Invalid fixture"
@@ -766,6 +769,37 @@ class ReadySiblingTests(unittest.TestCase):
         self.assert_recovers(reviewed=[reviewed])
         self.assertEqual((reviewed / "01.flac").read_bytes(), b"{")
 
+    def test_pair_groups_after_cross_device_review_preserves_unreadable_third(self):
+        third = self.track(self.album, 3)
+        self.unfinished(third)
+        review = self.data / "review"
+        rename, finish = Path.rename, watch.finish_move
+
+        def cross_device(source, target):
+            if self.album in source.parents and review in target.parents:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return rename(source, target)
+
+        def stop_after_review(work):
+            self.assertTrue(finish(work))
+            raise InterruptedError
+
+        with (
+            mock.patch.object(Path, "rename", cross_device),
+            mock.patch.object(watch, "finish_move", stop_after_review),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(InterruptedError),
+        ):
+            scan_json(self.data, self.now)
+
+        [original] = watch.originals(self.album)
+        self.assertEqual((original / third.name).read_bytes(), b"{")
+        reviewed = review / "3"
+        self.assertEqual((reviewed / third.name).read_bytes(), b"{")
+        self.assertFalse(list(self.album.rglob(watch.MANIFEST)))
+        self.assert_recovers(reviewed=[reviewed])
+        self.assertEqual((original / third.name).read_bytes(), b"{")
+
     def check_identity_change(self, key, value, both=False):
         # Change only what the parser reports, so even the file stats agree
         # across the wait. The next processes see the original coherent set.
@@ -887,6 +921,40 @@ class ReadySiblingTests(unittest.TestCase):
         self.assert_deferred()
         self.assertEqual(status, 0)
         self.assert_recovers(3)
+
+    def test_grouped_review_restores_absolute_link_when_new_drop_takes_name(self):
+        for path in (self.first, self.second):
+            tags = json.loads(path.read_text()) | {"DISCTOTAL": ["3"]}
+            path.write_text(json.dumps(tags))
+            os.utime(path, (1, 1))
+        recording = self.first.with_suffix(".recording")
+        self.first.rename(recording)
+        self.first.symlink_to(recording)
+        contents = recording.read_bytes()
+        rename = Path.rename
+
+        def take(source, target):
+            result = rename(source, target)
+            if source == self.album:
+                self.track(target, 3, DISCTOTAL=["3"])
+                recording.parent.mkdir(parents=True)
+                recording.write_bytes(b"new drop")
+            return result
+
+        with (
+            mock.patch.object(Path, "rename", take),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(scan_json(self.data, self.now), 0)
+
+        [restored] = self.artist.glob(f"{self.album.name}-*")
+        link = restored / self.first.relative_to(self.album)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.read_bytes(), contents)
+        self.assertEqual(link.resolve(), restored / recording.relative_to(self.album))
+        self.assertTrue((restored / "3/01.flac").is_file())
+        self.assertEqual(recording.read_bytes(), b"new drop")
+        self.assertFalse(list((self.data / "review").iterdir()))
 
     def test_grouped_disc_changes_before_validator_failure(self):
         validate = watch.validate_flac.validate_album_directory

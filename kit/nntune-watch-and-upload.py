@@ -23,7 +23,17 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, Iterable, Iterator, List, Optional
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    IO,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+)
 from typing import Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -88,7 +98,8 @@ def folder_is_settled(
             (p, p.stat())
             for p in paths()
             if not (ignore_partial_manifest and PARTIAL_MANIFEST.fullmatch(p.name))
-            and (not skip or skip.isdisjoint(p.parents))
+            if not skip
+            or (skip.isdisjoint(p.parents) and recorded_original(p) not in skip)
         )
         return {p: (i.st_mtime, i.st_size, i.st_ctime_ns) for p, i in files}
 
@@ -601,7 +612,9 @@ def finish_move(work: Work) -> bool | None:
     if os.path.lexists(taken) and not os.path.lexists(album):
         if checked is not None and track_snapshot(taken, source=source) != checked:
             # The rename can take a disc that arrived after validation.
-            taken.rename(free_path(source))
+            target = free_path(source)
+            keep_links(taken, source, target, work.away / "link")
+            taken.rename(target)
             end_work(work)
             return None
         original, old, copy = taken, source, work.folder / "copy"
@@ -692,9 +705,13 @@ def move_to_needs_review(
         return reviewed
 
 
-def find_tracks(root: Path) -> List[Path]:
+def find_tracks(root: Path, excluded: AbstractSet[Path] = frozenset()) -> List[Path]:
     return sorted(
-        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".flac"
+        p
+        for p in root.rglob("*")
+        if p.suffix.lower() == ".flac"
+        and excluded.isdisjoint(p.parents)
+        and p.is_file()
     )
 
 
@@ -704,11 +721,12 @@ TrackSnapshot = dict[str, list[int]]
 def track_snapshot(folder: Path, *, source: Path | None = None) -> TrackSnapshot | None:
     """Record track paths and file stats, preserving link targets after a take."""
     tracks = {}
+    excluded = originals(folder)
     if source is not None:
         source = source.parent.resolve() / source.name
     try:
         for path in folder.rglob("*"):
-            if path.suffix.lower() != ".flac":
+            if path.suffix.lower() != ".flac" or not excluded.isdisjoint(path.parents):
                 continue
             name = path.relative_to(folder)
             target = path
@@ -821,7 +839,7 @@ class TrackCheck:
     tracks: list[Path]
 
     def unchanged(self, moved: Collection[Path] = ()) -> bool:
-        return find_tracks(self.folder) == self.tracks
+        return find_tracks(self.folder, originals(self.folder)) == self.tracks
 
 
 @dataclass
@@ -831,7 +849,8 @@ class SiblingCheck:
 
     def unchanged(self, moved: Collection[Path] = ()) -> bool:
         expected = {p: raw for p, raw in self.tags.items() if p.parent not in moved}
-        return {p: disc_tags(p) for p in find_tracks(self.folder)} == expected
+        current = find_tracks(self.folder, originals(self.folder))
+        return {p: disc_tags(p) for p in current} == expected
 
 
 class GroupedCheck(SiblingCheck):
@@ -945,9 +964,10 @@ class ChildCheck:
             and disc_set(expected, expected)
         ):
             return False
+        parent = self.folder.parent
         current = {
             p: disc_tags(p)
-            for p in find_tracks(self.folder.parent)
+            for p in find_tracks(parent, originals(parent))
             if p.parent not in published
         }
         return self.related_tags(current) == self.related_tags(expected)
@@ -961,15 +981,14 @@ def ready_albums(
     checks: dict[Path, TrackCheck | SiblingCheck | ChildCheck] | None = None,
 ) -> set[Path]:
     """Promote sibling track folders only when the parent contains just those discs."""
-    skip = originals(root) | waiting
+    preserved = originals(root)
     folders: dict[Path, list[Path]] = {}
-    for track in find_tracks(root):
-        if skip.isdisjoint(track.parents):
-            folders.setdefault(track.parent, []).append(track)
+    for track in find_tracks(root, preserved | waiting):
+        folders.setdefault(track.parent, []).append(track)
 
-    # Never fold other albums, originals or unfinished work into a recursive check.
+    # Other albums and unfinished work prevent grouping. Preserved originals are skipped.
     blocked = {root, *folders}
-    for folder in skip:
+    for folder in waiting:
         blocked.update(folder.parents)
     siblings: dict[Path, list[Path]] = {}
     published: dict[Path, set[Path]] = {}
@@ -1006,7 +1025,7 @@ def ready_albums(
             parent,
             settle_seconds,
             ignore_partial_manifest=True,
-            excluded=published_children,
+            excluded=published_children | preserved,
         )
         tags = {p: disc_tags(p) for child in children for p in folders[child]}
         siblings_check = SiblingCheck(parent, tags)
@@ -1899,6 +1918,8 @@ def invalid_albums(
             # ready/ holds albums; loose tracks here must not be validated as one.
             yield folder, "loose files are not in an album folder", None
             continue
+        # A review earlier in this pass can leave an original inside this album.
+        skip.update(originals(folder))
         # Validation reads a whole album. A shared parent only contributes its own files.
         if not folder_is_settled(
             folder,
